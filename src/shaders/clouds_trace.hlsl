@@ -101,6 +101,15 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float day = smoothstep(-0.12, 0.08, dot(normalize(position), sunlight.xyz));
             float3 sunRadiance = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
             float powder = 1 - exp(-sampleDensity * 2.0);
+            // Silver lining: the light that entered the cloud through a thin
+            // shell and exits toward the viewer. Two factors gate it -- how much
+            // cloud the ray has already crossed (transmittance, so the glow
+            // only sits on the outer skin and never inside the core) and how
+            // much cloud stands between this sample and the sun (sun.x, so the
+            // rim lands on the lit side and disappears on the shadow side).
+            // Without it the outline of every cell is a hard luminance step:
+            // real cumulus at this altitude always show a bright fringe.
+            float rim = saturate(alpha * (1 - alpha) * 4) * pow(transmittance, 1.2) * sun.x;
             // Light entering from the top decays as it penetrates the layer.
             // Without this term the whole deck is lit uniformly and every puff
             // reads as a flat paper cut-out, which is the main reason the field
@@ -110,7 +119,8 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float tau = min(3.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.36);
             float shade = 0.42 + 0.58 * exp(-(1 - h) * tau);
             float3 light = (ambient * (0.22 + 0.78 * h) +
-                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade + 0.002;
+                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade +
+                           phase * sunRadiance * 16.0 * rim * day + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;
             weightedDistance += w * distance;
