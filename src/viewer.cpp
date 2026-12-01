@@ -72,9 +72,10 @@ struct Options {
     InvokerSettings invoker;
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
-    bool descentCaptures{};
+    bool descentCaptures{}, aimCaptures{};
     int descentFrames{240};
     double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400}, descentHold{0.5}, descentHoldKm{30};
+    double descentYawDeg{}, aimAltKm{40}, descentAimBackKm{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -215,6 +216,10 @@ Options readOptions() {
         else if (option == L"--descent-track-km") result.descentTrackKm = parseInvokerNumber(next());
         else if (option == L"--descent-hold") result.descentHold = parseInvokerNumber(next());
         else if (option == L"--descent-hold-alt-km") result.descentHoldKm = parseInvokerNumber(next());
+        else if (option == L"--descent-yaw-deg") result.descentYawDeg = parseInvokerNumber(next());
+        else if (option == L"--aim-alt-km") result.aimAltKm = parseInvokerNumber(next());
+        else if (option == L"--descent-aim-back-km") result.descentAimBackKm = parseInvokerNumber(next());
+        else if (option == L"--capture-aim") { result.captures = next(); result.aimCaptures = true; }
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
         else if (option == L"--capture-invoker-stress") {
@@ -477,6 +482,7 @@ public:
                    << "\ncamera_follow_keeps_cruising=passed\ncruise_while_terrain_pending=passed\nscenarios=passed\n";
             return 0;
         }
+        if (opts_.aimCaptures) return captureAim();
         if (opts_.descentCaptures) return captureDescent();
         if (opts_.cloudFlightCaptures) return captureCloudFlight();
         if (opts_.cloudFlight) return replayCloudFlight();
@@ -1131,8 +1137,22 @@ private:
 
     Vec cloudFlightTarget(const RenderSettings& settings) const {
         // A daylit weather front in the default seed. A fixed planet-space
-        // target makes the descent and ascent directly comparable.
-        const Vec direction = unit(Vec{0.35485, -0.61883, 0.70081});
+        // target makes the descent and ascent directly comparable. The yaw lets
+        // a shot hunt for a nearby deck instead of flying over clear ground.
+        Vec direction = unit(Vec{0.35485, -0.61883, 0.70081});
+        if (opts_.descentYawDeg != 0) {
+            const double a = opts_.descentYawDeg * pi / 180.0;
+            const Vec pole = unit(Vec{0, 1, 0});
+            direction = unit(direction * std::cos(a) + cross(pole, direction) * std::sin(a)
+                             + pole * dot(pole, direction) * (1 - std::cos(a)));
+        }
+        if (opts_.descentAimBackKm != 0) {
+            // Walk the touchdown point backwards along the approach heading, so a
+            // corridor can be chosen to end inside a deck.
+            const double a = opts_.descentAimBackKm * 1000 / planetRadius;
+            const Vec tangent = unit(frameAt(direction)[0]);
+            direction = unit(direction * std::cos(a) - tangent * std::sin(a));
+        }
         return direction * (planetRadius + (settings.cloudBaseKm + settings.cloudThicknessKm * 0.45) * 1000);
     }
 
@@ -1231,6 +1251,50 @@ private:
         view.nearPlane = std::max(0.3, altitudeKm * 0.1);
         view.timeSeconds = progress * 24;
         return view;
+    }
+
+    // Inverse of the two-leg profile: the fraction of the clip at which the eye
+    // passes a given altitude. Aim probes need it to look out of the exact pose
+    // the shot will have when it reaches the deck.
+    double descentProgressForAltitude(double altitudeKm) const {
+        const double startKm = opts_.descentStartKm, endKm = opts_.descentEndKm;
+        const double hold = std::clamp(opts_.descentHold, 0.05, 0.9);
+        const double holdKm = std::max(opts_.descentHoldKm, endKm * 1.5);
+        const double clamped = std::clamp(altitudeKm, endKm, startKm);
+        if (clamped >= holdKm)
+            return (1 - hold) * std::log(clamped / startKm) / std::log(holdKm / startKm);
+        return (1 - hold) + hold * std::log(clamped / holdKm) / std::log(endKm / holdKm);
+    }
+
+    // Look-ahead stills used to pick a descent corridor: the deck is sparse at
+    // mainline coverage, so a shot has to be aimed at a real cumulus cluster
+    // instead of hoping the default target happens to be under one.
+    int captureAim() {
+        std::filesystem::create_directories(opts_.captures);
+        SetWindowPos(window_, nullptr, 0, 0, 960, 720, SWP_NOMOVE | SWP_NOZORDER);
+        renderer_->setClipmapLines({});
+        renderer_->resetTemporalHistory();
+        std::ofstream report(opts_.captures / "aim.txt");
+        report << "yaw=" << opts_.descentYawDeg << " alt_km=" << opts_.aimAltKm << '\n';
+        for (int i = 0; i < 9; ++i) {
+            // Slide the touchdown point backwards along the approach so the last
+            // few hundred kilometres can land on a deck instead of clear ground.
+            opts_.descentAimBackKm = i * 50.0;
+            Camera view = descentCamera(descentProgressForAltitude(opts_.aimAltKm));
+            // Look nearly straight down from above the deck: the question is not
+            // "is there cloud at the eye", but "is there a deck underneath".
+            const Vec normal = unit(view.eye);
+            const Vec tangent = unit(view.forward - normal * dot(view.forward, normal));
+            const double pitch = 0.9;
+            view.forward = unit(tangent * std::cos(pitch) - normal * std::sin(pitch));
+            view.right = unit(cross(view.forward, normal));
+            view.up = cross(view.right, view.forward);
+            view.timeSeconds = 0;
+            drawTerrain(view, {}, opts_.captures / ("aim-" + std::to_string(i) + ".bmp"));
+            report << i << ' ' << opts_.descentAimBackKm << '\n';
+        }
+        opts_.descentAimBackKm = 0;
+        return 0;
     }
 
     int captureDescent() {
@@ -3221,6 +3285,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
 
 
 
