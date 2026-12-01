@@ -86,19 +86,34 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float3 shapedPosition = streetPosition + normalize(position) * (height - localBase) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
     float shape = cloudNoise.SampleLevel(cloudSampler, q, cloudLod(footprint, period)).g;
-    // Nested sub-cells: one generation of cells at a third of the formation
-    // scale turns every 144 km tower into a cluster of ~48 km lobes. Scale, not
-    // noise frequency, is what kept the under-deck view reading as a single
-    // smooth mass: the march could resolve far finer structure than the cells
-    // that existed, and each cell was bigger than the whole visible field.
-    float3 subQ = streetPosition / (period * 0.34) + float3(0.13, 0.47, 0.61);
-    float sub = cloudNoise.SampleLevel(cloudSampler, subQ, cloudLod(footprint, period * 0.34)).g;
-    // The sub layer is only mixed in where it is resolvable. At orbit distance
-    // it is below the noise LOD anyway and only biases the mean, which moved the
-    // calibrated coverage; fading the mix by footprint keeps the mainline
-    // coverage calibration intact while the near view keeps its lobes.
-    float subFade = 1 - smoothstep(cloudShape.y * 0.006, cloudShape.y * 0.02, footprint);
-    shape = lerp(shape, shape * 0.55 + sub * 0.45, 0.55 * subFade);
+    // Generational tower family. Scale, not noise frequency, is what kept the
+    // under-deck view reading as one smooth mass: the march could resolve far
+    // finer structure than the cells that existed, and each cell was bigger than
+    // the whole visible field. Every generation halves the cell scale and loses
+    // weight, so one 144 km cell becomes a cluster of ~72 km lobes holding ~36 km
+    // turrets and an ~18 km fringe. A single sub generation stopped after
+    // shattering the mound into three slabs; cumulus reads as a chain of scales.
+    // Each generation fades on its own footprint window so orbit views, where
+    // they are below the noise LOD, keep the calibrated coverage untouched.
+    float f1 = 1 - smoothstep(cloudShape.y * 0.006, cloudShape.y * 0.020, footprint);
+    float f2 = 1 - smoothstep(cloudShape.y * 0.003, cloudShape.y * 0.010, footprint);
+    float f3 = 1 - smoothstep(cloudShape.y * 0.0014, cloudShape.y * 0.0050, footprint);
+    float g1 = 0, g2 = 0, g3 = 0;
+    [branch] if (f1 > 0) {
+        g1 = cloudNoise.SampleLevel(cloudSampler, streetPosition / (period * 0.5) + float3(0.13, 0.47, 0.61),
+                                    cloudLod(footprint, period * 0.5)).g;
+        [branch] if (f2 > 0) {
+            g2 = cloudNoise.SampleLevel(cloudSampler, streetPosition / (period * 0.25) + float3(0.71, 0.23, 0.37),
+                                        cloudLod(footprint, period * 0.25)).g;
+            [branch] if (f3 > 0)
+                g3 = cloudNoise.SampleLevel(cloudSampler, streetPosition / (period * 0.125) + float3(0.29, 0.83, 0.11),
+                                            cloudLod(footprint, period * 0.125)).g;
+        }
+    }
+    // Weights halve per generation and the sum is renormalised, so adding scales
+    // does not move the mean of the field and lets the coverage calibration stay.
+    float w1 = 0.46 * f1, w2 = 0.26 * f2, w3 = 0.13 * f3;
+    shape = (shape + g1 * w1 + g2 * w2 + g3 * w3) / (1 + w1 + w2 + w3);
     // Remove unresolved billows rather than inventing thousands of tiny clouds
     // at orbital distances. The global weather mask remains unchanged.
     float detail = 1 - smoothstep(8000, 60000, footprint);
