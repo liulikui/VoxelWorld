@@ -650,3 +650,19 @@ return 0.22 + 0.78 * exp(-optical);
 实测（默认预设，`--capture-land temp\lsnapF --descent-frames 360`）：探针 19 帧（宽扫 17 + 精化 2），`bent frame=17 shift_km=969`，`best=0.591915`（宽扫原始值只有 0.105，精化后 0.59，说明确实压到了密实云团上）；视频 15.0 s，第 17 帧（0.9 s）开始并入航迹，末帧为贴地、左侧一片云团与地平线同框。
 
 已知限制：末帧的云团仍在画面左侧数十公里处，而不是正上方 —— 说明落点仍偏在云团边缘；宽扫格子太粗（200 km）与近距精化的质心受掠射亮度影响是两个互相拉扯的误差源，要真正"落到云底下"可能得改成从云层下方朝上看的探针（此时 alpha 就是头顶这一柱的不透明度），并把末段的横向偏移交给 lane 的端点来做。
+
+## 第二十轮：低空视图为什么是糊的
+
+上一轮把云层观感推到"能看"，剩下的抱怨集中在低空：从 2 km 以下仰望时整片云像被高斯模糊过的白毯，边缘没有结构。这一轮先做了三次探针式实验才找到真正的原因，结论和最初的猜测不一样。
+
+1. **删掉细节带的硬门限**。原来 `cloudDetailBand` 采样前还有一道 `detailFootprint < cloudShape.y * 0.5 * 0.67 / 16`（约 900 m 视距）的硬门限，而每个波段自己已经按 `feature * 0.55 → 1.6` 做过 Nyquist 淡出，那道硬门限只是把中距离的细节整段掐掉。改成随 `detailFootprint` 缓变的 `bandRange` 包络，让波段自己决定什么时候退出。
+2. **波段重排到 march 能解析的尺度**。旧周期 0.5 / 0.13 / 0.055 倍 formation 对应特征尺寸 1.4 km / 365 m / 150 m，而近景 64 步跨 40-80 km，一次采样就有 1 km —— 后两个波段在自己的淡出窗口下等于零。改成 0.5 / 0.25 / 0.11 / 0.055，并给 `clouds_trace.hlsl` 加了 **40 km 内步数翻倍（上限 192）**，近景 `detailFootprint` 从约 1 km 降到 0.6 km，细节带才真的开始采样。
+3. **剖面咬边**。只改边界密度时轮廓本身还是光滑的穹顶，边缘再锐利也像剪纸。加一条 0.9 倍 formation 的 `bite` 带直接乘到 `profile` 上（只在 `h > 0.12` 起作用），塔肩和塔顶才长出花椰菜式的凸起。
+4. **关键发现：低空那层"白毯"不是塔**。把第二层云纱强度临时从 0.45 拉到 1.2 重编，画面立刻换了一整批轮廓（`orbit_cloud_pixels` 1163 → 1194），而细节带的所有改动加起来几乎不动像素。这说明在低空填满画面的是那层纱 —— 它原来只是一个 85 km 周期的正弦场（`sn` + `smoothstep`），没有任何多尺度输入，塔的细节全被它盖住了。
+5. **重建云纱**：加一层独立的粗通道 `patch` 决定"这里到底有没有纱"（`open = smoothstep(0.20, 0.66, patch + weather.x * 0.18)`），高度带压回 0.04-0.38 只占柱体下部；纱内再叠 0.75 / 0.22 倍 formation 两条波段做成破烂的边；最后 `sheet * (1 - 0.58 * body)` —— 塔体所在的柱把纱压回去，纱只当垫底的雾，不再把塔泡在雾里。
+6. **嵌套子单元（决定性的那一步）**：`shape` 再混一层 0.34 倍 formation 的子单元（`shape = lerp(shape, shape*0.55 + sub*0.45, 0.55 * subFade)`），144 km 的大塔因此裂成 ~48 km 的团块簇。这层按 `footprint` 淡出（`0.006 → 0.02` 倍 formation，即 270-900 m），只在近景生效，轨道视角不叠，标定不受影响。
+7. **模块拆分**：内容加过 16,380 字节后 `clouds.hlsl` 再次触发 C2026。新增 `src/shaders/clouds_shape.hlsl`（`cloudDetailBand` / `cloudSample` / `cloudPhase` / `cloudSolarIntervals` / `cloudSun`），在 `CMakeLists.txt` 里注册为 `VOXEL_CLOUD_SHAPE_SHADER` 并插在 `VOXEL_CLOUD_SHADER` 之后、`VOXEL_CLOUD_TRACE_SHADER` 之前 —— 注意顺序不能反：`cloudSun()` 会调用 `cloudSample()`，先 shape 后 weather 就会变成前向引用而编译失败（第一次拆分就这么挂的，exe 静默退出 1）。
+
+实测（默认预设）：`orbit_cloud_pixels = 1175`（主干标定值 1163，差 1.0%；改动前 1163 → 只改纱时 989 → 加密纱后 1787，最后用 `(sn - 0.627) * 4.86` 与 `0.58` 的压回系数收到 1175）。`--capture-land temp\land20 --descent-frames 360`：探针 19 帧、`best=0.587734`、`shift=969 km`、`bent frame=17`，视频 `temp\land-09-detail.mp4`（360 帧 / 15.0 s）。低空对比：`temp\det-before\cloud-below.png`（改前）对 `temp\det-sub8\cloud-below.png`（改后），地平线对照 `cloud-horizon.png`。
+
+已知限制：低空仍能看到"大团"的痕迹 —— 45 km 的 formation 意味着一个塔 144 km 宽，子单元只把它裂成三档，离真实积云的 5-15 km 团簇还差一代；再往下细分就要动 formation 标定和覆盖率表格。另外纱的 `patch` 粗通道周期 2.4 倍 formation（108 km），低空看仍有百公里量级的斑块。
