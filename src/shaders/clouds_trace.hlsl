@@ -43,6 +43,15 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
         float start = intervals[segment * 2], end = intervals[segment * 2 + 1];
         if (end <= start || transmittance < 0.005) continue;
         int steps = int(cloudRender.y);
+        // Near strata need finer sampling than the orbital default. A view from
+        // under a deck integrates a 40-80 km span with the same step count the
+        // orbit view spends on hundreds of kilometres, so each sample is about a
+        // kilometre wide and every detail band fades out against its own
+        // footprint window: the deck loses all structure and reads as a blurred
+        // sheet. Doubling the steps while the segment starts close to the camera
+        // is cheap, because those frames are the ones with clouds filling the
+        // screen at the same time as the march is short.
+        if (start < 40000) steps = min(steps * 2, 192);
         float span = end - start;
         float curve = 1 - smoothstep(30000, 150000, start);
         DF3 anchor = df3Add(planetEye(), df3Scale(ray, start));
