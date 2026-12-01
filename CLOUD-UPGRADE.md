@@ -603,3 +603,19 @@ return 0.22 + 0.78 * exp(-optical);
 | 479 | 1.2 km | 贴地 |
 
 穿云段约 300–390 帧，**约 3.7 秒**，全程用的是主干覆盖率 0.315，没有为了让画面好看去抬参数。
+
+## 第十七轮：把降落做成按钮，支持任意点降落
+
+用户原话"这个降落和轨迹，做成一个界面按钮，然后可以任意地方降落"。上一轮的 `descentCamera()` 只能靠命令行和预设走廊录一遍，本轮把它接到交互里：
+
+1. **Land 按钮 + `G` 热键**（`Command::Land`，排在 `Clouds` 后，`toolbarButtons` 第 16 项）。按下时若已在降落则中止回到原姿态，否则从当前机位起飞。
+2. **点选落点**：`viewportProcedure` 的 `WM_LBUTTONDOWN/UP` 区分"拖动旋转"和"单击拾取"（位移 > 5 px 视为拖动）。`pickSurfaceAt()` 用渲染侧同一套投影（`xScale = 1.92*height/width`、`yScale = 1.92`）反算视线，再解球面交点，得到落点方向。
+3. **`landingView()`**：把上一轮的两段对数高度剖面、大圆航迹 `1-(1-p)^2` 缓动、俯仰 `approachBlend` 从录制路径搬到 `camera()`；`camera()` 现在是 `landing_.active ? landingView() : cameraNow()`，所以地形流送、云层、TAA 全部自动跟随。
+4. **落点直下时补航迹**：轨道正俯视时中心拾取点几乎在正下方（地面航迹 < 400 km），垂直砸下去没有飞行感。`ensureLandingTrack()` 沿屏幕上方把起点后退 0.28×起始高度（120–900 km），目标是用户选的点，航迹便成了一条跨地形的下降线。
+5. **落地交棒**：`advanceLanding()` 到时长后关掉降落状态、`flight_.reset(landed.eye, ...)` 并切到自由相机，落地点可以直接走过去。
+6. **状态可见**：页脚显示 `59% Landing`，Land 按钮在降落期间高亮。
+7. **验收通道**：新增 `--capture-land`，走的是和按钮完全相同的 `pickSurfaceAtCenter() → beginLanding() → landingView()` 路径，不另写一套相机。带 `--descent-yaw-deg/--descent-aim-back-km` 时改为复用上一轮标定好的云区走廊（起点取 `descentCamera(0)`，落点取 `descentCamera(1)`），这样演示片才拍得到穿云。
+
+实测：`--capture-land temp\land-f --descent-yaw-deg 30 --descent-aim-back-km 400 --descent-hold 0.35 --descent-hold-alt-km 20`，240 帧 / 17.2 s，落点角 0.220 rad。帧 150（24 km）是云上一片模糊的云海，帧 170（12 km）左侧出现实心云块并与雾混在一起，帧 190（8 km）从云底钻出、头顶转为阴天顶。
+
+已知限制：任意点降落的落点大多是晴空（主干覆盖率只对应约 1.3% 星面），所以"点哪落哪"经常看到无云天空，要拍穿云得指定云区走廊；`landingView()` 也没有接 `--descent-yaw-deg` 这类雨量化的转向，航迹方位由拾取点和屏幕上方决定。

@@ -54,7 +54,7 @@ Key terrainPage(Key chunk) {
     return {align(chunk.x), align(chunk.y), align(chunk.z), level, chunk.densityShift};
 }
 
-enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
+enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds, Land,
                RangeSettings, GraphicsSettings, InvokerOptions, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
@@ -62,7 +62,7 @@ constexpr std::array<ToolbarButton, InvokerOptions> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
-    {L"Clouds [V]", 100},
+    {L"Clouds [V]", 100}, {L"Land [G]", 88},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}
 }};
 
@@ -72,7 +72,7 @@ struct Options {
     InvokerSettings invoker;
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
-    bool descentCaptures{}, aimCaptures{};
+    bool descentCaptures{}, aimCaptures{}, landCaptures{};
     int descentFrames{240};
     double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400}, descentHold{0.5}, descentHoldKm{30};
     double descentYawDeg{}, aimAltKm{40}, descentAimBackKm{};
@@ -210,6 +210,7 @@ Options readOptions() {
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
         else if (option == L"--capture-descent") { result.captures = next(); result.descentCaptures = true; }
+        else if (option == L"--capture-land") { result.captures = next(); result.landCaptures = true; }
         else if (option == L"--descent-frames") result.descentFrames = integer();
         else if (option == L"--descent-start-km") result.descentStartKm = parseInvokerNumber(next());
         else if (option == L"--descent-end-km") result.descentEndKm = parseInvokerNumber(next());
@@ -484,6 +485,7 @@ public:
         }
         if (opts_.aimCaptures) return captureAim();
         if (opts_.descentCaptures) return captureDescent();
+        if (opts_.landCaptures) return captureLand();
         if (opts_.cloudFlightCaptures) return captureCloudFlight();
         if (opts_.cloudFlight) return replayCloudFlight();
         if (opts_.lodRangeCaptures) return captureLodRanges();
@@ -527,8 +529,9 @@ public:
             const auto now = Clock::now();
             const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
             previous = now;
+            advanceLanding(elapsed);
             const auto physicsStart = Clock::now();
-            if (profile.is_open()) moveInvoker(1, 0.25, elapsed, true);
+            if (controlling_) moveInvoker(1, 0.25, elapsed, true);
             else moveControlled(elapsed);
             if (!paused_) {
                 accumulator += elapsed;
@@ -1098,7 +1101,126 @@ private:
         }
     }
 
-    Camera camera() const {
+    // One-shot orbit-to-surface landing shot, driven by a click or the Land
+    // button. It reuses the recorded descent's two-leg altitude profile and
+    // ground-track easing, but starts from wherever the camera happens to be and
+    // ends on whatever point the user picked, so any spot on the planet works.
+    struct LandingShot {
+        bool active{};
+        Vec target{}, startEye{}, startDirection{}, trackDirection{};
+        double trackAngle{}, startKm{3100}, endKm{1.2}, hold{0.35}, holdKm{20}, duration{18}, elapsed{};
+    };
+
+    void beginLandingAt(Vec eye, Vec target) {
+        landing_.active = true;
+        landing_.target = unit(target);
+        landing_.startEye = eye;
+        landing_.startDirection = unit(eye);
+        const double angle = std::acos(std::clamp(dot(landing_.startDirection, landing_.target), -1.0, 1.0));
+        landing_.trackAngle = angle;
+        landing_.trackDirection = angle > 1e-5
+            ? unit(landing_.target - landing_.startDirection * std::cos(angle))
+            : unit(frameAt(landing_.target)[0]);
+        landing_.startKm = std::clamp((length(eye) - planetRadius) / 1000.0, 30.0, 8000.0);
+        landing_.elapsed = 0;
+        // Longer clips for higher starts: an orbit drop needs time to read as
+        // descending rather than falling, a surface hop wants to be brisk.
+        landing_.duration = std::clamp(6.0 + 3.2 * std::log10(landing_.startKm), 10.0, 22.0);
+    }
+
+    void ensureLandingTrack(Vec upHint) {
+        if (landing_.trackAngle * planetRadius >= 400000.0) return;
+        const double trackKm = std::clamp(landing_.startKm * 0.28, 120.0, 900.0);
+        Vec tangent = upHint - landing_.target * dot(upHint, landing_.target);
+        if (length(tangent) < 1e-4) tangent = frameAt(landing_.target)[0];
+        tangent = unit(tangent);
+        landing_.trackAngle = trackKm * 1000 / planetRadius;
+        landing_.trackDirection = tangent;
+        landing_.startDirection = unit(landing_.target * std::cos(landing_.trackAngle) - tangent * std::sin(landing_.trackAngle));
+    }
+
+    void beginLanding(Vec target) {
+        const Camera current = cameraNow();
+        beginLandingAt(current.eye, target);
+        // Looking straight down from orbit puts the picked point almost directly
+        // under the eye (a few kilometres of ground track), which reads as a
+        // vertical drop. Back the start off along the screen's up direction so the
+        // shot glides in over terrain and crosses the deck on the way down.
+        ensureLandingTrack(current.up);
+        freeView_ = false;
+        detachInvoker();
+    }
+
+    Camera landingView() const {
+        const double p = std::clamp(landing_.elapsed / std::max(0.001, landing_.duration), 0.0, 1.0);
+        const double hold = std::clamp(landing_.hold, 0.05, 0.9);
+        const double startKm = landing_.startKm;
+        const double holdKm = std::clamp(landing_.holdKm, landing_.endKm * 1.5, startKm);
+        double altitudeKm;
+        if (p < 1 - hold) altitudeKm = startKm * std::pow(holdKm / startKm, p / (1 - hold));
+        else altitudeKm = holdKm * std::pow(landing_.endKm / holdKm, (p - (1 - hold)) / hold);
+        const double bearing = landing_.trackAngle * (1 - std::pow(1 - p, 2.0));
+        const Vec normal = unit(landing_.startDirection * std::cos(bearing) + landing_.trackDirection * std::sin(bearing));
+        const Vec localTangent = unit(landing_.startDirection * -std::sin(bearing) + landing_.trackDirection * std::cos(bearing));
+        Camera view = cameraNow();
+        view.settings.cloudsEnabled = true;
+        view.eye = normal * (planetRadius + altitudeKm * 1000);
+        const double pitch = std::clamp(0.20 + 0.32 * std::log10(std::max(1.0, altitudeKm)), 0.14, 1.48);
+        const double approachBlend = std::clamp(
+            std::log10(std::max(1.0, altitudeKm) / 1.2) / std::log10(30.0 / 1.2), 0.0, 1.0);
+        const double easedPitch = 0.22 + approachBlend * (pitch - 0.22);
+        view.forward = unit(localTangent * std::cos(easedPitch) - normal * std::sin(easedPitch));
+        view.right = unit(cross(view.forward, normal));
+        view.up = cross(view.right, view.forward);
+        view.nearPlane = std::max(0.3, altitudeKm * 0.1);
+        return view;
+    }
+
+    void advanceLanding(double elapsed) {
+        if (!landing_.active) return;
+        landing_.elapsed += elapsed;
+        if (landing_.elapsed < landing_.duration) return;
+        const Camera landed = landingView();
+        landing_.active = false;
+        // Hand the pose to the free camera so the player can walk from the
+        // touchdown point instead of being stuck at the last frame.
+        freeView_ = true;
+        flight_.reset(landed.eye, landed.forward, landed.up);
+        flightSpeed_ = std::clamp((length(landed.eye) - planetRadius) * 0.05, 1.0, 1000000.0);
+        constrainFreeCamera();
+        repaintButtons();
+        updateFooter();
+    }
+
+    // Screen point to planet surface direction, using the renderer's projection
+    // extents (1.92 vertical half-tangent).
+    bool pickSurfaceAt(int px, int py, Vec& surfaceDirection) const {
+        if (!viewport_) return false;
+        RECT client{};
+        GetClientRect(viewport_, &client);
+        const double width = std::max(1L, client.right), height = std::max(1L, client.bottom);
+        if (px < 0 || py < 0 || px > width || py > height) return false;
+        const Camera view = cameraNow();
+        const double xScale = 1.92 * height / width, yScale = 1.92;
+        const double ndcX = (2.0 * px / width - 1.0) * xScale;
+        const double ndcY = (1.0 - 2.0 * py / height) * yScale;
+        const Vec direction = unit(view.forward + view.right * ndcX + view.up * ndcY);
+        const double projected = dot(view.eye, direction);
+        const double discriminant = projected * projected - (dot(view.eye, view.eye) - planetRadius * planetRadius);
+        if (discriminant <= 0) return false;
+        const double distance = -projected - std::sqrt(discriminant);
+        if (distance <= 0) return false;
+        surfaceDirection = unit(view.eye + direction * distance);
+        return true;
+    }
+
+    bool pickSurfaceAtCenter(Vec& surfaceDirection) const {
+        RECT client{};
+        GetClientRect(viewport_, &client);
+        return pickSurfaceAt(int(client.right / 2), int(client.bottom / 2), surfaceDirection);
+    }
+
+    Camera cameraNow() const {
         const auto textureSeed = std::uint32_t((opts_.seed ^ (opts_.seed >> 32)) % 1021);
         if (freeView_) {
             return {flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
@@ -1134,6 +1256,8 @@ private:
         return {eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
                 lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_};
     }
+
+    Camera camera() const { return landing_.active ? landingView() : cameraNow(); }
 
     Vec cloudFlightTarget(const RenderSettings& settings) const {
         // A daylit weather front in the default seed. A fixed planet-space
@@ -1316,6 +1440,51 @@ private:
             report << "frame " << i << ' ' << length(view.eye) - planetRadius << " m "
                    << std::chrono::duration<double>(Clock::now() - timing).count() << " s\n";
         }
+        return 0;
+    }
+
+    // Renders the interactive landing path exactly as the Land button drives it:
+    // pick the point under the screen centre, then sample camera()'s landing shot.
+    int captureLand() {
+        std::filesystem::create_directories(opts_.captures);
+        SetWindowPos(window_, nullptr, 0, 0, 960, 720, SWP_NOMOVE | SWP_NOZORDER);
+        renderer_->setClipmapLines({});
+        yaw_ = 0.13;
+        pitch_ = 0.16;
+        orbitDistance_ = 2.5 * planetRadius;
+        surface_ = false;
+        freeView_ = false;
+        Vec target;
+        if (opts_.descentYawDeg != 0.0 || opts_.descentAimBackKm > 0.0) {
+            // Aimed demo landing: start from the recorded orbit pose and keep the
+            // touchdown on the corridor's cloudy spot, otherwise the centre pick
+            // lands in the clear and the clip shows no deck at all.
+            const Camera start = descentCamera(0.0);
+            // Touch down where the recorded corridor ends: that spot was chosen
+            // precisely because a deck sits over it.
+            const Camera touchdown = descentCamera(1.0);
+            beginLandingAt(start.eye, unit(touchdown.eye));
+            ensureLandingTrack({});
+            freeView_ = false;
+            detachInvoker();
+        } else if (pickSurfaceAtCenter(target)) beginLanding(target);
+        else beginLanding(cloudFlightTarget(opts_.render));
+        const int frames = std::max(2, opts_.descentFrames);
+        renderer_->resetTemporalHistory();
+        Camera probe = landingView();
+        probe.settings.taaCutDistanceKm = 2000;
+        for (int i = 0; i < 24; ++i) drawTerrain(probe, {});
+        std::ofstream report(opts_.captures / "land.txt");
+        report << "frames=" << frames << " duration=" << landing_.duration << " start_km=" << landing_.startKm
+               << " angle=" << landing_.trackAngle << '\n';
+        for (int i = 0; i < frames; ++i) {
+            landing_.elapsed = landing_.duration * double(i) / (frames - 1);
+            Camera view = landingView();
+            view.settings.taaCutDistanceKm = 2000;
+            drawTerrain(view, {}, opts_.captures / ("frame-" + std::to_string(i) + ".bmp"));
+            report << "frame " << i << ' ' << length(view.eye) - planetRadius << " m\n";
+        }
+        landing_.active = false;
         return 0;
     }
 
@@ -2629,7 +2798,8 @@ private:
             }
             freeView_ = !freeView_;
             constrainFreeCamera();
-        } else if (command == Tint) lodTint_ = !lodTint_;
+        } else if (command == Land) { if (landing_.active) { landing_.active = false; } else { Vec target; if (pickSurfaceAtCenter(target)) beginLanding(target); } }
+        else if (command == Tint) lodTint_ = !lodTint_;
         else if (command == Wireframe) wireframe_ = !wireframe_;
         else if (command == Atmosphere) opts_.render.atmosphereEnabled = !opts_.render.atmosphereEnabled;
         else if (command == Clouds) opts_.render.cloudsEnabled = !opts_.render.cloudsEnabled;
@@ -2682,6 +2852,7 @@ private:
         else if (code == 'F') action(View);
         else if (code == 'L') action(Tint);
         else if (code == 'K') action(Ranges);
+        else if (code == 'G') action(Land);
         else if (code == VK_F2) action(Wireframe);
         else if (code == VK_F3) { opts_.render.vsyncEnabled = !opts_.render.vsyncEnabled; updateFooter(); }
         else if (code == VK_F4) {opts_.render.freeCameraGroundGuard=!opts_.render.freeCameraGroundGuard;constrainFreeCamera();updateFooter();}
@@ -3035,7 +3206,8 @@ private:
         constrainFreeCamera();
     }
     void updateCameraInfo(const Camera& view) {
-        const auto mode = freeView_ ? std::wstring(L"Free") : controlling_
+        const auto mode = landing_.active ? std::to_wstring(int(100 * std::clamp(landing_.elapsed / landing_.duration, 0.0, 1.0))) + L"% Landing"
+            : freeView_ ? std::wstring(L"Free") : controlling_
             ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
         const Vec localEye=view.eye-view.planetCenter;
         const double agl=length(localEye)-cameraTerrainRadius(localEye);
@@ -3093,7 +3265,8 @@ private:
                             (button == Tint && lodTint_) || (button == Ranges && showRanges_) ||
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
-                            (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled);
+                            (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled) ||
+                            (button == Land && landing_.active);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const HBRUSH fill = CreateSolidBrush(active ? RGB(34, 72, 88) : pressed ? RGB(52, 65, 84) : RGB(31, 42, 58));
         FillRect(item.hDC, &item.rcItem, fill);
@@ -3169,17 +3342,28 @@ private:
         switch (message) {
             case WM_ERASEBKGND: return 1;
             case WM_LBUTTONDOWN:
-            case WM_RBUTTONDOWN:
-                if (message == WM_RBUTTONDOWN && !app->freeView_) break;
                 SetCapture(window);
                 SetFocus(window);
                 app->dragging_ = true;
                 app->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                app->press_ = app->mouse_;
+                app->pressClick_ = true;
+                app->pressMoved_ = false;
+                return 0;
+            case WM_RBUTTONDOWN:
+                if (!app->freeView_) break;
+                SetCapture(window);
+                SetFocus(window);
+                app->dragging_ = true;
+                app->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                app->pressClick_ = false;
                 return 0;
             case WM_MOUSEMOVE:
                 if (app->dragging_) {
                     const POINT next{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                     const double dx = (next.x - app->mouse_.x) * 0.006, dy = (next.y - app->mouse_.y) * 0.006;
+                    // A click that never moved is a landing pick, not a drag.
+                    if (std::abs(next.x - app->press_.x) + std::abs(next.y - app->press_.y) > 5) app->pressMoved_ = true;
                     if (app->freeView_) {
                         app->flight_.look(dx, -dy);
                     } else if (app->surface_) {
@@ -3193,7 +3377,17 @@ private:
                 }
                 return 0;
             case WM_LBUTTONUP:
-            case WM_RBUTTONUP: if (GetCapture() == window) ReleaseCapture(); return 0;
+            case WM_RBUTTONUP: {
+                if (message == WM_LBUTTONUP && app->pressClick_ && !app->pressMoved_ && !app->freeView_ &&
+                    !app->landing_.active) {
+                    // Click anywhere on the globe and drop straight onto it.
+                    Vec target;
+                    if (app->pickSurfaceAt(GET_X_LPARAM(l), GET_Y_LPARAM(l), target)) app->beginLanding(target);
+                }
+                app->pressClick_ = false;
+                if (GetCapture() == window) ReleaseCapture();
+                return 0;
+            }
             case WM_CAPTURECHANGED: app->dragging_ = false; return 0;
             case WM_MOUSEWHEEL: {
                 const double factor = std::pow(0.84, double(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA);
@@ -3214,6 +3408,7 @@ private:
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};
+    LandingShot landing_;
     Planet planet_;
     int method_, pending_{};
     HWND window_{}, viewport_{};
@@ -3255,7 +3450,8 @@ private:
     bool freeView_{}, controlling_{}, manualControl_{};
     FreeCamera flight_;
     double flightSpeed_{200};
-    POINT mouse_{};
+    POINT mouse_{}, press_{};
+    bool pressClick_{}, pressMoved_{};
     double simulationTime_{}, streamMs_{}, fps_{};
     int streamBuilt_{};
     double yaw_{0.13}, pitch_{0.16}, orbitDistance_{2.5 * planetRadius}, bearing_{0.42}, elevation_{0.90}, surfaceDistance_{defaultSurfaceDistance};
@@ -3285,6 +3481,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
+
+
+
+
+
+
+
+
+
 
 
 
