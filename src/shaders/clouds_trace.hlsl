@@ -115,7 +115,12 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             // rim lands on the lit side and disappears on the shadow side).
             // Without it the outline of every cell is a hard luminance step:
             // real cumulus at this altitude always show a bright fringe.
-            float rim = saturate(alpha * (1 - alpha) * 4) * pow(transmittance, 1.2) * sun.x;
+            // The alpha gate keeps the rim off samples that barely register: a
+            // hair of cloud gave alpha*(1-alpha) a small but non-zero value, and
+            // multiplied by 16 the fringe lit up as single-pixel white flecks
+            // wherever a distant tower's edge was near the march step size.
+            float rim = saturate(alpha * (1 - alpha) * 4) * smoothstep(0.15, 0.35, alpha)
+                        * pow(transmittance, 1.2) * sun.x;
             // Light entering from the top decays as it penetrates the layer.
             // Without this term the whole deck is lit uniformly and every puff
             // reads as a flat paper cut-out, which is the main reason the field
