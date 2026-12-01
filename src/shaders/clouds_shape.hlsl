@@ -125,7 +125,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     shape = lerp(0.5, shape, detail);
     // Convective regimes get sharper edges and a higher extinction so towers
     // read as solid; shallow regimes stay diffuse and low-density.
-    float edgeGain = lerp(4.2, 6.0, weather.y);
+    float edgeGain = lerp(7.5, 10.5, weather.y);
     float amount = saturate((shape - 0.60 + weather.x * 0.22) * edgeGain);
     // Each band already fades itself out at its own Nyquist limit, so the hard
     // gate that used to sit in front of them only ever suppressed the mid range:
@@ -157,7 +157,38 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // body occupies the same column the veil is pulled back, so a cell reads as
     // solid cloud standing out of a low haze instead of a lit dome behind gauze.
     float body = saturate(amount * profile);
-    return amount * profile * lerp(0.75, 1.35, weather.y) + sheet * (1 - 0.58 * body);
+    float density = amount * profile * lerp(0.75, 1.35, weather.y);
+    // Billows: the one thing the density was missing. Everything above varies
+    // smoothly along the vertical axis -- the dome is an analytic curve, the
+    // outline bands only bite a boundary that is already clipped, and once
+    // `amount` saturates at 1 the body is homogeneous. So a camera flying in or
+    // out of a layer only ever sees its density ramp up and down, and the
+    // interior reads as one wall of fog with a vertical gradient on it. A
+    // zero-mean 3D field sampled with its vertical axis stretched 2.4x carves
+    // lumps about a kilometre tall through the body, so crossing the layer
+    // passes through clumps and gaps instead of a gradient. Zero mean is what
+    // keeps this harmless: the column average, and with it the coverage
+    // calibration, does not move, and the band fades on its own footprint so
+    // orbit views (which never see an interior) stay as they were.
+    //   The second band is the tendril scale, two generations down; it is only
+    // alive within a couple of kilometres of the camera, which is exactly the
+    // moment the layer is being entered or left.
+    [branch] if (density > 0.001 && cloudShape.z > 0) {
+        float3 billowPosition = streetPosition + normalize(position) * ((height - localBase) * 2.4);
+        float billow = cloudDetailBand(billowPosition, detailFootprint,
+                                       cloudShape.y * 1.25, float3(0.17, 0.63, 0.31));
+        float tendril = cloudDetailBand(billowPosition.zxy, detailFootprint,
+                                        cloudShape.y * 0.42, float3(0.43, 0.21, 0.87));
+        density *= saturate(1 + cloudShape.z * (11.0 * billow + 5.0 * tendril));
+        // Let the shading see the billows too. localHeight is otherwise purely
+        // analytic, so an interior rendered against a wall of fog still gets one
+        // smooth vertical ramp no matter how much the density is carved: lit
+        // lobes and shaded pockets have to appear in the light, not only in the
+        // transmittance. Bumping the returned height by the same field puts the
+        // lumps into the shade and ambient terms together.
+        localHeight = saturate(localHeight + billow * 1.6);
+    }
+    return density + sheet * (1 - 0.58 * body);
 }
 
 
