@@ -73,8 +73,8 @@ struct Options {
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool descentCaptures{};
-    int descentFrames{120};
-    double descentStartKm{4200}, descentEndKm{0.9};
+    int descentFrames{240};
+    double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -211,6 +211,7 @@ Options readOptions() {
         else if (option == L"--descent-frames") result.descentFrames = integer();
         else if (option == L"--descent-start-km") result.descentStartKm = parseInvokerNumber(next());
         else if (option == L"--descent-end-km") result.descentEndKm = parseInvokerNumber(next());
+        else if (option == L"--descent-track-km") result.descentTrackKm = parseInvokerNumber(next());
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
         else if (option == L"--capture-invoker-stress") {
@@ -1187,16 +1188,23 @@ private:
         // drifting down at a constant rate.
         const double drop = 1 - std::pow(1 - progress, 2.4);
         const double altitudeKm = startKm - (startKm - endKm) * drop;
-        const double lateralKm = (startKm - endKm) * drop * 0.0014;
-        view.eye = normal * (planetRadius + altitudeKm * 1000) + tangent * (lateralKm * 1000);
+        // Ground track: the eye follows a great circle instead of dropping
+        // straight down, so the shot covers real terrain before touchdown
+        // rather than hovering over one spot. Fast early, bleeding to zero at
+        // the flare, matching the altitude curve.
+        const double trackKm = opts_.descentTrackKm * (1 - std::pow(1 - progress, 2.0));
+        const double bearing = trackKm * 1000 / planetRadius;
+        const Vec localNormal = unit(normal * std::cos(bearing) + tangent * std::sin(bearing));
+        const Vec localTangent = unit(normal * -std::sin(bearing) + tangent * std::cos(bearing));
+        view.eye = localNormal * (planetRadius + altitudeKm * 1000);
         // Pitch follows the altitude, not the clock: steep over the planet in
         // orbit, tilting to a shallow approach attitude only once the eye is
         // inside the last tens of kilometres. Keying it to progress tilted the
         // camera to 17 degrees while still 800 km up, which read as flying over
         // the limb instead of descending.
         const double pitch = std::clamp(0.20 + 0.32 * std::log10(std::max(1.0, altitudeKm)), 0.14, 1.48);
-        view.forward = unit(tangent * std::cos(pitch) - normal * std::sin(pitch));
-        view.right = unit(cross(view.forward, normal));
+        view.forward = unit(localTangent * std::cos(pitch) - localNormal * std::sin(pitch));
+        view.right = unit(cross(view.forward, localNormal));
         view.up = cross(view.right, view.forward);
         view.nearPlane = std::max(0.3, altitudeKm * 0.1);
         view.timeSeconds = progress * 24;
@@ -3191,4 +3199,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
 
