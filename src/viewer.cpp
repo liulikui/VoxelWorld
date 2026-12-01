@@ -72,6 +72,9 @@ struct Options {
     InvokerSettings invoker;
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
+    bool descentCaptures{};
+    int descentFrames{120};
+    double descentStartKm{4200}, descentEndKm{0.9};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -204,6 +207,10 @@ Options readOptions() {
         else if (option == L"--capture-materials") {result.captures=next();result.materialCaptures=true;}
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
+        else if (option == L"--capture-descent") { result.captures = next(); result.descentCaptures = true; }
+        else if (option == L"--descent-frames") result.descentFrames = integer();
+        else if (option == L"--descent-start-km") result.descentStartKm = parseInvokerNumber(next());
+        else if (option == L"--descent-end-km") result.descentEndKm = parseInvokerNumber(next());
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
         else if (option == L"--capture-invoker-stress") {
@@ -466,6 +473,7 @@ public:
                    << "\ncamera_follow_keeps_cruising=passed\ncruise_while_terrain_pending=passed\nscenarios=passed\n";
             return 0;
         }
+        if (opts_.descentCaptures) return captureDescent();
         if (opts_.cloudFlightCaptures) return captureCloudFlight();
         if (opts_.cloudFlight) return replayCloudFlight();
         if (opts_.lodRangeCaptures) return captureLodRanges();
@@ -1160,6 +1168,61 @@ private:
             drawTerrain(view, {});
             if (progress >= 1) return 0;
         }
+    }
+
+    // Monotonic descent from orbit to just above the ground, for a single
+    // continuous shot. The eye slides along a tangent while the altitude falls
+    // exponentially, and the pitch eases from straight down to a shallow
+    // approach angle, so the clip reads as a landing rather than a zoom.
+    Camera descentCamera(double progress) const {
+        Camera view = camera();
+        view.settings.cloudsEnabled = true;
+        const Vec target = cloudFlightTarget(view.settings);
+        const Vec normal = unit(target);
+        const Vec tangent = unit(frameAt(normal)[0]);
+        const double startKm = opts_.descentStartKm, endKm = opts_.descentEndKm;
+        // Altitude falls on a (1 - t)^2.4 curve: the eye covers most of the
+        // distance in the first third and then bleeds off speed continuously,
+        // so the clip reads as an approach flaring into a touchdown instead of
+        // drifting down at a constant rate.
+        const double drop = 1 - std::pow(1 - progress, 2.4);
+        const double altitudeKm = startKm - (startKm - endKm) * drop;
+        const double lateralKm = (startKm - endKm) * drop * 0.0014;
+        view.eye = normal * (planetRadius + altitudeKm * 1000) + tangent * (lateralKm * 1000);
+        // Pitch follows the altitude, not the clock: steep over the planet in
+        // orbit, tilting to a shallow approach attitude only once the eye is
+        // inside the last tens of kilometres. Keying it to progress tilted the
+        // camera to 17 degrees while still 800 km up, which read as flying over
+        // the limb instead of descending.
+        const double pitch = std::clamp(0.20 + 0.32 * std::log10(std::max(1.0, altitudeKm)), 0.14, 1.48);
+        view.forward = unit(tangent * std::cos(pitch) - normal * std::sin(pitch));
+        view.right = unit(cross(view.forward, normal));
+        view.up = cross(view.right, view.forward);
+        view.nearPlane = std::max(0.3, altitudeKm * 0.1);
+        view.timeSeconds = progress * 24;
+        return view;
+    }
+
+    int captureDescent() {
+        std::filesystem::create_directories(opts_.captures);
+        SetWindowPos(window_, nullptr, 0, 0, 960, 720, SWP_NOMOVE | SWP_NOZORDER);
+        renderer_->setClipmapLines({});
+        const int frames = std::max(2, opts_.descentFrames);
+        renderer_->resetTemporalHistory();
+        Camera probe = descentCamera(0.999);
+        probe.settings.taaCutDistanceKm = 2000;
+        for (int i = 0; i < 24; ++i) drawTerrain(probe, {});
+        std::ofstream report(opts_.captures / "descent.txt");
+        report << "frames=" << frames << '\n';
+        for (int i = 0; i < frames; ++i) {
+            Camera view = descentCamera(double(i) / (frames - 1));
+            view.settings.taaCutDistanceKm = 2000;
+            const auto timing = Clock::now();
+            drawTerrain(view, {}, opts_.captures / ("frame-" + std::to_string(i) + ".bmp"));
+            report << "frame " << i << ' ' << length(view.eye) - planetRadius << " m "
+                   << std::chrono::duration<double>(Clock::now() - timing).count() << " s\n";
+        }
+        return 0;
     }
 
     int captureCloudFlight() {
@@ -3128,3 +3191,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+

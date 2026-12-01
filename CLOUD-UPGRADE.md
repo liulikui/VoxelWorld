@@ -493,3 +493,16 @@ return 0.22 + 0.78 * exp(-optical);
 - `traceCloud()` 的 `shade` 仍按**全局 h** 计算，而 `cloudSample()` 已经按局部 h 定义云体；层幕在全局 h 很低的位置会被算成"最暗"，这也是层幕偏灰的一部分原因。把局部 h 传回光照是明确的下一步。
 
 以上改动已提交至 `feature/cloud-weather-map`。
+
+## 第十二轮：轨道→降落的单镜头录制
+
+新增 `--capture-descent <dir>`（配套 `--descent-frames N`、`--descent-start-km`、`--descent-end-km`）和 `descentCamera()`，用来一次连续地把镜头从轨道送到地表，再交给 ffmpeg 合成 mp4。
+
+**相机设计**
+- **速度从快到慢**：高度按 `alt = start - (start-end) * (1 - (1-t)^2.4)` 变化，导数为 `2.4(1-t)^1.4`，起步最快、越接近地面越慢，落地前几乎没有下降，读出"拉平落地"的手感，而不是匀速下滑。
+- **俯仰按高度查表**：`pitch = clamp(0.20 + 0.32*log10(max(1, alt_km)), 0.14, 1.48)`。轨道上 75° 俯视，300 km 约 57°，30 km 约 38°，落地约 13° 的近水平。
+- 前两版试错都记在这里：按进度插值俯仰会在 800 km 高度就把镜头压到 17°，画面变成"贴着边缘飞"；直接对准地面点（look-at）则因前置距离太大，一开始就看地平线、行星只剩下半屏。按高度调度才同时满足"轨道看球、低空看地平线"。
+
+**输出**：180 帧 960×720，24 fps，7.5 s；`temp/descent-mars-01.mp4`（1.8 MB）。火星预设用积云场参数（base 3 / 厚 8 / coverage 0.62 / density 1.8 / formation 18 / streets 0.8）。
+
+**编码注意**：这台机器没有 libx264，`h264_qsv` / `h264_amf` / `h264_mf` 初始化全部失败（无可用 GPU 会话），最终用 ffmpeg 的 `mpeg4 -q:v 1` 软件编码；如需通用 H.264，得装一份带 libx264 的 ffmpeg。
