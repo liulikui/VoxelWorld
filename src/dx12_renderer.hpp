@@ -74,7 +74,10 @@ public:
     void resetTemporalHistory();
     void enableCloudGpuTiming();
     void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
-    void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
+    // presentFrame=false renders and submits without presenting: used by cloud
+    // probe frames, which must not replace the view the user is looking at.
+    void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false,
+              bool presentFrame = true);
     // Cloud occupancy probe: ask the next draw() to also copy the half-resolution
     // cloud transmittance target back, then read it on the host. This is the only
     // authoritative answer to "is there a deck over this direction" -- the

@@ -876,7 +876,8 @@ struct Dx12Renderer::Impl {
         return true;
     }
 
-    void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline) {
+    void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline,
+              bool presentFrame) {
         RECT rect{}; GetClientRect(window, &rect);
         if (rect.right <= 0 || rect.bottom <= 0) return;
         if (width != UINT(rect.right) || height != UINT(rect.bottom)) {
@@ -997,12 +998,18 @@ struct Dx12Renderer::Impl {
         frame.previousForward[3] = float(previous.nearPlane);
         frame.jitter[0] = jitterNdc[0]; frame.jitter[1] = jitterNdc[1];
         frame.jitter[2] = previousJitter[0]; frame.jitter[3] = previousJitter[1];
-        frame.taa[0] = settings.taaEnabled ? 1.0f : 0.0f; frame.taa[1] = validHistory ? 1.0f : 0.0f;
+        // A probe frame is a different pose from the one the history was built
+        // for, so neither temporal buffer may be sampled: the reprojection would
+        // fold the previous view's clouds into the occupancy readout and move
+        // the deck hundreds of kilometres. Read the raw frame instead, and
+        // drop the history the probe frame overwrites.
+        const bool probeFrame = cloudProbePending;
+        frame.taa[0] = settings.taaEnabled ? 1.0f : 0.0f; frame.taa[1] = validHistory && !probeFrame ? 1.0f : 0.0f;
         frame.taa[2] = float(settings.taaHistoryWeight); frame.taa[3] = float(settings.taaVarianceGamma);
         frame.taaFilter[0] = float(settings.taaMotionResponse); frame.taaFilter[1] = float(settings.taaDepthThreshold);
         frame.taaFilter[2] = float(settings.taaSharpen); frame.taaFilter[3] = float(temporalFrame % 1024);
         frame.cloudTemporal[0] = cloudAccumulation ? 1.0f : 0.0f;
-        frame.cloudTemporal[1] = validHistory && cloudAccumulation ? 1.0f : 0.0f;
+        frame.cloudTemporal[1] = validHistory && cloudAccumulation && !probeFrame ? 1.0f : 0.0f;
         frame.cloudTemporal[2] = float(settings.cloudHistoryWeight); frame.cloudTemporal[3] = float(settings.cloudSampling);
         frame.cloudTemporalFilter[0] = float(settings.cloudDepthThreshold);
         frame.cloudTemporalFilter[1] = cloudAccumulation ? float(settings.cloudRayJitter) : 0.0f;
@@ -1203,8 +1210,12 @@ struct Dx12Renderer::Impl {
         const auto closeResult=list->Close();checkValidation();
         require(closeResult, "Close draw command list");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
+        // A probe frame only exists to read the cloud target back; keeping it off
+        // the swap chain means the view behind the progress readout stays put
+        // instead of flickering to a 900 km downward shot for one vblank.
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
-        const HRESULT presented = swap->Present(settings.vsyncEnabled?1:0,presentFlags); wait(); require(presented, "Present frame");
+        const HRESULT presented = presentFrame
+            ? swap->Present(settings.vsyncEnabled?1:0,presentFlags) : S_OK; wait(); require(presented, "Present frame");
         if (cloudProbePending && cloudRead.resource) {
             const UINT w = cloudRead.footprint.Footprint.Width, h = cloudRead.footprint.Footprint.Height;
             cloudProbeOpacity.assign(SIZE_T(w) * h, 0.0f);
@@ -1264,7 +1275,9 @@ struct Dx12Renderer::Impl {
             cloudTimestampReadback->Unmap(0, &noWrites);
         }
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
-        historyValid = settings.taaEnabled; ++temporalFrame;
+        // The probe frame's buffers are its own pose; nothing downstream may
+        // reproject them as if they belonged to the view camera.
+        historyValid = settings.taaEnabled && !probeFrame; ++temporalFrame;
         if (screenshot.resource) {
             void* bytes = nullptr; require(screenshot.resource->Map(0, nullptr, &bytes), "Read screenshot");
             writeBitmap(capture, static_cast<const std::uint8_t*>(bytes) + screenshot.footprint.Offset,
@@ -1396,8 +1409,9 @@ void Dx12Renderer::setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edit
         throw std::invalid_argument("Invalid volumetric material paint");
     impl_->surfaceEdits=edits;impl_->resetHistory();
 }
-void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture, bool inspectPipeline) {
-    impl_->draw(camera, objects, capture, inspectPipeline);
+void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture, bool inspectPipeline,
+                        bool presentFrame) {
+    impl_->draw(camera, objects, capture, inspectPipeline, presentFrame);
 }
 void Dx12Renderer::requestCloudProbe() { impl_->requestCloudProbe(); }
 bool Dx12Renderer::takeCloudProbe(std::vector<float>& opacity, unsigned& width, unsigned& height) {

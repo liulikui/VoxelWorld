@@ -530,6 +530,17 @@ public:
             const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
             previous = now;
             advanceLanding(elapsed);
+            // One probe slot per frame: the deck search runs alongside the
+            // flight instead of in front of it, and the shot bends onto the
+            // answer once it lands.
+            if (cloudProbe_.active) {
+                if (stepCloudProbe()) {
+                    Vec deck{};
+                    double shift = 0;
+                    if (cloudProbeTarget(deck, shift)) bendLandingOnto(deck, shift);
+                    updateFooter();
+                }
+            }
             const auto physicsStart = Clock::now();
             if (controlling_) moveInvoker(1, 0.25, elapsed, true);
             else moveControlled(elapsed);
@@ -935,7 +946,8 @@ private:
     }
 
     void drawTerrain(const Camera& view, const std::vector<Vertex>& objects,
-                     const std::filesystem::path& capture = {}, bool inspectPipeline = false) {
+                     const std::filesystem::path& capture = {}, bool inspectPipeline = false,
+                     bool presentFrame = true) {
         // World workers only read terrainPages_/chunks. Residency changes the
         // renderer and this separate set, so camera teleport works even while
         // the next CPU generation is still building.
@@ -953,7 +965,7 @@ private:
                 residentTerrainPages_.erase(key);
             }
         }
-        renderer_->draw(view, objects, capture, inspectPipeline);
+        renderer_->draw(view, objects, capture, inspectPipeline, presentFrame);
     }
 
     void bakeTerrainPage(PreparedTerrainPage& prepared, const Chunks& live, const Chunks& staged) const {
@@ -1103,119 +1115,253 @@ private:
 
     // Look for a deck around the picked point, using the GPU. The weather mask
     // lives only in the shader, so the question "where is the nearest cloud"
-    // has to be asked of the shader: render wide downward probes over the area,
-    // read the half-res transmittance target back, and rank the frames by how
-    // much deck they hold. Whatever wins is what the landing shot flies through,
-    // by construction.
-    bool probeCloudTarget(Vec around, Vec& out, double& shiftKm) {
-        const Vec origin = unit(around);
-        const double probeKm = 900.0, pitch = 1.25;
-        // Probe straight over the pick, then rings at 450 and 900 km: at mainline
-        // coverage most of the planet is clear, so the nearest deck can honestly
-        // be several hundred kilometres out and the search has to widen.
-        constexpr int ringSteps = 8;
-        const double ringRadii[] = {450.0, 900.0};
-        const int cells = 48;
-        double best = 0.0, bestShift = 0.0;
+    // has to be asked of the shader: render wide downward probes, read the
+    // half-res transmittance target back, and rank the frames by how much deck
+    // they hold. Whatever wins is what the landing shot bends onto.
+    //
+    // The probes run one slot per presented frame instead of in a blocking
+    // burst: the shot lifts off on the pick straight away and only swings onto
+    // a deck once the search has an answer, so pressing Land never stalls.
+    struct CloudProbe {
+        bool active{};
+        Vec origin{};
+        int slot{-1};           // -1 before the first frame; 0 looks straight down
+        int frames{};
+        double best{}, bestShift{};
         Vec bestTarget{};
-        bool found = false;
-        int frames = 0;
-        for (double ringKm : ringRadii) for (int step = 0; step <= ringSteps; ++step) {
-            if (step == 0 && ringKm > ringRadii[0]) continue;   // centre once, first pass only
-            if (best > 0.12) break;                              // good enough, stop looking
-            const double ringRadians = ringKm / (planetRadius / 1000.0);
-            Vec normal = origin;
-            if (step > 0) {
-                const auto ringBasis = frameAt(origin);
-                const double angle = 2.0 * pi * (step - 1) / ringSteps;
-                normal = unit(origin * std::cos(ringRadians) +
-                              (ringBasis[0] * std::cos(angle) + ringBasis[1] * std::sin(angle)) * std::sin(ringRadians));
-            }
-            const auto basis = frameAt(normal);
-            Camera probe = cameraNow();
-            probe.settings.cloudsEnabled = true;
-            probe.timeSeconds = 0;
-            probe.eye = normal * (planetRadius + probeKm * 1000.0);
-            probe.forward = unit(basis[0] * std::cos(pitch) - normal * std::sin(pitch));
-            probe.right = unit(cross(probe.forward, normal));
-            probe.up = cross(probe.right, probe.forward);
-            probe.nearPlane = 1.0;
-            renderer_->requestCloudProbe();
-            drawTerrain(probe, {});
-            std::vector<float> opacity;
-            unsigned width = 0, height = 0;
-            if (!renderer_->takeCloudProbe(opacity, width, height) || width < 16 || height < 16) continue;
-            ++frames;
-            // A 1.3% deck is a few pixels per cell, so the ranking works on a
-            // blurred occupancy map: cell mean opacity, then each valid cell's
-            // 5x5 neighbourhood mass. That finds a clump's centre, not a sub-cell.
-            const double xScale = 1.92 * double(height) / double(width), yScale = 1.92;
-            const SIZE_T total = SIZE_T(cells) * cells;
-            std::vector<float> mean;
-            std::vector<Vec> targets;
-            std::vector<double> shifts;
-            mean.assign(total, 0.0f);
-            targets.assign(total, Vec{});
-            shifts.assign(total, -1.0);
-            for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
-                const int x0 = int(double(gx) * width / cells), x1 = std::max(x0 + 1, int(double(gx + 1) * width / cells));
-                const int y0 = int(double(gy) * height / cells), y1 = std::max(y0 + 1, int(double(gy + 1) * height / cells));
-                double sum = 0.0; int count = 0;
-                for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { sum += opacity[SIZE_T(y) * width + x]; ++count; }
-                if (!count) continue;
-                const SIZE_T index = SIZE_T(gy) * cells + gx;
-                mean[index] = float(sum / count);
-                const double u = (gx + 0.5) / cells, v = (gy + 0.5) / cells;
-                const double ndcX = (2.0 * u - 1.0) * xScale, ndcY = (1.0 - 2.0 * v) * yScale;
-                const Vec direction = unit(probe.forward + probe.right * ndcX + probe.up * ndcY);
-                const double projected = dot(probe.eye, direction);
-                const double discriminant = projected * projected - (dot(probe.eye, probe.eye) - planetRadius * planetRadius);
-                if (discriminant <= 0) continue;
-                const double distance = -projected - std::sqrt(discriminant);
-                if (distance <= 0) continue;
-                const Vec target = unit(probe.eye + direction * distance);
-                const double shift = std::acos(std::clamp(dot(target, origin), -1.0, 1.0)) * planetRadius / 1000.0;
-                if (shift > 800.0) continue;
-                targets[index] = target; shifts[index] = shift;
-            }
-            for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
-                const SIZE_T index = SIZE_T(gy) * cells + gx;
-                if (shifts[index] < 0) continue;
-                double sum = 0.0; int count = 0;
-                for (int wy = std::max(0, gy - 2); wy <= std::min(cells - 1, gy + 2); ++wy)
-                    for (int wx = std::max(0, gx - 2); wx <= std::min(cells - 1, gx + 2); ++wx) {
-                        const SIZE_T neighbor = SIZE_T(wy) * cells + wx;
-                        if (shifts[neighbor] < 0) continue;
-                        sum += mean[neighbor]; ++count;
-                    }
-                if (!count) continue;
-                const double blob = sum / count;
-                // Density decides; distance only breaks ties, because the nearest
-                // deck is often hundreds of kilometres away on this coverage.
-                const double focus = 1.0 - std::min(1.0, shifts[index] / 800.0);
-                const double score = blob * (0.5 + 0.5 * focus);
-                if (score > best) { best = score; bestShift = shifts[index]; bestTarget = targets[index]; found = true; }
-            }
-        }
-        probeNote_ = "frames=" + std::to_string(frames) + " best=" + std::to_string(best) +
-                     " shift=" + std::to_string(bestShift);
-        if (!found || best <= 0.03) return false;
-        out = bestTarget;
-        shiftKm = bestShift;
-        return true;
+        bool found{};
+        bool refined{};
+        std::string refineNote{"not run"};
+        std::string note{"skipped"};
+    };
+
+    Camera probeCameraAt(Vec normal, double probeKm, double pitch = 1.25) const {
+        const auto basis = frameAt(normal);
+        Camera probe = cameraNow();
+        probe.settings.cloudsEnabled = true;
+        probe.timeSeconds = 0;
+        probe.eye = normal * (planetRadius + probeKm * 1000.0);
+        probe.forward = unit(basis[0] * std::cos(pitch) - normal * std::sin(pitch));
+        probe.right = unit(cross(probe.forward, normal));
+        probe.up = cross(probe.right, probe.forward);
+        probe.nearPlane = 1.0;
+        return probe;
     }
 
-    // Move the picked point onto the nearest deck, so a landing anywhere still
-    // gets a reason to be there. Falls back to the pick when nothing is close.
-    Vec snapToCloud(Vec picked) {
-        Vec target;
-        double shift = 0;
-        if (probeCloudTarget(picked, target, shift)) {
-            landingShiftKm_ = shift;
-            return target;
+    // Slot 0 looks straight down over the pick; slots 1..16 walk two rings of
+    // 450 and 900 km, because at mainline coverage most of the planet is clear
+    // and the nearest deck can honestly be several hundred kilometres out.
+    Camera probeCameraFor(Vec origin, int slot) const {
+        constexpr int ringSteps = 8;
+        const double ringRadii[] = {450.0, 900.0};
+        Vec normal = origin;
+        if (slot > 0) {
+            const int ring = std::min((slot - 1) / ringSteps, 1);
+            const double ringRadians = ringRadii[ring] / (planetRadius / 1000.0);
+            const auto ringBasis = frameAt(origin);
+            const double angle = 2.0 * pi * ((slot - 1) % ringSteps + 1) / ringSteps;
+            normal = unit(origin * std::cos(ringRadians) +
+                          (ringBasis[0] * std::cos(angle) + ringBasis[1] * std::sin(angle)) * std::sin(ringRadians));
         }
-        landingShiftKm_ = 0.0;
-        return picked;
+        return probeCameraAt(normal, 900.0);
+    }
+
+    void beginCloudProbe(Vec around) {
+        cloudProbe_ = {};
+        cloudProbe_.origin = unit(around);
+        cloudProbe_.active = true;
+    }
+
+    // The wide pass resolves a couple of hundred kilometres per cell, so its
+    // winner can sit on a clump's shoulder rather than on it, and the shot then
+    // lands beside the deck instead of under it. Close passes tighten the answer:
+    // at 300 km a cell is a few tens of kilometres, at 90 km it is a few. Each
+    // pass re-centres on the clump's weighted middle rather than on its
+    // brightest cell, because the point is to end up underneath the thing.
+    void refineCloudProbe(double probeKm, double radiusKm) {
+        // The close passes spend their resolution on precision instead: 96 cells
+        // over a pass low enough that each covers ~a dozen kilometres.
+        const int cells = 96;
+        const Vec over = cloudProbe_.bestTarget;
+        // Nearly straight down: the question here is how much deck sits above
+        // this column, and a tilted ray integrates a long slanted path through
+        // the layer, which reads thick dozens of kilometres beside the clump.
+        Camera probe = probeCameraAt(over, probeKm, 1.52);
+        renderer_->requestCloudProbe();
+        drawTerrain(probe, {}, {}, false, false);
+        std::vector<float> opacity;
+        unsigned width = 0, height = 0;
+        if (!renderer_->takeCloudProbe(opacity, width, height) || width < 16 || height < 16) {
+            cloudProbe_.refineNote = "no frame " + std::to_string(width) + "x" + std::to_string(height);
+            return;
+        }
+        ++cloudProbe_.frames;
+        cloudProbe_.refineNote = "ok " + std::to_string(width) + "x" + std::to_string(height);
+        const double xScale = 1.92 * double(height) / double(width), yScale = 1.92;
+        const SIZE_T total = SIZE_T(cells) * cells;
+        std::vector<float> mean(total, 0.0f);
+        std::vector<Vec> targets(total);
+        std::vector<bool> landed(total, false);
+        for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
+            const int x0 = int(double(gx) * width / cells), x1 = std::max(x0 + 1, int(double(gx + 1) * width / cells));
+            const int y0 = int(double(gy) * height / cells), y1 = std::max(y0 + 1, int(double(gy + 1) * height / cells));
+            double sum = 0.0; int count = 0;
+            for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { sum += opacity[SIZE_T(y) * width + x]; ++count; }
+            if (!count) continue;
+            const SIZE_T index = SIZE_T(gy) * cells + gx;
+            mean[index] = float(sum / count);
+            const double u = (gx + 0.5) / cells, v = (gy + 0.5) / cells;
+            const Vec direction = unit(probe.forward + probe.right * ((2.0 * u - 1.0) * xScale) +
+                                       probe.up * ((1.0 - 2.0 * v) * yScale));
+            const double projected = dot(probe.eye, direction);
+            const double discriminant = projected * projected - (dot(probe.eye, probe.eye) - planetRadius * planetRadius);
+            if (discriminant <= 0) continue;
+            const double distance = -projected - std::sqrt(discriminant);
+            if (distance <= 0) continue;
+            targets[index] = unit(probe.eye + direction * distance);
+            // Only the near-vertical part of the frame is trustworthy: cells
+            // whose rays graze the layer see a much longer path through it and
+            // read far too bright, which is what used to drag the answer off
+            // towards the horizon.
+            const double offset = std::acos(std::clamp(dot(targets[index], over), -1.0, 1.0)) * planetRadius / 1000.0;
+            if (offset > radiusKm) continue;
+            landed[index] = true;
+        }
+        double peak = 0.0;
+        Vec peakTarget{};
+        bool found = false;
+        for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
+            const SIZE_T index = SIZE_T(gy) * cells + gx;
+            if (!landed[index]) continue;
+            double sum = 0.0; int count = 0;
+            for (int wy = std::max(0, gy - 1); wy <= std::min(cells - 1, gy + 1); ++wy)
+                for (int wx = std::max(0, gx - 1); wx <= std::min(cells - 1, gx + 1); ++wx) {
+                    const SIZE_T neighbor = SIZE_T(wy) * cells + wx;
+                    if (!landed[neighbor]) continue;
+                    sum += mean[neighbor]; ++count;
+                }
+            if (!count) continue;
+            const double blob = sum / count;
+            if (blob > peak) { peak = blob; peakTarget = targets[index]; found = true; }
+        }
+        // If the close pass finds nothing solid under the wide guess, the guess
+        // was mostly blur: keep it, but do not pretend a deck is there.
+        if (!found || peak < 0.05) return;
+        // Weighted centroid of the clump: the opening frame of the pass sits on
+        // the deck's side, and landing under its middle is the whole point.
+        Vec centre{};
+        double weight = 0.0;
+        const float floor = float(peak) * 0.45f;
+        for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
+            const SIZE_T index = SIZE_T(gy) * cells + gx;
+            if (!landed[index] || mean[index] < floor) continue;
+            centre = centre + targets[index] * mean[index];
+            weight += mean[index];
+        }
+        if (weight > 0.0) peakTarget = unit(centre);
+        cloudProbe_.bestTarget = peakTarget;
+        cloudProbe_.bestShift =
+            std::acos(std::clamp(dot(peakTarget, cloudProbe_.origin), -1.0, 1.0)) * planetRadius / 1000.0;
+        cloudProbe_.best = peak;
+    }
+
+    // One slot per call: draw without presenting (the frame on screen stays the
+    // view it was), read the opacity field back and score it. Returns true once
+    // the search is over. The extra draw costs a frame's stutter, not a stall.
+    bool stepCloudProbe() {
+        if (!cloudProbe_.active) return true;
+        if (cloudProbe_.best > 0.12 || cloudProbe_.slot >= 16) {
+            // Wide pass done. Two close frames tighten the winner, so the
+            // endpoint ends up under the deck and not next to it. Both are worth
+            // a frame each: the wide answer is tens of kilometres coarse, and
+            // the shot's last kilometre is what the clip is about.
+            if (!cloudProbe_.refined && cloudProbe_.best > 0.03) {
+                // 54 km cells, then 12: the second pass is about as fine as a
+                // shot landing at 1.2 km can use. Two extra frames buy the shot
+                // a ceiling instead of a clump in the corner of the frame.
+                refineCloudProbe(300.0, 250.0);
+                refineCloudProbe(90.0, 120.0);
+                cloudProbe_.refined = true;
+            }
+            cloudProbe_.active = false;
+            cloudProbe_.note = "frames=" + std::to_string(cloudProbe_.frames) + " best=" +
+                               std::to_string(cloudProbe_.best) + " shift=" + std::to_string(cloudProbe_.bestShift);
+            return true;
+        }
+        const Vec origin = cloudProbe_.origin;
+        const Camera probe = probeCameraFor(origin, ++cloudProbe_.slot);
+        renderer_->requestCloudProbe();
+        drawTerrain(probe, {}, {}, false, false);
+        std::vector<float> opacity;
+        unsigned width = 0, height = 0;
+        if (!renderer_->takeCloudProbe(opacity, width, height) || width < 16 || height < 16) return false;
+        ++cloudProbe_.frames;
+        const int cells = 48;
+        double best = cloudProbe_.best, bestShift = cloudProbe_.bestShift;
+        Vec bestTarget = cloudProbe_.bestTarget;
+        bool found = cloudProbe_.found;
+        // A 1.3% deck is a few pixels per cell, so the ranking works on a
+        // blurred occupancy map: cell mean opacity, then each valid cell's 3x3
+        // neighbourhood mass. The blur is kept tight on purpose -- a wider
+        // kernel sits on the edge of a clump rather than under it, and the shot
+        // then lands next to the deck instead of beneath it.
+        const double xScale = 1.92 * double(height) / double(width), yScale = 1.92;
+        const SIZE_T total = SIZE_T(cells) * cells;
+        std::vector<float> mean;
+        std::vector<Vec> targets;
+        std::vector<double> shifts;
+        mean.assign(total, 0.0f);
+        targets.assign(total, Vec{});
+        shifts.assign(total, -1.0);
+        for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
+            const int x0 = int(double(gx) * width / cells), x1 = std::max(x0 + 1, int(double(gx + 1) * width / cells));
+            const int y0 = int(double(gy) * height / cells), y1 = std::max(y0 + 1, int(double(gy + 1) * height / cells));
+            double sum = 0.0; int count = 0;
+            for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { sum += opacity[SIZE_T(y) * width + x]; ++count; }
+            if (!count) continue;
+            const SIZE_T index = SIZE_T(gy) * cells + gx;
+            mean[index] = float(sum / count);
+            const double u = (gx + 0.5) / cells, v = (gy + 0.5) / cells;
+            const double ndcX = (2.0 * u - 1.0) * xScale, ndcY = (1.0 - 2.0 * v) * yScale;
+            const Vec direction = unit(probe.forward + probe.right * ndcX + probe.up * ndcY);
+            const double projected = dot(probe.eye, direction);
+            const double discriminant = projected * projected - (dot(probe.eye, probe.eye) - planetRadius * planetRadius);
+            if (discriminant <= 0) continue;
+            const double distance = -projected - std::sqrt(discriminant);
+            if (distance <= 0) continue;
+            const Vec target = unit(probe.eye + direction * distance);
+            const double shift = std::acos(std::clamp(dot(target, origin), -1.0, 1.0)) * planetRadius / 1000.0;
+            if (shift > 800.0) continue;
+            targets[index] = target; shifts[index] = shift;
+        }
+        for (int gy = 0; gy < cells; ++gy) for (int gx = 0; gx < cells; ++gx) {
+            const SIZE_T index = SIZE_T(gy) * cells + gx;
+            if (shifts[index] < 0) continue;
+            double sum = 0.0; int count = 0;
+            for (int wy = std::max(0, gy - 1); wy <= std::min(cells - 1, gy + 1); ++wy)
+                for (int wx = std::max(0, gx - 1); wx <= std::min(cells - 1, gx + 1); ++wx) {
+                    const SIZE_T neighbor = SIZE_T(wy) * cells + wx;
+                    if (shifts[neighbor] < 0) continue;
+                    sum += mean[neighbor]; ++count;
+                }
+            if (!count) continue;
+            const double blob = sum / count;
+            // Density decides; distance only breaks ties, because the nearest
+            // deck is often hundreds of kilometres away on this coverage.
+            const double focus = 1.0 - std::min(1.0, shifts[index] / 800.0);
+            const double score = blob * (0.5 + 0.5 * focus);
+            if (score > best) { best = score; bestShift = shifts[index]; bestTarget = targets[index]; found = true; }
+        }
+        cloudProbe_.best = best; cloudProbe_.bestShift = bestShift;
+        cloudProbe_.bestTarget = bestTarget; cloudProbe_.found = found;
+        return false;
+    }
+
+    bool cloudProbeTarget(Vec& target, double& shiftKm) const {
+        if (!cloudProbe_.found || cloudProbe_.best <= 0.03) return false;
+        target = cloudProbe_.bestTarget;
+        shiftKm = cloudProbe_.bestShift;
+        return true;
     }
 
     // One-shot orbit-to-surface landing shot, driven by a click or the Land
@@ -1224,21 +1370,39 @@ private:
     // ends on whatever point the user picked, so any spot on the planet works.
     struct LandingShot {
         bool active{};
-        Vec target{}, startEye{}, startDirection{}, trackDirection{};
+        Vec target{}, startEye{}, startDirection{}, trackDirection{}, upHint{};
         double trackAngle{}, startKm{3100}, endKm{1.2}, hold{0.35}, holdKm{20}, duration{18}, elapsed{};
     };
 
+    // Plan a lane from `eye` that ends on `target`. Looking straight down from
+    // orbit puts the picked point almost directly under the eye (a few
+    // kilometres of ground track), which reads as a vertical drop, so when the
+    // lane is short the start is backed off along the screen's up direction and
+    // the shot glides in over terrain instead.
+    void planLanding(LandingShot& shot, Vec eye, Vec target, Vec upHint) {
+        shot.target = unit(target);
+        shot.startEye = eye;
+        shot.upHint = upHint;
+        shot.startDirection = unit(eye);
+        const double angle = std::acos(std::clamp(dot(shot.startDirection, shot.target), -1.0, 1.0));
+        shot.trackAngle = angle;
+        shot.trackDirection = angle > 1e-5
+            ? unit(shot.target - shot.startDirection * std::cos(angle))
+            : unit(frameAt(shot.target)[0]);
+        shot.startKm = std::clamp((length(eye) - planetRadius) / 1000.0, 30.0, 8000.0);
+        if (shot.trackAngle * planetRadius >= 400000.0) return;
+        const double trackKm = std::clamp(shot.startKm * 0.28, 120.0, 900.0);
+        Vec tangent = upHint - shot.target * dot(upHint, shot.target);
+        if (length(tangent) < 1e-4) tangent = frameAt(shot.target)[0];
+        tangent = unit(tangent);
+        shot.trackAngle = trackKm * 1000 / planetRadius;
+        shot.trackDirection = tangent;
+        shot.startDirection = unit(shot.target * std::cos(shot.trackAngle) - tangent * std::sin(shot.trackAngle));
+    }
+
     void beginLandingAt(Vec eye, Vec target) {
+        planLanding(landing_, eye, target, {});
         landing_.active = true;
-        landing_.target = unit(target);
-        landing_.startEye = eye;
-        landing_.startDirection = unit(eye);
-        const double angle = std::acos(std::clamp(dot(landing_.startDirection, landing_.target), -1.0, 1.0));
-        landing_.trackAngle = angle;
-        landing_.trackDirection = angle > 1e-5
-            ? unit(landing_.target - landing_.startDirection * std::cos(angle))
-            : unit(frameAt(landing_.target)[0]);
-        landing_.startKm = std::clamp((length(eye) - planetRadius) / 1000.0, 30.0, 8000.0);
         landing_.elapsed = 0;
         // Longer clips for higher starts: an orbit drop needs time to read as
         // descending rather than falling, a surface hop wants to be brisk.
@@ -1258,27 +1422,63 @@ private:
 
     void beginLanding(Vec target) {
         const Camera current = cameraNow();
-        beginLandingAt(current.eye, target);
-        // Looking straight down from orbit puts the picked point almost directly
-        // under the eye (a few kilometres of ground track), which reads as a
-        // vertical drop. Back the start off along the screen's up direction so the
-        // shot glides in over terrain and crosses the deck on the way down.
-        ensureLandingTrack(current.up);
+        planLanding(landing_, current.eye, target, current.up);
+        landing_.active = true;
+        landing_.elapsed = 0;
+        landing_.duration = std::clamp(6.0 + 3.2 * std::log10(landing_.startKm), 10.0, 22.0);
+        landingShiftKm_ = 0.0;
+        retargeting_ = false;
+        retargetBlend_ = 0.0;
         freeView_ = false;
         detachInvoker();
     }
 
+    // The probe answers a second or so after lift-off, so the shot is already
+    // flying. Bending it onto a deck is done by blending the lane's parameters
+    // rather than by cutting to a new camera: the same start, the same altitude
+    // profile, only the bearing and the endpoint swing across.
+    void bendLandingOnto(Vec target, double shiftKm) {
+        landingShiftKm_ = shiftKm;
+        probeNote_ = cloudProbe_.note + " bent=" + std::to_string(shiftKm);
+        if (!landing_.active) return;
+        if (landing_.elapsed > landing_.duration * 0.5) return;   // too late to matter
+        if (landing_.elapsed < 0.25) {
+            // Still on the pad: replan outright, there is nothing to blend from.
+            planLanding(landing_, landing_.startEye, target, landing_.upHint);
+            return;
+        }
+        LandingShot bent{};
+        planLanding(bent, landing_.startEye, target, landing_.upHint);
+        Vec a = landing_.trackDirection, b = bent.trackDirection;
+        if (dot(a, b) < 0.0) {                   // opposite lanes: a blend would collapse
+            planLanding(landing_, landing_.startEye, target, landing_.upHint);
+            return;
+        }
+        retargetShot_ = bent;
+        retargeting_ = true;
+        retargetBlend_ = 0.0;
+    }
+
     Camera landingView() const {
-        const double p = std::clamp(landing_.elapsed / std::max(0.001, landing_.duration), 0.0, 1.0);
-        const double hold = std::clamp(landing_.hold, 0.05, 0.9);
-        const double startKm = landing_.startKm;
-        const double holdKm = std::clamp(landing_.holdKm, landing_.endKm * 1.5, startKm);
+        LandingShot lane = landing_;
+        if (retargeting_) {
+            const double w = retargetBlend_ * retargetBlend_ * (3.0 - 2.0 * retargetBlend_);
+            lane.startDirection = unit(landing_.startDirection * (1.0 - w) + retargetShot_.startDirection * w);
+            lane.trackAngle = landing_.trackAngle * (1.0 - w) + retargetShot_.trackAngle * w;
+            Vec tangent = landing_.trackDirection * (1.0 - w) + retargetShot_.trackDirection * w;
+            tangent = tangent - lane.startDirection * dot(tangent, lane.startDirection);
+            lane.trackDirection = unit(tangent);
+        }
+        const double p = std::clamp(lane.elapsed / std::max(0.001, lane.duration), 0.0, 1.0);
+        const double hold = std::clamp(lane.hold, 0.05, 0.9);
+        const double startKm = lane.startKm;
+        const double holdKm = std::clamp(lane.holdKm, lane.endKm * 1.5, startKm);
         double altitudeKm;
         if (p < 1 - hold) altitudeKm = startKm * std::pow(holdKm / startKm, p / (1 - hold));
-        else altitudeKm = holdKm * std::pow(landing_.endKm / holdKm, (p - (1 - hold)) / hold);
-        const double bearing = landing_.trackAngle * (1 - std::pow(1 - p, 2.0));
-        const Vec normal = unit(landing_.startDirection * std::cos(bearing) + landing_.trackDirection * std::sin(bearing));
-        const Vec localTangent = unit(landing_.startDirection * -std::sin(bearing) + landing_.trackDirection * std::cos(bearing));
+        else altitudeKm = holdKm * std::pow(lane.endKm / holdKm, (p - (1 - hold)) / hold);
+        const double bearing = lane.trackAngle * (1 - std::pow(1 - p, 2.0));
+        const Vec normal = unit(lane.startDirection * std::cos(bearing) + lane.trackDirection * std::sin(bearing));
+        const Vec localTangent = unit(lane.startDirection * -std::sin(bearing) + lane.trackDirection * std::cos(bearing));
         Camera view = cameraNow();
         view.settings.cloudsEnabled = true;
         view.eye = normal * (planetRadius + altitudeKm * 1000);
@@ -1286,11 +1486,12 @@ private:
         const double approachBlend = std::clamp(
             std::log10(std::max(1.0, altitudeKm) / 1.2) / std::log10(30.0 / 1.2), 0.0, 1.0);
         const double easedPitch = 0.22 + approachBlend * (pitch - 0.22);
-        // On arrival, tilt up a little: the whole point of flying to a deck is to
-        // end up under it, and a camera locked 12 degrees down never shows the
-        // ceiling it just dropped through.
+        // On arrival, tilt up: the whole point of flying to a deck is to end
+        // under one, and a camera locked 12 degrees down never shows the ceiling
+        // it just dropped through. 17 degrees keeps the horizon in the bottom of
+        // the frame while opening the sky above it.
         const double arrive = std::clamp((p - 0.90) / 0.10, 0.0, 1.0);
-        const double viewPitch = easedPitch * (1.0 - arrive) + (-0.16) * arrive;
+        const double viewPitch = easedPitch * (1.0 - arrive) + (-0.30) * arrive;
         view.forward = unit(localTangent * std::cos(viewPitch) - normal * std::sin(viewPitch));
         view.right = unit(cross(view.forward, normal));
         view.up = cross(view.right, view.forward);
@@ -1298,8 +1499,25 @@ private:
         return view;
     }
 
+    // A second of bending: long enough to read as a turn, short enough that the
+    // last leg still lines up with the deck.
+    void advanceRetarget(double elapsed) {
+        if (!retargeting_) return;
+        retargetBlend_ = std::min(1.0, retargetBlend_ + elapsed / 1.2);
+        if (retargetBlend_ < 1.0) return;
+        // Only the lane geometry moves over; the shot's clock, altitude profile
+        // and arrival tilt stay exactly as they were.
+        landing_.target = retargetShot_.target;
+        landing_.startEye = retargetShot_.startEye;
+        landing_.startDirection = retargetShot_.startDirection;
+        landing_.trackDirection = retargetShot_.trackDirection;
+        landing_.trackAngle = retargetShot_.trackAngle;
+        retargeting_ = false;
+    }
+
     void advanceLanding(double elapsed) {
         if (!landing_.active) return;
+        advanceRetarget(elapsed);
         landing_.elapsed += elapsed;
         if (landing_.elapsed < landing_.duration) return;
         const Camera landed = landingView();
@@ -1590,24 +1808,42 @@ private:
             ensureLandingTrack({});
             freeView_ = false;
             detachInvoker();
-        } else if (pickSurfaceAtCenter(target)) beginLanding(snapToCloud(target));
-        else beginLanding(cloudFlightTarget(opts_.render));
+        } else if (pickSurfaceAtCenter(target)) {
+            // Same two steps the Land button runs, in the same order: lift off on
+            // the pick, then ask the GPU for a deck while the shot is already
+            // climbing. The probe starts on frame 0 here so the blend onto the
+            // deck happens in the clip, exactly as it does live.
+            beginLanding(target);
+            beginCloudProbe(target);
+        } else beginLanding(cloudFlightTarget(opts_.render));
         const int frames = std::max(2, opts_.descentFrames);
         renderer_->resetTemporalHistory();
         Camera probe = landingView();
         probe.settings.taaCutDistanceKm = 2000;
         for (int i = 0; i < 24; ++i) drawTerrain(probe, {});
         std::ofstream report(opts_.captures / "land.txt");
-        report << "probe=" << probeNote_ << '\n';
         report << "frames=" << frames << " duration=" << landing_.duration << " start_km=" << landing_.startKm
                << " angle=" << landing_.trackAngle << '\n';
+        const double step = landing_.duration / (frames - 1);
         for (int i = 0; i < frames; ++i) {
-            landing_.elapsed = landing_.duration * double(i) / (frames - 1);
+            landing_.elapsed = step * i;
+            if (cloudProbe_.active && stepCloudProbe()) {
+                Vec deck{};
+                double shift = 0;
+                if (cloudProbeTarget(deck, shift)) {
+                    bendLandingOnto(deck, shift);
+                    report << "bent frame=" << i << " shift_km=" << shift << '\n';
+                }
+            }
+            advanceRetarget(step);
             Camera view = landingView();
             view.settings.taaCutDistanceKm = 2000;
             drawTerrain(view, {}, opts_.captures / ("frame-" + std::to_string(i) + ".bmp"));
             report << "frame " << i << ' ' << length(view.eye) - planetRadius << " m\n";
         }
+        report << "probe=" << probeNote_ << '\n';
+        report << "probe_frames=" << cloudProbe_.frames << " best=" << cloudProbe_.best
+               << " found=" << cloudProbe_.found << " refine=" << cloudProbe_.refineNote << '\n';
         landing_.active = false;
         return 0;
     }
@@ -2922,7 +3158,18 @@ private:
             }
             freeView_ = !freeView_;
             constrainFreeCamera();
-        } else if (command == Land) { if (landing_.active) { landing_.active = false; } else { Vec target; if (pickSurfaceAtCenter(target)) beginLanding(snapToCloud(target)); } }
+        } else if (command == Land) {
+            if (landing_.active) { landing_.active = false; retargeting_ = false; cloudProbe_.active = false; }
+            else {
+                // Lift off first, search second: the button must react now, and
+                // the probe answers a second later while the shot is climbing.
+                Vec target;
+                if (pickSurfaceAtCenter(target)) {
+                    beginLanding(target);
+                    beginCloudProbe(target);
+                }
+            }
+        }
         else if (command == Tint) lodTint_ = !lodTint_;
         else if (command == Wireframe) wireframe_ = !wireframe_;
         else if (command == Atmosphere) opts_.render.atmosphereEnabled = !opts_.render.atmosphereEnabled;
@@ -3330,7 +3577,9 @@ private:
         constrainFreeCamera();
     }
     void updateCameraInfo(const Camera& view) {
-        const auto mode = landing_.active ? std::to_wstring(int(100 * std::clamp(landing_.elapsed / landing_.duration, 0.0, 1.0))) + L"% Landing"
+        const auto mode = landing_.active
+            ? std::to_wstring(int(100 * std::clamp(landing_.elapsed / landing_.duration, 0.0, 1.0))) +
+                  (cloudProbe_.active ? L"% Landing | seeking deck" : L"% Landing")
             : freeView_ ? std::wstring(L"Free") : controlling_
             ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
         const Vec localEye=view.eye-view.planetCenter;
@@ -3506,7 +3755,10 @@ private:
                     !app->landing_.active) {
                     // Click anywhere on the globe and drop straight onto it.
                     Vec target;
-                    if (app->pickSurfaceAt(GET_X_LPARAM(l), GET_Y_LPARAM(l), target)) app->beginLanding(app->snapToCloud(target));
+                    if (app->pickSurfaceAt(GET_X_LPARAM(l), GET_Y_LPARAM(l), target)) {
+                        app->beginLanding(target);
+                        app->beginCloudProbe(target);
+                    }
                 }
                 app->pressClick_ = false;
                 if (GetCapture() == window) ReleaseCapture();
@@ -3535,6 +3787,10 @@ private:
     LandingShot landing_;
     double landingShiftKm_{};
     std::string probeNote_;
+    CloudProbe cloudProbe_;
+    LandingShot retargetShot_{};
+    bool retargeting_{};
+    double retargetBlend_{};
     Planet planet_;
     int method_, pending_{};
     HWND window_{}, viewport_{};
