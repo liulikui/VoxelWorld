@@ -327,3 +327,43 @@ if (h <= 0 || h >= 1) return 0;
 
 
 
+
+## 第六轮：细节 LOD 重做——把远景从"云毯"变回"云场"（分支 feature/cloud-weather-map）
+
+第五轮的结论是"几何有了、纹理没了"，这一轮就落在 LOD 上，三处改动都在 `clouds.hlsl`：
+
+**① 细节带淡出窗口放宽（Nyquist 让步换取远景结构）**
+
+```hlsl
+// 旧：float visible = 1 - smoothstep(feature * 0.25, feature * 0.67, footprint);
+float visible = 1 - smoothstep(feature * 0.55, feature * 1.6, footprint);
+```
+
+原来细节带在特征尺寸刚接近像素大小时就被抹掉，等于在 300 km 外的地平线云层上把三档细节全部关掉，只剩 45 km 尺度的 shape 噪声，于是整片地平线就是一张同色的绒毯。放宽到 1.6× 后，代价是轻微欠采样（远景细节会有低频闪烁），换回的是画面上的起伏。真正换了质量等级的地方在这一刀之后才出现。
+
+**② shape 噪声尺度减半**
+
+```hlsl
+float period = cloudShape.y * 3.2;   // 旧 *8，特征 45*8/16 ≈ 22 km → 现在 9 km
+```
+
+22 km 的特征尺寸意味着整块云场只有几个团块，撑不起"积云场"的密度感。降到 9 km 后，同一片 screen 里能放下十几个可分辨的云团，边缘锐度 `edgeGain` 才开始起作用。
+
+**③ 新增大尺度 macro 细节带（不受近景 gate 限制）**
+
+```hlsl
+[branch] if (cloudShape.z > 0 && amount > 0 && amount < 1) {
+    float macro = cloudDetailBand(position, detailFootprint, cloudShape.y * 5.5, float3(0.47, 0.83, 0.31));
+    amount = saturate(amount + amount * (1 - amount) * cloudShape.z * 1.1 * macro);
+}
+```
+
+前三档细节带都被 `detailFootprint < cloudShape.y * (0.5*0.67/16)` 这个近景 gate 挡住，远景拿不到任何细节调制。macro 带周期 `cloudShape.y*5.5`（formation 18 km 时约 100 km、特征 6 km），淡出阈值在 3.4–10 km footprint，能一路活到兆米级距离，负责把远景压成"成团成块"而不是"一片均匀"。
+
+**实测**（同一组合：base 3 km / 厚 8 km / coverage 0.62 / density 1.8 / weather 900 / formation 18 / detail 1.4 / self-shadow 1.5）：
+
+- 地平线：**第一次出现真正的积云场**——白亮的云顶、灰的云侧、云隙里透出火星红地面，远近有大小层次变化；改前是整片同色绒毯。
+- 云下视角：从"黑板 + 一个洞"变成厚云底、带明暗起伏的阴天感。
+- 轨道：`orbit_cloud_pixels = 17271`（改前 17274，无覆盖回退），云块呈团状分布。
+
+**仍然没解决的**：远景云块目前只是"变清楚了"，还没有 MSFS/星际公民那种沿风向拉长的**云街（cloud streets）**结构——那是各向异性的 domain warp，属于天气层的工作，不是 LOD 能补的。下一刀如果要继续，优先做云街而不是继续加细节带。

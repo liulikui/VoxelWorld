@@ -47,8 +47,11 @@ float3 cloudWeather(float3 position, float footprint) {
 float cloudDetailBand(float3 position, float footprint, float period, float3 phase) {
     // The Worley channel has 16 feature cells across the periodic volume.
     // Fade this band across its sampling limit, independently of the others.
+    // The window is deliberately wider than Nyquist: dropping the band the
+    // moment its features reach pixel size left distant decks as smooth sheets,
+    // and slightly under-sampled edges read better than no edges at all.
     float feature = period / 16;
-    float visible = 1 - smoothstep(feature * 0.25, feature * 0.67, footprint);
+    float visible = 1 - smoothstep(feature * 0.55, feature * 1.6, footprint);
     [branch] if (visible <= 0) return 0;
     float value = cloudNoise.SampleLevel(cloudSampler, position / period + phase, cloudLod(footprint, period)).b;
     float mean = cloudNoise.SampleLevel(cloudSampler, 0.5, 6).b;
@@ -71,7 +74,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float localBase = bottom + thickness * 0.10 * (1 - weather.y);
     float h = (height - localBase) / localThickness;
     if (h <= 0 || h >= 1) return 0;
-    float period = cloudShape.y * 8;
+    float period = cloudShape.y * 3.2;
     // Convection height: a mid-scale field decides how tall this column grows.
     // Without it every cell tops out at the same altitude and the deck reads as
     // one flat sheet instead of a field of towers with different heights.
@@ -98,6 +101,13 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
         // The zero-mean bands affect the partially occupied boundary. The
         // amount*(1-amount) envelope preserves clear air and opaque cores.
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * (0.62 * edge + 0.57 * curl + 0.43 * wisps));
+    }
+    // Macro band: the coarsest Worley scale, applied outside the near-detail
+    // gate. It keeps horizon-scale decks clumping into masses instead of
+    // fading into one smooth sheet once the fine bands are out of range.
+    [branch] if (cloudShape.z > 0 && amount > 0 && amount < 1) {
+        float macro = cloudDetailBand(position, detailFootprint, cloudShape.y * 5.5, float3(0.47, 0.83, 0.31));
+        amount = saturate(amount + amount * (1 - amount) * cloudShape.z * 1.1 * macro);
     }
     return amount * profile * lerp(0.75, 1.35, weather.y);
 }
