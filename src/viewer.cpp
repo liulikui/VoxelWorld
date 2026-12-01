@@ -1617,26 +1617,25 @@ private:
         bool active{};
         Vec normal{}, heading{};
         double startKm{1.2}, targetKm{8000}, duration{20}, elapsed{};
-        double lowLeg{0.30}, driftKm{700}, startPitch{0.05}, peakPitch{-0.16}, endPitch{0.26};
+        double lowLeg{0.30}, driftKm{1400}, startPitch{-0.22}, peakPitch{-0.16}, endPitch{0.26};
     };
 
-    // Take off from a ground pose. The heading keeps whatever the camera was
-    // facing on the ground so the climb continues along the same line the drop
-    // came in on, and the drift adds a bit of ground track so the deck slides
-    // past underneath instead of the shot reading as a vertical elevator.
+    // Take off from a ground pose. The heading is whatever the camera was
+    // facing when the wheels stopped: the climb is a continuation of the drop's
+    // own ground track, not a fresh shot. The cloud probe may nudge it, but only
+    // when the nearest deck is almost straight ahead -- a large correction turns
+    // the camera on the spot and reads as the flight backing off.
     void beginAscend(Vec eye, Vec forward) {
         ascend_.normal = unit(eye);
         Vec flat = forward - ascend_.normal * dot(forward, ascend_.normal);
         if (length(flat) < 1e-4) flat = frameAt(ascend_.normal)[0];
         ascend_.heading = unit(flat);
-        // Climb towards the nearest clouds rather than straight up: the deck
-        // found by the landing search is often a few tens of kilometres off, and
-        // a purely vertical lift-off leaves it out of frame.
         Vec cloudHeading{};
         double cloudScore = 0.0;
-        if (pickAscentHeading(eye, flat, cloudHeading, cloudScore)) {
-            ascend_.heading = cloudHeading;
-            ascendNote_ = "heading=cloud " + ascendNote_; 
+        const double nudgeLimit = std::cos(12.0 * 3.14159265358979 / 180.0);
+        if (pickAscentHeading(eye, flat, cloudHeading, cloudScore) && dot(cloudHeading, ascend_.heading) > nudgeLimit) {
+            ascend_.heading = unit(cloudHeading);
+            ascendNote_ = "heading=cloud " + ascendNote_;
         } else ascendNote_ = "forward, " + ascendNote_;
         ascend_.startKm = std::max(0.2, (length(eye) - planetRadius) / 1000.0);
         ascend_.elapsed = 0;
@@ -1661,7 +1660,7 @@ private:
             ? shot.startKm * std::pow(holdKm / shot.startKm, p / lowLeg)
             : holdKm * std::pow(shot.targetKm / holdKm, (p - lowLeg) / (1.0 - lowLeg));
         const double lowDrift = p;
-        const double drift = shot.driftKm * std::pow(lowDrift, 1.5);
+        const double drift = shot.driftKm * std::pow(lowDrift, 1.25);
         const double bearing = drift * 1000.0 / planetRadius;
         const Vec normal = unit(shot.normal * std::cos(bearing) + shot.heading * std::sin(bearing));
         const Vec tangent = unit(shot.normal * -std::sin(bearing) + shot.heading * std::cos(bearing));
