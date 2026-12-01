@@ -10,17 +10,20 @@ float cloudLod(float footprint, float period) {
     return clamp(log2(max(1, footprint * 64 / period)), 0, 6);
 }
 
-// Cloud streets. Mesoscale organisation stands on two layers: zonal bands from
-// the coverage mask (large scale, keeps cells intact), and an anisotropic
-// sampling domain that stretches the cells themselves downwind. The band mask
-// alone reads as nothing at deck altitude because one band is wider than the
-// visible tangent plane; the elongation is what the eye picks up.
+// Cloud streets: stretch cells downwind with a *periodic integer* stretch. The
+// sampling coordinate along the street axis is divided by an integer n, which
+// makes features n times longer; every n-th texture period then lines up
+// exactly, so the tileable noise wraps without a seam. Dividing by a fractional
+// factor (round seven) pulled the whole field off by up to 0.4 planet radii;
+// keeping n integral is what makes this a local deformation instead of a
+// relabelling of the planet.
 float3 cloudStreetDomain(float3 position) {
     [branch] if (cloudWind.z <= 0.001) return position;
     const float3 axis = normalize(float3(0.62, 0, 0.78));
-    // Strength 1 stretches features ~2.4x along the street axis.
-    float stretch = 1.0 / (1.0 + 1.4 * cloudWind.z);
-    return position + axis * (dot(position, axis) * (stretch - 1));
+    float3 side = normalize(cross(axis, float3(0, 1, 0)));
+    float3 up = cross(axis, side);
+    float stretch = 1 + floor(cloudWind.z * 1.2 + 0.6); // 1..4, integer
+    return axis * (dot(position, axis) / stretch) + side * dot(position, side) + up * dot(position, up);
 }
 
 float cloudStreetMask(float3 direction, float seed) {

@@ -89,7 +89,10 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     if (preset == TerrainPreset::Mars) {
         settings.atmosphereHeightKm = 300;
         settings.cloudThicknessKm = 24;
-        settings.cloudCoverage = 0.35;
+        // Cloud streets (round nine) stretch the cells, which raises the mean
+        // extinction of the deck: 0.35 read as a much denser planet, 0.32 puts
+        // the Mars orbit view back on the pre-street cloud-pixel count.
+        settings.cloudCoverage = 0.32;
     }
     return settings;
 }
