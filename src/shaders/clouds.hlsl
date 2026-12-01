@@ -57,22 +57,30 @@ float cloudDetailBand(float3 position, float footprint, float period, float3 pha
 
 float cloudSample(float3 position, float height, float footprint, float detailFootprint) {
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
-    float h = (height - bottom) / thickness;
-    if (h <= 0 || h >= 1) return 0;
+    // The shell radii stay global so ray/sphere intersection is unchanged, but
+    // each column only fills part of that shell: the slab's base and thickness
+    // are redefined per direction. Samples outside the local slab return zero,
+    // so towers genuinely differ in height instead of all topping out at
+    // cloudLayer.y.
+    float globalH = (height - bottom) / thickness;
+    if (globalH <= 0 || globalH >= 1) return 0;
     position += cloudRotationOffset(position, cloudWind.xy);
     float3 weather = cloudWeather(position, footprint);
     if (weather.x <= 0.001) return 0;
+    float localThickness = thickness * lerp(0.24, 1.0, weather.y);
+    float localBase = bottom + thickness * 0.10 * (1 - weather.y);
+    float h = (height - localBase) / localThickness;
+    if (h <= 0 || h >= 1) return 0;
     float period = cloudShape.y * 8;
     // Convection height: a mid-scale field decides how tall this column grows.
     // Without it every cell tops out at the same altitude and the deck reads as
     // one flat sheet instead of a field of towers with different heights.
     float tower = cloudNoise.SampleLevel(cloudSampler, position / period, cloudLod(footprint, period)).r;
-    float regimeHeight = lerp(0.34, 1.0, weather.y);
-    float top = lerp(0.30, 1.0, saturate(regimeHeight * lerp(0.75, 1.0, tower)));
+    float top = saturate(lerp(0.55, 1.0, tower));
     float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
     if (profile <= 0) return 0;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
-    float3 shapedPosition = position + normalize(position) * (height - bottom) * (verticalStretch - 1);
+    float3 shapedPosition = position + normalize(position) * (height - localBase) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
     float shape = cloudNoise.SampleLevel(cloudSampler, q, cloudLod(footprint, period)).g;
     // Remove unresolved billows rather than inventing thousands of tiny clouds

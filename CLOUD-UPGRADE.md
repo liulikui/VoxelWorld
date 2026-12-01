@@ -300,6 +300,30 @@ float shade = 0.35 + 0.65 * exp(-(1 - h) * tau);
 
 **结论**：区制调制方向正确但力度不够——它只改「这一列云能长多高」，改不了「云层本身有多厚」，而后者被 `cloudLayer.x/y` 这个全局半径对锁死。真正要做塔，必须让云层厚度与底高按区域变化，即半径区间从常量变成随方向变化的函数（`cloudTopHeight(direction)`、`cloudBaseHeight(direction)`），这是下一步的成本所在：`cloudIntervals()`、`cloudSolarIntervals()`、`traceCloud()` 三处都要改成用方向相关的上下界。
 
+## 第五轮：方向相关的局部云层（分支 feature/cloud-weather-map）
+
+没有走「改三个求交函数」的重路线，改用包围盒保留、局部壳裁剪的等价做法：射线求交仍然用全局球壳（`cloudLayer.x/y` 只作为包围体），但 `cloudSample()` 里按方向重新定义这一列云的底与厚：
+
+```hlsl
+float localThickness = thickness * lerp(0.24, 1.0, weather.y);
+float localBase = bottom + thickness * 0.10 * (1 - weather.y);
+float h = (height - localBase) / localThickness;
+if (h <= 0 || h >= 1) return 0;
+```
+
+效果上等价于「半径上下界随方向变化」：深对流区的列占满整个壳，薄层区的列只占 24%，且底板抬高，云顶高度因此真正随区域变化，而求交数学一行没动（`cloudIntervals()` / `cloudSolarIntervals()` 不用改）。代价是稠密步进的采样点里有一部分会提前返回 0，浪费一点带宽。
+
+同时把云底过暗的问题收敛：`tau = min(3.0, density*thickness*0.18)`、`shade = 0.5 + 0.5*exp(-(1-h)*tau)`，云底不再压成近黑（之前从云下看是一块黑板）。
+
+**实测**（组合：base 3 km、厚 8 km、coverage 0.62、density 1.8、formation 18 km）：`orbit_cloud_pixels` 17274，场景全过。云下视角第一次出现「厚云底 + 一个透光的洞」，有体积感；但**地平线仍然是一片同色云毯，轮廓几乎没有变化**。
+
+**这就是本轮最重要的判断**：局部壳把「塔的几何」做出来了，但看不清，因为**远景结构在 3–35 km 处被 `cloudDetailBand()` 的 footprint 淡出全部抹平**。几何有了、纹理没了，画面还是糊的。所以下一刀必须落在细节 LOD 上，而不是继续加几何自由度：
+
+- 给 `cloudDetailBand()` 增加一到两档更大尺度的 Worley（约 300–800 m 特征），且淡出阈值从 35 km 抬到 150–300 km；
+- 远景不再靠「降级到只剩 45 km shape 噪声」，而是保留低频但高对比的结构；
+- 这一步做完再评估是否需要真正的多层/塔顶 sculpting。
+
+
 
 
 

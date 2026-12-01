@@ -97,8 +97,8 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             // never looked like cumulus no matter how the phase was tuned.
             // The 0.35 floor stands in for multiple scattering deeper down: a
             // pure exp() turned the 24 km preset into black blobs from orbit.
-            float tau = min(4.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.30);
-            float shade = 0.35 + 0.65 * exp(-(1 - h) * tau);
+            float tau = min(3.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.18);
+            float shade = 0.5 + 0.5 * exp(-(1 - h) * tau);
             float3 light = (ambient * (0.35 + 0.65 * h) +
                             20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade + 0.002;
             float w = transmittance * alpha;
