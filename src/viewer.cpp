@@ -1617,7 +1617,7 @@ private:
         bool active{};
         Vec normal{}, heading{};
         double startKm{1.2}, targetKm{8000}, duration{20}, elapsed{};
-        double lowLeg{0.30}, driftKm{420}, startPitch{-0.10}, peakPitch{-0.80}, endPitch{0.26};
+        double lowLeg{0.30}, driftKm{700}, startPitch{0.05}, peakPitch{-0.16}, endPitch{0.26};
     };
 
     // Take off from a ground pose. The heading keeps whatever the camera was
@@ -1660,21 +1660,18 @@ private:
         const double alt = p < lowLeg
             ? shot.startKm * std::pow(holdKm / shot.startKm, p / lowLeg)
             : holdKm * std::pow(shot.targetKm / holdKm, (p - lowLeg) / (1.0 - lowLeg));
-        const double lowDrift = std::clamp((p - 0.30) / 0.70, 0.0, 1.0);
-        const double drift = shot.driftKm * lowDrift * lowDrift;
+        const double lowDrift = p;
+        const double drift = shot.driftKm * std::pow(lowDrift, 1.5);
         const double bearing = drift * 1000.0 / planetRadius;
         const Vec normal = unit(shot.normal * std::cos(bearing) + shot.heading * std::sin(bearing));
         const Vec tangent = unit(shot.normal * -std::sin(bearing) + shot.heading * std::cos(bearing));
         Camera view = cameraNow();
         view.settings.cloudsEnabled = true;
         view.eye = normal * (planetRadius + alt * 1000.0);
-        // The camera is driven by altitude, not by the clock: look up while the
-        // deck is still overhead, then swing down onto the cloud sea once the
-        // climb has punched through it. Tying the tilt to the clock instead
-        // leaves the sky in frame long after the clouds are below the horizon.
-        const double upBand = std::clamp((alt - 3.0) / 7.0, 0.0, 1.0);
+        // Tilt is driven by altitude: only a slight lift of the nose while the deck is ahead, then swing down onto the cloud sea once the climb has punched through it.
+        const double upBand = std::clamp(alt / 10.0, 0.0, 1.0);
         const double smoothUp = upBand * upBand * (3.0 - 2.0 * upBand);
-        const double downBand = std::clamp((alt - 11.0) / 9.0, 0.0, 1.0);
+        const double downBand = std::clamp((alt - 10.0) / 12.0, 0.0, 1.0);
         const double smoothDown = downBand * downBand * (3.0 - 2.0 * downBand);
         const double lookDown = std::clamp(0.06 + 0.24 * std::log10(std::max(1.0, alt)), 0.06, 1.05);
         const double pitch = (shot.startPitch * (1.0 - smoothUp) + shot.peakPitch * smoothUp) * (1.0 - smoothDown)
@@ -4100,6 +4097,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
+
+
 
 
 
