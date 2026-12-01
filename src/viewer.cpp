@@ -54,7 +54,7 @@ Key terrainPage(Key chunk) {
     return {align(chunk.x), align(chunk.y), align(chunk.z), level, chunk.densityShift};
 }
 
-enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds, Land,
+enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds, Land, Ascend,
                RangeSettings, GraphicsSettings, InvokerOptions, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
@@ -62,7 +62,7 @@ constexpr std::array<ToolbarButton, InvokerOptions> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
-    {L"Clouds [V]", 100}, {L"Land [G]", 88},
+    {L"Clouds [V]", 100}, {L"Land [G]", 88}, {L"Ascend [T]", 104},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}
 }};
 
@@ -74,6 +74,7 @@ struct Options {
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool descentCaptures{}, aimCaptures{}, landCaptures{};
     int descentFrames{240};
+    int ascendFrames{};
     double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400}, descentHold{0.5}, descentHoldKm{30};
     double descentYawDeg{}, aimAltKm{40}, descentAimBackKm{};
     int clipmapCaptureCount{};
@@ -212,6 +213,7 @@ Options readOptions() {
         else if (option == L"--capture-descent") { result.captures = next(); result.descentCaptures = true; }
         else if (option == L"--capture-land") { result.captures = next(); result.landCaptures = true; }
         else if (option == L"--descent-frames") result.descentFrames = integer();
+        else if (option == L"--ascend-frames") result.ascendFrames = integer();
         else if (option == L"--descent-start-km") result.descentStartKm = parseInvokerNumber(next());
         else if (option == L"--descent-end-km") result.descentEndKm = parseInvokerNumber(next());
         else if (option == L"--descent-track-km") result.descentTrackKm = parseInvokerNumber(next());
@@ -530,6 +532,7 @@ public:
             const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
             previous = now;
             advanceLanding(elapsed);
+            advanceAscend(elapsed);
             // One probe slot per frame: the deck search runs alongside the
             // flight instead of in front of it, and the shot bends onto the
             // answer once it lands.
@@ -1166,6 +1169,73 @@ private:
         return probeCameraAt(normal, 900.0);
     }
 
+    // Climbing out of clear air next to the deck looks wrong, so before lift-off
+    // the ascent needs the bearing the clouds actually sit on. One frame from
+    // head height, tilted up, read back through the same opacity probe the
+    // landing search uses: the alpha field is binned by compass direction, and
+    // the heaviest bin becomes the climb-out heading.
+    bool pickAscentHeading(Vec eye, Vec forward, Vec& heading, double& score) {
+        const Vec normal = unit(eye);
+        Vec flat = forward - normal * dot(forward, normal);
+        if (length(flat) < 1e-4) flat = frameAt(normal)[0];
+        flat = unit(flat);
+        const Vec side = unit(cross(flat, normal));
+        Camera probe = cameraNow();
+        probe.settings.cloudsEnabled = true;
+        probe.timeSeconds = 0;
+        probe.eye = eye;
+        probe.forward = unit(flat * std::cos(0.14) - normal * std::sin(0.14));
+        probe.right = side;
+        probe.up = cross(probe.right, probe.forward);
+        probe.nearPlane = 0.5;
+        renderer_->requestCloudProbe();
+        drawTerrain(probe, {}, {}, false, false);
+        std::vector<float> opacity;
+        unsigned width = 0, height = 0;
+        if (!renderer_->takeCloudProbe(opacity, width, height) || width < 16 || height < 16) {
+            ascendNote_ = "probe frame " + std::to_string(width) + "x" + std::to_string(height);
+            return false;
+        }
+        const double xScale = 1.92 * double(height) / double(width), yScale = 1.92;
+        constexpr int bins = 36;
+        std::array<double, bins> weight{};
+        for (int y = 0; y < int(height); ++y) for (int x = 0; x < int(width); ++x) {
+            const double alpha = opacity[SIZE_T(y) * width + x];
+            if (alpha <= 0.02) continue;
+            const double u = (x + 0.5) / width, v = (y + 0.5) / height;
+            const Vec direction = unit(probe.forward + probe.right * ((2.0 * u - 1.0) * xScale) +
+                                       probe.up * ((1.0 - 2.0 * v) * yScale));
+            const double elevation = dot(direction, normal);
+            if (elevation < 0.03) continue;          // ground pixels are not sky
+            const double bearing = std::atan2(dot(direction, side), dot(direction, flat));
+            int bin = int(std::floor((bearing + pi) / (2.0 * pi) * bins));
+            bin = std::clamp(bin, 0, bins - 1);
+            weight[bin] += alpha;
+        }
+        int best = -1;
+        double bestWeight = 0.0;
+        for (int i = 0; i < bins; ++i) {
+            double sum = weight[i] + 0.6 * weight[(i + bins - 1) % bins] + 0.6 * weight[(i + 1) % bins];
+            if (sum > bestWeight) { bestWeight = sum; best = i; }
+        }
+        if (best < 0 || bestWeight < 0.5) {
+            double maxA = 0.0;
+            for (float value : opacity) maxA = std::max(maxA, double(value));
+            ascendNote_ = "weak best=" + std::to_string(bestWeight) + " max_a=" + std::to_string(maxA);
+            return false;
+        }
+        const double bearing = (best + 0.5) / bins * 2.0 * pi - pi;
+        heading = unit(flat * std::cos(bearing) + side * std::sin(bearing));
+        score = bestWeight;
+        std::string hist;
+        double maxAlpha = 0.0;
+        for (float value : opacity) maxAlpha = std::max(maxAlpha, double(value));
+        for (int i = 0; i < bins; ++i) hist += std::to_string(int(weight[i])) + (i + 1 < bins ? " " : "");
+        ascendNote_ = "bin=" + std::to_string(best) + " bearing_deg=" + std::to_string(int(bearing * 180.0 / pi))
+            + " score=" + std::to_string(bestWeight) + " max_a=" + std::to_string(maxAlpha) + " bins: " + hist;
+        return true;
+    }
+
     void beginCloudProbe(Vec around) {
         cloudProbe_ = {};
         cloudProbe_.origin = unit(around);
@@ -1528,6 +1598,111 @@ private:
         flight_.reset(landed.eye, landed.forward, landed.up);
         flightSpeed_ = std::clamp((length(landed.eye) - planetRadius) * 0.05, 1.0, 1000000.0);
         constrainFreeCamera();
+        // One press covers the whole round trip: settle on the ground for a beat,
+        // then climb back out along the same bearing the drop came in on.
+        ascendPending_ = true;
+        ascendDelay_ = 1.0;
+        ascendPendingEye_ = landed.eye;
+        ascendPendingForward_ = landed.forward;
+        repaintButtons();
+        updateFooter();
+    }
+
+    // The other half of the trip: from the touchdown point back to orbit. The
+    // landing decelerates (its altitude profile collapses exponentially at the
+    // end), so the ascent is built to accelerate: altitude follows a power
+    // curve, which makes the first seconds read as a climb-out and the last
+    // seconds as a launch.
+    struct AscendShot {
+        bool active{};
+        Vec normal{}, heading{};
+        double startKm{1.2}, targetKm{8000}, duration{20}, elapsed{};
+        double lowLeg{0.30}, driftKm{420}, startPitch{-0.10}, peakPitch{-0.80}, endPitch{0.26};
+    };
+
+    // Take off from a ground pose. The heading keeps whatever the camera was
+    // facing on the ground so the climb continues along the same line the drop
+    // came in on, and the drift adds a bit of ground track so the deck slides
+    // past underneath instead of the shot reading as a vertical elevator.
+    void beginAscend(Vec eye, Vec forward) {
+        ascend_.normal = unit(eye);
+        Vec flat = forward - ascend_.normal * dot(forward, ascend_.normal);
+        if (length(flat) < 1e-4) flat = frameAt(ascend_.normal)[0];
+        ascend_.heading = unit(flat);
+        // Climb towards the nearest clouds rather than straight up: the deck
+        // found by the landing search is often a few tens of kilometres off, and
+        // a purely vertical lift-off leaves it out of frame.
+        Vec cloudHeading{};
+        double cloudScore = 0.0;
+        if (pickAscentHeading(eye, flat, cloudHeading, cloudScore)) {
+            ascend_.heading = cloudHeading;
+            ascendNote_ = "heading=cloud " + ascendNote_; 
+        } else ascendNote_ = "forward, " + ascendNote_;
+        ascend_.startKm = std::max(0.2, (length(eye) - planetRadius) / 1000.0);
+        ascend_.elapsed = 0;
+        ascend_.active = true;
+        ascend_.duration = std::clamp(8.0 + 3.0 * std::log10(std::max(10.0, ascend_.targetKm)), 14.0, 26.0);
+        landing_.active = false;
+        retargeting_ = false;
+        freeView_ = false;
+        detachInvoker();
+        updateFooter();
+    }
+
+    Camera ascendView() const {
+        AscendShot shot = ascend_;
+        const double p = std::clamp(shot.elapsed / std::max(0.001, shot.duration), 0.0, 1.0);
+        // Mirror of the landing profile, run backwards: a geometric ramp keeps
+        // the speed rising the whole way, and the first leg is spent low enough
+        // that the deck gets time to slide past overhead before the launch.
+        const double lowLeg = std::clamp(shot.lowLeg, 0.10, 0.60);
+        const double holdKm = std::clamp(shot.startKm * 20.0, shot.startKm * 3.0, shot.targetKm * 0.5);
+        const double alt = p < lowLeg
+            ? shot.startKm * std::pow(holdKm / shot.startKm, p / lowLeg)
+            : holdKm * std::pow(shot.targetKm / holdKm, (p - lowLeg) / (1.0 - lowLeg));
+        const double lowDrift = std::clamp((p - 0.30) / 0.70, 0.0, 1.0);
+        const double drift = shot.driftKm * lowDrift * lowDrift;
+        const double bearing = drift * 1000.0 / planetRadius;
+        const Vec normal = unit(shot.normal * std::cos(bearing) + shot.heading * std::sin(bearing));
+        const Vec tangent = unit(shot.normal * -std::sin(bearing) + shot.heading * std::cos(bearing));
+        Camera view = cameraNow();
+        view.settings.cloudsEnabled = true;
+        view.eye = normal * (planetRadius + alt * 1000.0);
+        // The camera is driven by altitude, not by the clock: look up while the
+        // deck is still overhead, then swing down onto the cloud sea once the
+        // climb has punched through it. Tying the tilt to the clock instead
+        // leaves the sky in frame long after the clouds are below the horizon.
+        const double upBand = std::clamp((alt - 3.0) / 7.0, 0.0, 1.0);
+        const double smoothUp = upBand * upBand * (3.0 - 2.0 * upBand);
+        const double downBand = std::clamp((alt - 11.0) / 9.0, 0.0, 1.0);
+        const double smoothDown = downBand * downBand * (3.0 - 2.0 * downBand);
+        const double lookDown = std::clamp(0.06 + 0.24 * std::log10(std::max(1.0, alt)), 0.06, 1.05);
+        const double pitch = (shot.startPitch * (1.0 - smoothUp) + shot.peakPitch * smoothUp) * (1.0 - smoothDown)
+            + lookDown * smoothDown;
+        view.forward = unit(tangent * std::cos(pitch) - normal * std::sin(pitch));
+        view.right = unit(cross(view.forward, normal));
+        view.up = cross(view.right, view.forward);
+        view.nearPlane = std::max(0.3, alt * 0.1);
+        return view;
+    }
+
+    void advanceAscend(double elapsed) {
+        if (ascendPending_) {
+            ascendDelay_ -= elapsed;
+            if (ascendDelay_ > 0.0) return;
+            ascendPending_ = false;
+            beginAscend(ascendPendingEye_, ascendPendingForward_);
+            return;
+        }
+        if (!ascend_.active) return;
+        ascend_.elapsed += elapsed;
+        if (ascend_.elapsed < ascend_.duration) return;
+        const Camera reached = ascendView();
+        ascend_.active = false;
+        freeView_ = true;
+        flight_.reset(reached.eye, reached.forward, reached.up);
+        flightSpeed_ = std::clamp((length(reached.eye) - planetRadius) * 0.05, 1.0, 1000000.0);
+        constrainFreeCamera();
         repaintButtons();
         updateFooter();
     }
@@ -1597,7 +1772,11 @@ private:
                 lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_};
     }
 
-    Camera camera() const { return landing_.active ? landingView() : cameraNow(); }
+    Camera camera() const {
+        if (landing_.active) return landingView();
+        if (ascend_.active) return ascendView();
+        return cameraNow();
+    }
 
     Vec cloudFlightTarget(const RenderSettings& settings) const {
         // A daylit weather front in the default seed. A fixed planet-space
@@ -1844,6 +2023,26 @@ private:
         report << "probe=" << probeNote_ << '\n';
         report << "probe_frames=" << cloudProbe_.frames << " best=" << cloudProbe_.best
                << " found=" << cloudProbe_.found << " refine=" << cloudProbe_.refineNote << '\n';
+        // Optional second half: the same camera continues from the touchdown
+        // point back to orbit, frames numbered after the descent.
+        if (opts_.ascendFrames > 0) {
+            const Camera landed = landingView();
+            beginAscend(landed.eye, landed.forward);
+            report << "ascend_heading=" << ascendNote_ << '\n';
+            const int upFrames = std::max(2, opts_.ascendFrames);
+            const double upStep = ascend_.duration / (upFrames - 1);
+            report << "ascend_frames=" << upFrames << " duration=" << ascend_.duration
+                   << " end_km=" << ascend_.targetKm << '\n';
+            for (int i = 0; i < upFrames; ++i) {
+                ascend_.elapsed = upStep * i;
+                Camera view = ascendView();
+                view.settings.taaCutDistanceKm = 2000;
+                drawTerrain(view, {}, opts_.captures / ("frame-" + std::to_string(frames + i) + ".bmp"));
+                report << "ascend " << i << ' ' << length(view.eye) - planetRadius << " m\n";
+            }
+            ascend_.active = false;
+            freeView_ = true;
+        }
         landing_.active = false;
         return 0;
     }
@@ -3159,7 +3358,17 @@ private:
             freeView_ = !freeView_;
             constrainFreeCamera();
         } else if (command == Land) {
-            if (landing_.active) { landing_.active = false; retargeting_ = false; cloudProbe_.active = false; }
+            if (landing_.active || ascend_.active || ascendPending_) {
+                landing_.active = false;
+                ascend_.active = false;
+                ascendPending_ = false;
+                retargeting_ = false;
+                cloudProbe_.active = false;
+                freeView_ = true;
+                flight_.reset(camera().eye, camera().forward, camera().up);
+                constrainFreeCamera();
+                updateFooter();
+            }
             else {
                 // Lift off first, search second: the button must react now, and
                 // the probe answers a second later while the shot is climbing.
@@ -3168,6 +3377,22 @@ private:
                     beginLanding(target);
                     beginCloudProbe(target);
                 }
+            }
+        }
+        else if (command == Ascend) {
+            // Standalone climb-out: takes off from wherever the camera is, so
+            // the ground pose after a landing can also be resumed by hand.
+            if (ascend_.active || ascendPending_) {
+                ascend_.active = false;
+                ascendPending_ = false;
+                freeView_ = true;
+                flight_.reset(camera().eye, camera().forward, camera().up);
+                constrainFreeCamera();
+                updateFooter();
+            } else {
+                cloudProbe_.active = false;
+                const Camera current = cameraNow();
+                beginAscend(current.eye, current.forward);
             }
         }
         else if (command == Tint) lodTint_ = !lodTint_;
@@ -3224,6 +3449,7 @@ private:
         else if (code == 'L') action(Tint);
         else if (code == 'K') action(Ranges);
         else if (code == 'G') action(Land);
+        else if (code == 'T') action(Ascend);
         else if (code == VK_F2) action(Wireframe);
         else if (code == VK_F3) { opts_.render.vsyncEnabled = !opts_.render.vsyncEnabled; updateFooter(); }
         else if (code == VK_F4) {opts_.render.freeCameraGroundGuard=!opts_.render.freeCameraGroundGuard;constrainFreeCamera();updateFooter();}
@@ -3580,6 +3806,9 @@ private:
         const auto mode = landing_.active
             ? std::to_wstring(int(100 * std::clamp(landing_.elapsed / landing_.duration, 0.0, 1.0))) +
                   (cloudProbe_.active ? L"% Landing | seeking deck" : L"% Landing")
+            : ascend_.active
+            ? std::to_wstring(int(100 * std::clamp(ascend_.elapsed / ascend_.duration, 0.0, 1.0))) + L"% Ascent"
+            : ascendPending_ ? std::wstring(L"On the ground | lifting off")
             : freeView_ ? std::wstring(L"Free") : controlling_
             ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
         const Vec localEye=view.eye-view.planetCenter;
@@ -3639,7 +3868,8 @@ private:
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
                             (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled) ||
-                            (button == Land && landing_.active);
+                            (button == Land && (landing_.active || ascendPending_)) ||
+                            (button == Ascend && ascend_.active);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const HBRUSH fill = CreateSolidBrush(active ? RGB(34, 72, 88) : pressed ? RGB(52, 65, 84) : RGB(31, 42, 58));
         FillRect(item.hDC, &item.rcItem, fill);
@@ -3752,7 +3982,7 @@ private:
             case WM_LBUTTONUP:
             case WM_RBUTTONUP: {
                 if (message == WM_LBUTTONUP && app->pressClick_ && !app->pressMoved_ && !app->freeView_ &&
-                    !app->landing_.active) {
+                    !app->landing_.active && !app->ascend_.active && !app->ascendPending_) {
                     // Click anywhere on the globe and drop straight onto it.
                     Vec target;
                     if (app->pickSurfaceAt(GET_X_LPARAM(l), GET_Y_LPARAM(l), target)) {
@@ -3784,6 +4014,13 @@ private:
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};
+    // Landing hands the ground pose to the ascent after a short beat, so one
+    // button press runs the whole round trip: drop, settle, climb back out.
+    bool ascendPending_{};
+    double ascendDelay_{};
+    Vec ascendPendingEye_{}, ascendPendingForward_{};
+    std::string ascendNote_{};
+    AscendShot ascend_{};
     LandingShot landing_;
     double landingShiftKm_{};
     std::string probeNote_;
@@ -3863,6 +4100,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
+
+
+
+
+
+
 
 
 
