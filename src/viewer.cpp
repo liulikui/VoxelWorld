@@ -1604,6 +1604,11 @@ private:
         ascendDelay_ = 1.0;
         ascendPendingEye_ = landed.eye;
         ascendPendingForward_ = landed.forward;
+        // Hold on the touchdown pose during the beat: the ascent is started now
+        // and its clock is frozen, so the pause frame is the same camera as the
+        // last landing frame instead of a separate free camera that sits lower
+        // on the ground and pops.
+        beginAscend(landed.eye, landed.forward);
         repaintButtons();
         updateFooter();
     }
@@ -1630,14 +1635,13 @@ private:
         Vec flat = forward - ascend_.normal * dot(forward, ascend_.normal);
         if (length(flat) < 1e-4) flat = frameAt(ascend_.normal)[0];
         ascend_.heading = unit(flat);
-        Vec cloudHeading{};
-        double cloudScore = 0.0;
-        const double nudgeLimit = std::cos(12.0 * 3.14159265358979 / 180.0);
-        if (pickAscentHeading(eye, flat, cloudHeading, cloudScore) && dot(cloudHeading, ascend_.heading) > nudgeLimit) {
-            ascend_.heading = unit(cloudHeading);
-            ascendNote_ = "heading=cloud " + ascendNote_;
-        } else ascendNote_ = "forward, " + ascendNote_;
-        ascend_.startKm = std::max(0.2, (length(eye) - planetRadius) / 1000.0);
+        // No re-aiming. The climb leaves along the exact line the drop ended on
+        // and never turns back, so every pose below is a pure continuation of the
+        // touchdown frame -- including the nose, which keeps the tilt the landing
+        // finished on instead of snapping to a new one.
+        ascend_.startPitch = std::clamp(std::atan2(-dot(forward, ascend_.normal), std::max(1e-4, length(flat))), -1.0, 1.0);
+        ascendNote_ = "forward, " + ascendNote_;
+        ascend_.startKm = std::max(0.02, (length(eye) - planetRadius) / 1000.0);
         ascend_.elapsed = 0;
         ascend_.active = true;
         ascend_.duration = std::clamp(8.0 + 3.0 * std::log10(std::max(10.0, ascend_.targetKm)), 14.0, 26.0);
