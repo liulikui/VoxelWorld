@@ -74,7 +74,7 @@ struct Options {
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool descentCaptures{};
     int descentFrames{240};
-    double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400};
+    double descentStartKm{3200}, descentEndKm{1.2}, descentTrackKm{1400}, descentHold{0.5}, descentHoldKm{30};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -92,10 +92,9 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     if (preset == TerrainPreset::Mars) {
         settings.atmosphereHeightKm = 300;
         settings.cloudThicknessKm = 24;
-        // Cloud streets (round nine) stretch the cells, which raises the mean
-        // extinction of the deck: 0.35 read as a much denser planet, 0.32 puts
-        // the Mars orbit view back on the pre-street cloud-pixel count.
-        settings.cloudCoverage = 0.32;
+        // Mainline value: round nine briefly lowered this to 0.32 to compensate
+        // for the street stretch; the branch now follows main again.
+        settings.cloudCoverage = 0.35;
     }
     return settings;
 }
@@ -212,6 +211,8 @@ Options readOptions() {
         else if (option == L"--descent-start-km") result.descentStartKm = parseInvokerNumber(next());
         else if (option == L"--descent-end-km") result.descentEndKm = parseInvokerNumber(next());
         else if (option == L"--descent-track-km") result.descentTrackKm = parseInvokerNumber(next());
+        else if (option == L"--descent-hold") result.descentHold = parseInvokerNumber(next());
+        else if (option == L"--descent-hold-alt-km") result.descentHoldKm = parseInvokerNumber(next());
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
         else if (option == L"--capture-invoker-stress") {
@@ -1182,16 +1183,28 @@ private:
         const Vec normal = unit(target);
         const Vec tangent = unit(frameAt(normal)[0]);
         const double startKm = opts_.descentStartKm, endKm = opts_.descentEndKm;
-        // Altitude falls on a (1 - t)^2.4 curve: the eye covers most of the
-        // distance in the first third and then bleeds off speed continuously,
-        // so the clip reads as an approach flaring into a touchdown instead of
-        // drifting down at a constant rate.
-        const double drop = 1 - std::pow(1 - progress, 2.4);
-        const double altitudeKm = startKm - (startKm - endKm) * drop;
+        // Altitude profile, in two log legs. A pure power law spent almost the
+        // whole clip above 100 km and crossed the deck in a handful of frames;
+        // a real approach instead spends nearly half its time inside and just
+        // above the cloud layer. Each leg is interpolated in log altitude, so
+        // the vertical rate is proportional to the remaining height and keeps
+        // decaying all the way to touchdown.
+        const double hold = std::clamp(opts_.descentHold, 0.05, 0.9);
+        const double holdKm = std::max(opts_.descentHoldKm, endKm * 1.5);
+        double altitudeKm, leg;
+        if (progress < 1 - hold) {
+            const double u = progress / (1 - hold);
+            altitudeKm = startKm * std::pow(holdKm / startKm, u);
+            leg = u;
+        } else {
+            const double u = (progress - (1 - hold)) / hold;
+            altitudeKm = holdKm * std::pow(endKm / holdKm, u);
+            leg = u;
+        }
         // Ground track: the eye follows a great circle instead of dropping
         // straight down, so the shot covers real terrain before touchdown
-        // rather than hovering over one spot. Fast early, bleeding to zero at
-        // the flare, matching the altitude curve.
+        // rather than hovering over one spot. The low leg only travels a
+        // fraction of the distance, matching the slow final approach.
         const double trackKm = opts_.descentTrackKm * (1 - std::pow(1 - progress, 2.0));
         const double bearing = trackKm * 1000 / planetRadius;
         const Vec localNormal = unit(normal * std::cos(bearing) + tangent * std::sin(bearing));
@@ -3199,5 +3212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         return 1;
     }
 }
+
+
 
 
