@@ -277,5 +277,29 @@ float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
 
 **因此下一步不该继续在 `cloudSample()` 里叠噪声**，应当先做：低频 weather map（覆盖率 + 云型 + 厚度三通道区域化），再用它驱动云顶/云底高度。这条路线一次性解决三个已知问题：轨道过曝阴天、地平线云场太薄、远景糊成地毯（远景可只保留 weather 层与解析高度）。
 
+## 第四轮：区制（regime）调制（分支 feature/cloud-weather-map）
+
+`cloudWeather()` 现在返回三分量：`coverage`、`regime`（由最粗通道 `a.a` + 中尺通道 `b.a` 合成，代表「这一片是深对流区还是薄层区」）、原始 `weather` 值。`cloudSample()` 用 `regime` 同时调制三件事：
+
+1. **有效云顶高度**：`regimeHeight = lerp(0.34, 1.0, regime)`，浅层区云只能长到层厚的三分之一；
+2. **边缘锐度**：`edgeGain = lerp(4.2, 6.0, regime)`，对流区云体边界更硬；
+3. **消光倍率**：`return amount * profile * lerp(0.75, 1.35, regime)`，对流区更实。
+
+另外把上一轮的穿透衰减改成带下限的形式：
+
+```hlsl
+float tau = min(4.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.30);
+float shade = 0.35 + 0.65 * exp(-(1 - h) * tau);
+```
+
+原来纯 `exp()` 在 24 km 的默认预设上把整个云层压成黑块（轨道视角整片发黑），0.35 的下限代表云深部的多次散射光，默认预设恢复成灰白，同时薄层（5 km）仍有可见的顶底差异。
+
+**模块拆分**：`clouds.hlsl` 超过 16,380 字节上限再次触发 C2026，已拆为 `clouds.hlsl`（密度与噪声）/ `clouds_trace.hlsl`（求交与光照积分）/ `clouds_composite.hlsl`（地面阴影与合成入口）三块，各约 8.7 / 8.4 / 2.1 KB。
+
+**实测**：默认火星预设 `orbit_cloud_pixels` 1150（改前 1149，无覆盖回退）；轨道云比改前偏灰蓝、不再纯白；地平线（组合 E 参数）云的顶高与边缘开始出现差异，但仍是「同一片云毯」的观感。
+
+**结论**：区制调制方向正确但力度不够——它只改「这一列云能长多高」，改不了「云层本身有多厚」，而后者被 `cloudLayer.x/y` 这个全局半径对锁死。真正要做塔，必须让云层厚度与底高按区域变化，即半径区间从常量变成随方向变化的函数（`cloudTopHeight(direction)`、`cloudBaseHeight(direction)`），这是下一步的成本所在：`cloudIntervals()`、`cloudSolarIntervals()`、`traceCloud()` 三处都要改成用方向相关的上下界。
+
+
 
 
