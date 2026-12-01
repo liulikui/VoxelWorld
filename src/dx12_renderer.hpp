@@ -75,6 +75,12 @@ public:
     void enableCloudGpuTiming();
     void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
+    // Cloud occupancy probe: ask the next draw() to also copy the half-resolution
+    // cloud transmittance target back, then read it on the host. This is the only
+    // authoritative answer to "is there a deck over this direction" -- the
+    // weather mask lives on the GPU, in the same volume the shader samples.
+    void requestCloudProbe();
+    bool takeCloudProbe(std::vector<float>& opacity, unsigned& width, unsigned& height);
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;
     MaterialGpuTiming materialGpuTiming() const;

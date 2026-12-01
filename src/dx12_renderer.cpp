@@ -867,6 +867,15 @@ struct Dx12Renderer::Impl {
         require(queue->GetTimestampFrequency(&timestampFrequency), "Get direct-queue timestamp frequency");
     }
 
+    void requestCloudProbe() { cloudProbePending = true; cloudProbeResultReady = false; }
+    bool takeCloudProbe(std::vector<float>& opacity, unsigned& w, unsigned& h) {
+        if (!cloudProbeResultReady) return false;
+        opacity = cloudProbeOpacity;
+        w = cloudProbeWidth; h = cloudProbeHeight;
+        cloudProbeResultReady = false;
+        return true;
+    }
+
     void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline) {
         RECT rect{}; GetClientRect(window, &rect);
         if (rect.right <= 0 || rect.bottom <= 0) return;
@@ -1185,6 +1194,9 @@ struct Dx12Renderer::Impl {
             for (UINT i = 0; i < shadowCascadeCount; ++i)
                 shadowRead[i] = copyReadback(shadows.Get(), i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+        if (cloudProbePending && settings.cloudsEnabled)
+            cloudRead = copyReadback(cloudAccumulation ? cloudColor[historyWrite].Get() : cloudLight.Get(), 0,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,5);
         list->ResolveQueryData(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,gpuTimingQueryCount,materialTimestampReadback.Get(),0);
         transition(*list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
@@ -1193,6 +1205,22 @@ struct Dx12Renderer::Impl {
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
         const HRESULT presented = swap->Present(settings.vsyncEnabled?1:0,presentFlags); wait(); require(presented, "Present frame");
+        if (cloudProbePending && cloudRead.resource) {
+            const UINT w = cloudRead.footprint.Footprint.Width, h = cloudRead.footprint.Footprint.Height;
+            cloudProbeOpacity.assign(SIZE_T(w) * h, 0.0f);
+            // Same decoding inspect() uses for cloud_pixels: the cloud colour
+            // target keeps transmittance in its half-float alpha channel.
+            readRows(cloudRead, [&](UINT y, const std::uint8_t* row) {
+                const auto* values = reinterpret_cast<const std::uint16_t*>(row);
+                for (UINT x = 0; x < w; ++x)
+                    cloudProbeOpacity[SIZE_T(y) * w + x] =
+                        float(std::clamp(1.0 - halfValue(values[x * 4 + 3]), 0.0, 1.0));
+            });
+            cloudProbeWidth = w;
+            cloudProbeHeight = h;
+            cloudProbeResultReady = true;
+            cloudProbePending = false;
+        }
         lastMaterialTiming.vsyncEnabled=settings.vsyncEnabled;
         lastMaterialTiming.tearingEnabled=presentFlags!=0;
         if (copiedTerrain) {
@@ -1291,6 +1319,9 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12DescriptorHeap> rtv, dsv, srv;
     ComPtr<ID3D12InfoQueue> infoQueue;
     std::array<ComPtr<ID3D12Resource>, buffers> back;
+    bool cloudProbePending = false, cloudProbeResultReady = false;
+    UINT cloudProbeWidth = 0, cloudProbeHeight = 0;
+    std::vector<float> cloudProbeOpacity;
     ComPtr<ID3D12Resource> depth, albedo, normal, hdr, shadows, frameUpload, cloudLight, cloudDepth, cloudNoise;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
@@ -1367,6 +1398,10 @@ void Dx12Renderer::setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edit
 }
 void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture, bool inspectPipeline) {
     impl_->draw(camera, objects, capture, inspectPipeline);
+}
+void Dx12Renderer::requestCloudProbe() { impl_->requestCloudProbe(); }
+bool Dx12Renderer::takeCloudProbe(std::vector<float>& opacity, unsigned& width, unsigned& height) {
+    return impl_->takeCloudProbe(opacity, width, height);
 }
 RenderDiagnostics Dx12Renderer::diagnostics() const { return impl_->lastDiagnostics; }
 CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return impl_->lastCloudTiming; }
