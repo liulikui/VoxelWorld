@@ -10,6 +10,28 @@ float cloudLod(float footprint, float period) {
     return clamp(log2(max(1, footprint * 64 / period)), 0, 6);
 }
 
+// Cloud streets. Mesoscale organisation stands on two layers: zonal bands from
+// the coverage mask (large scale, keeps cells intact), and an anisotropic
+// sampling domain that stretches the cells themselves downwind. The band mask
+// alone reads as nothing at deck altitude because one band is wider than the
+// visible tangent plane; the elongation is what the eye picks up.
+float3 cloudStreetDomain(float3 position) {
+    [branch] if (cloudWind.z <= 0.001) return position;
+    const float3 axis = normalize(float3(0.62, 0, 0.78));
+    // Strength 1 stretches features ~2.4x along the street axis.
+    float stretch = 1.0 / (1.0 + 1.4 * cloudWind.z);
+    return position + axis * (dot(position, axis) * (stretch - 1));
+}
+
+float cloudStreetMask(float3 direction, float seed) {
+    const float3 axis = normalize(float3(0.62, 0, 0.78));
+    float latitude = dot(direction, axis);
+    // ~850 km spacing on a Mars-sized planet; the seed shifts band phase so the
+    // pattern is not locked to the planet frame origin.
+    float bands = 0.5 + 0.5 * sin(latitude * 45.0 + seed * 6.0);
+    return bands;
+}
+
 // Subtract the inner sphere from the outer sphere, preserving BOTH intervals
 // for rays that cross the hollow layer. This also handles cameras inside it.
 float4 cloudIntervals(DF3 eye, float3 ray, float limit) {
@@ -36,6 +58,10 @@ float3 cloudWeather(float3 position, float footprint) {
     float front = 0.5 + 0.5 * sin(dot(direction, float3(8, 13, 3)) + a.a * 4);
     float weather = a.r * 0.55 + b.r * 0.23 + c.a * 0.15 + front * 0.07;
     float threshold = 1.035 - cloudLayer.z;
+    // Bias the coverage threshold along zonal bands: cells stay intact, but the
+    // deck opens into clear streets between them.
+    float street = cloudStreetMask(direction, seed.x);
+    weather += (street - 0.5) * 0.18 * saturate(cloudWind.z);
     float coverage = smoothstep(threshold - 0.11, threshold + 0.11, weather);
     // Synoptic regime: the coarsest channel decides whether this region is a
     // deep-convection zone or a shallow sheet. Regional variation is what keeps
@@ -68,7 +94,8 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float globalH = (height - bottom) / thickness;
     if (globalH <= 0 || globalH >= 1) return 0;
     position += cloudRotationOffset(position, cloudWind.xy);
-    float3 weather = cloudWeather(position, footprint);
+    float3 streetPosition = cloudStreetDomain(position);
+    float3 weather = cloudWeather(streetPosition, footprint);
     if (weather.x <= 0.001) return 0;
     float localThickness = thickness * lerp(0.24, 1.0, weather.y);
     float localBase = bottom + thickness * 0.10 * (1 - weather.y);
@@ -78,12 +105,12 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // Convection height: a mid-scale field decides how tall this column grows.
     // Without it every cell tops out at the same altitude and the deck reads as
     // one flat sheet instead of a field of towers with different heights.
-    float tower = cloudNoise.SampleLevel(cloudSampler, position / period, cloudLod(footprint, period)).r;
+    float tower = cloudNoise.SampleLevel(cloudSampler, streetPosition / period, cloudLod(footprint, period)).r;
     float top = saturate(lerp(0.55, 1.0, tower));
     float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
     if (profile <= 0) return 0;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
-    float3 shapedPosition = position + normalize(position) * (height - localBase) * (verticalStretch - 1);
+    float3 shapedPosition = streetPosition + normalize(position) * (height - localBase) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
     float shape = cloudNoise.SampleLevel(cloudSampler, q, cloudLod(footprint, period)).g;
     // Remove unresolved billows rather than inventing thousands of tiny clouds
@@ -166,4 +193,10 @@ float3 cloudSun(float3 position, float height, float footprint) {
     // the luminous interiors the reference captures show.
     return float3(exp(-optical), exp(-optical * 0.5), exp(-optical * 0.25));
 }
+
+
+
+
+
+
 

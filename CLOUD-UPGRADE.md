@@ -367,3 +367,37 @@ float period = cloudShape.y * 3.2;   // 旧 *8，特征 45*8/16 ≈ 22 km → �
 - 轨道：`orbit_cloud_pixels = 17271`（改前 17274，无覆盖回退），云块呈团状分布。
 
 **仍然没解决的**：远景云块目前只是"变清楚了"，还没有 MSFS/星际公民那种沿风向拉长的**云街（cloud streets）**结构——那是各向异性的 domain warp，属于天气层的工作，不是 LOD 能补的。下一刀如果要继续，优先做云街而不是继续加细节带。
+
+## 第七轮：云街（cloud streets）——各向异性的采样域（分支 feature/cloud-weather-map）
+
+远景"清楚了"之后剩下的差距就是组织形态：MSFS / 星际公民的积云场是**沿风向拉长的云街**，而我们的云是各向同性的团块。这一轮在 `cloudWeather()` 里加了两层机制，都由新参数 `--cloud-streets`（默认 0.8，0 关闭）驱动。
+
+**① 各向异性采样域（`cloudStreetDomain`）**
+
+```hlsl
+float3 cloudStreetDomain(float3 position) {
+    [branch] if (cloudWind.z <= 0.001) return position;
+    const float3 axis = normalize(float3(0.62, 0, 0.78));
+    float stretch = 1.0 / (1.0 + 1.4 * cloudWind.z);   // 强度 1 → 沿轴拉长约 2.4 倍
+    return position + axis * (dot(position, axis) * (stretch - 1));
+}
+```
+
+沿一条固定轴压缩采样坐标，垂直于该轴的方向不动，覆盖量守恒，云胞被拉成沿轴的长条。`cloudWeather`、塔高场 `tower`、shape 采样都走这个域，细节带仍用原始坐标（细节不该被一起拉伸）。
+
+**② 纬向带遮罩（`cloudStreetMask`）** 作为大尺度补充：`latitude*45` 的正弦把覆盖阈值按带偏移，`weather += (street-0.5) * 0.18 * strength`，让带与带之间出现干净的晴空缝，云胞本身不被切碎。
+
+**实测**（同一组合 base 3 / 厚 8 / coverage 0.62 / density 1.8 / formation 18）：
+
+| 强度 | 地平线观感 | orbit_cloud_pixels |
+| --- | --- | --- |
+| 0（关闭） | 各向同性圆团块（第六轮的云场） | 17271（与第六轮逐像素完全一致，diff=0） |
+| 0.6 | 视区恰好落在晴空带，几乎看不到云 | 16920 |
+| 0.8 | **云胞拉成明显的风条纹，缝隙透出红色地面** | 16433 |
+| 1.5 | 过度拉伸，糊成"波纹布" | 14166 |
+
+**这一轮暴露的真实问题（比效果更重要）**：这种压缩是对整个天气场的一次全局坐标重映射，位移量是 `(1-stretch) * dot(position, axis)`，量级到百万米（火星半径 × 0.4），所以**每次改强度就等于换一颗星球的云分布**，同一机位不同强度会落在天气场的不同区域——0.6 的视区恰好是晴空，0.8 才是云场。默认火星预设也因此从 1149 云像素涨到 1656（+45%），而 `--cloud-coverage 0.25` 直接低于覆盖率阈值导致 capture 报 "no significant cloud coverage"。
+
+`--cloud-streets 0` 可以逐像素还原上一轮的画面，所以这条是干净的开关，不是不可逆的污染。
+
+**结论**：视觉上达到了"风条纹云街"，但代价是天气场不可复现。要真正做对，必须换掉"压缩 3D 采样坐标"这条路——用一层**等距柱状/经纬二维天气图**（沿街坐标是图上的真实图表坐标，拉伸精确且局部），也就是第五梯队 weather map 的正式版本。下一轮如果继续，优先做二维天气图，而不是在这条压缩域上继续调强度。

@@ -55,6 +55,7 @@ struct RenderSettings {
     double cloudBaseKm{6}, cloudThicknessKm{8}, cloudCoverage{0.5}, cloudDensity{1};
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1};
+    double cloudStreets{0.8};
     bool taaEnabled{true}, cloudTemporalEnabled{true};
     int taaSamples{16}, cloudSampling{1}; // Full / two-phase checkerboard / four-phase 2x2.
     double taaHistoryWeight{0.9}, taaJitter{1}, taaVarianceGamma{1.25}, taaDepthThreshold{0.01};
@@ -126,6 +127,7 @@ inline constexpr std::array cloudParameters{
     RenderParameter{L"--cloud-formation-km", L"Formation scale (km)", &RenderSettings::cloudFormationKm, 5, 150},
     RenderParameter{L"--cloud-wind-speed", L"Wind speed (m/s)", &RenderSettings::cloudWindSpeed, 0, 300},
     RenderParameter{L"--cloud-detail", L"Fine detail strength", &RenderSettings::cloudDetailStrength, 0, 2},
+    RenderParameter{L"--cloud-streets", L"Cloud street stretch", &RenderSettings::cloudStreets, 0, 3},
     RenderParameter{L"--cloud-self-shadow", L"Self-shadow strength", &RenderSettings::cloudSelfShadowStrength, 0, 2}
 };
 inline constexpr std::array taaParameters{
@@ -174,3 +176,8 @@ inline std::optional<double> readRenderParameter(const std::wstring& text, const
 }
 
 } // namespace voxel
+
+
+
+
+

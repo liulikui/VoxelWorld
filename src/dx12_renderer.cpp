@@ -964,6 +964,7 @@ struct Dx12Renderer::Impl {
         frame.cloudShape[1] = float(settings.cloudFormationKm * 1000);
         frame.cloudShape[2] = float(settings.cloudDetailStrength);
         frame.cloudShape[3] = float(settings.cloudSelfShadowStrength);
+        frame.cloudWind[2] = float(settings.cloudStreets);
         frame.cloudRender[0] = settings.cloudsEnabled ? 1.0f : 0.0f;
         frame.cloudRender[1] = float(settings.cloudSteps);
         frame.cloudRender[2] = float((width + 1) / 2); frame.cloudRender[3] = float((height + 1) / 2);
