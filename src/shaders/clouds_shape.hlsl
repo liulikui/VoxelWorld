@@ -1,13 +1,9 @@
 // Shape construction for the cloud module.
-// Split out because MSVC caps one string literal at 16,380 bytes: the veil,
-// nesting and detail work pushed clouds.hlsl past the limit.
+// MSVC caps one string literal at 16,380 bytes, so the commentary that used to
+// live here was moved to CLOUD-UPGRADE.md; keep this file lean.
 
 float cloudDetailBand(float3 position, float footprint, float period, float3 phase) {
-    // The Worley channel has 16 feature cells across the periodic volume.
-    // Fade this band across its sampling limit, independently of the others.
-    // The window is deliberately wider than Nyquist: dropping the band the
-    // moment its features reach pixel size left distant decks as smooth sheets,
-    // and slightly under-sampled edges read better than no edges at all.
+    // Window is deliberately wider than Nyquist: under-sampled edges beat none.
     float feature = period / 16;
     float visible = 1 - smoothstep(feature * 0.55, feature * 1.6, footprint);
     [branch] if (visible <= 0) return 0;
@@ -17,66 +13,49 @@ float cloudDetailBand(float3 position, float footprint, float period, float3 pha
 }
 
 float cloudSample(float3 position, float height, float footprint, float detailFootprint, out float localHeight) {
+    // Shell radii stay global so ray/sphere intersection is unchanged; each
+    // column only fills part of that shell, so towers differ in height.
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
-    // The shell radii stay global so ray/sphere intersection is unchanged, but
-    // each column only fills part of that shell: the slab's base and thickness
-    // are redefined per direction. Samples outside the local slab return zero,
-    // so towers genuinely differ in height instead of all topping out at
-    // cloudLayer.y.
     float globalH = (height - bottom) / thickness;
-    // Height inside the slab, handed back so the march can shade against this
-    // column's own base and top instead of the global shell's: a tower whose cap
-    // sits at 60% of the shell still keeps its bright top and dark underside.
+    // Height inside the slab, handed back so the march shades against this
+    // column's own base and top instead of the global shell's.
     localHeight = globalH;
     if (globalH <= 0 || globalH >= 1) return 0;
     position += cloudRotationOffset(position, cloudWind.xy);
     float3 streetPosition = cloudStreetDomain(position);
     float3 weather = cloudWeather(streetPosition, footprint);
-    // Cluster grouping: cumulus are discrete cells with clear sky between them,
-    // not one continuous deck cut by a threshold. A coarse cellular field gates
-    // the coverage column by column -- inside a cluster the column behaves
-    // exactly as before, in the gap between clusters it clears out, so the deck
-    // breaks into groups of towers with sky showing between them instead of one
-    // field with holes poked in it. The gate is mean-biased (it removes more
-    // coverage than it keeps), so `--cloud-coverage` is recalibrated against it
-    // rather than left to drift; orbit_cloud_pixels is the check, not the
-    // threshold constant.
+    // Cluster grouping: cumulus are discrete cells with clear sky between them.
+    // The gate is mean-biased, so --cloud-coverage is recalibrated against it;
+    // orbit_cloud_pixels is the check, not the threshold constant.
     float clusterPeriod = cloudShape.y * 1.1;
     float clusterField = cloudNoise.SampleLevel(cloudSampler,
                                                 streetPosition / clusterPeriod + float3(0.37, 0.13, 0.71),
                                                 cloudLod(footprint, clusterPeriod)).r;
-    float cluster = smoothstep(0.40, 0.58, clusterField);
+    // Erosion of the cluster edge: a bare smoothstep contour reads as a cut-out,
+    // so a ~1 km band perturbs the gate's input and tears the boundary into
+    // tongues. Zero mean, so the coverage the gate removes is unchanged, and it
+    // fades itself out from orbit.
+    float clusterErosion = cloudDetailBand(streetPosition, detailFootprint, clusterPeriod * 0.30,
+                                           float3(0.83, 0.19, 0.47));
+    float cluster = smoothstep(0.38, 0.60, clusterField + clusterErosion * 0.9);
     if (weather.x <= 0.001) return 0;
-    // Deeper columns. A shallow regime used to fill only 24% of the shell, so a
-    // cell was a thin pancake: from the ground the deck read as a film rather
-    // than a body of cloud. The floor is 0.40 and the shell itself is thicker
-    // (see the settings), which is what makes the underside look deep as well.
+    // Deep columns: 0.40 floor of the shell, so a cell is a body not a pancake.
     float localThickness = thickness * lerp(0.40, 1.0, weather.y);
     float localBase = bottom + thickness * 0.10 * (1 - weather.y);
-    // Second deck: a thin, diffuse sheet filling the lower third of the shell.
-    // Towers alone read as isolated puffs floating over bare ground; a veil
-    // beneath them both ties the field together at grazing angles and gives the
-    // lit tops something dark to sit against.
+    // Second deck: a ragged veil filling the bottom fifth of the column.
     float sheet = 0;
     [branch] if (globalH > 0.04 && globalH < 0.38) {
         float sheetPeriod = cloudShape.y * 1.9;
-        // Thinner and lower than before: the veil only owns the bottom fifth of
-        // the column, so towers keep their height instead of standing in fog.
         float sheetBand = smoothstep(0.04, 0.10, globalH) * (1 - smoothstep(0.18, 0.36, globalH));
         float sn = cloudNoise.SampleLevel(cloudSampler, streetPosition / sheetPeriod + float3(0.23, 0.51, 0.67),
                                           cloudLod(footprint, sheetPeriod)).g;
-        // Patch mask: the old veil was a single smooth field over the whole sky,
-        // which is why the under-deck view read as a continuous smeared plain.
-        // Whether a patch of veil exists at all is now decided by its own coarse
-        // channel, so the deck opens into rags with gaps between them.
+        // Own coarse channel decides whether a patch exists, so the deck opens
+        // into rags with gaps instead of a continuous smeared plain.
         float patchPeriod = cloudShape.y * 2.4;
         float patch = cloudNoise.SampleLevel(cloudSampler, streetPosition / patchPeriod + float3(0.61, 0.17, 0.29),
                                              cloudLod(footprint, patchPeriod)).r;
         float open = smoothstep(0.20, 0.66, patch + weather.x * 0.18);
         sheet = saturate((sn - 0.627 + weather.x * 0.34) * 4.86) * sheetBand * 0.42 * open;
-        // Multi-scale structure: a coarse lobe band plus a mid band at the
-        // tower-edge scale, so the rags have their own lumps and torn borders
-        // rather than one 85 km sine smeared across the frame.
         [branch] if (sheet > 0.002 && cloudShape.z > 0) {
             float lobe = cloudDetailBand(streetPosition, detailFootprint, cloudShape.y * 0.75, float3(0.53, 0.41, 0.79));
             float layer = cloudDetailBand(streetPosition.yzx, detailFootprint, cloudShape.y * 0.22, float3(0.29, 0.67, 0.47));
@@ -88,36 +67,24 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     localHeight = h;
     float period = cloudShape.y * 3.2;
     // Convection height: a mid-scale field decides how tall this column grows.
-    // Without it every cell tops out at the same altitude and the deck reads as
-    // one flat sheet instead of a field of towers with different heights.
     float tower = cloudNoise.SampleLevel(cloudSampler, streetPosition / period, cloudLod(footprint, period)).r;
     float top = saturate(lerp(0.45, 1.0, tower));
-    // Dome profile instead of a cone: rounding the shoulders and flattening the
-    // cap makes a cell read as a cumulus tower with a finite flat top rather than
-    // a spike that tapers to a point.
+    // Dome, not cone: rounded shoulders and a finite flat cap.
     float dome = saturate(1 - pow(saturate(h / top), 2.6));
     float profile = smoothstep(0, 0.10, h) * pow(dome, 0.55);
     if (profile <= 0) return sheet;
-    // Bite: a mid-scale band carves the shoulders and tops so a tower breaks
-    // into cauliflower lobes. Detail applied only to the density boundary
-    // (below) left the silhouette itself a smooth dome with crisp edges painted
-    // on it, which still read as a cut-out; carving the profile is what gives
-    // the outline its lumps.
+    // Bite: carving the profile (not just the density boundary) is what gives
+    // the silhouette its cauliflower lumps.
     float bite = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.9, float3(0.61, 0.29, 0.53));
     profile *= 1 - 0.34 * cloudShape.z * saturate(bite * 1.5) * smoothstep(0.12, 0.65, h);
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
     float3 shapedPosition = streetPosition + normalize(position) * (height - localBase) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
     float shape = cloudNoise.SampleLevel(cloudSampler, q, cloudLod(footprint, period)).g;
-    // Generational tower family. Scale, not noise frequency, is what kept the
-    // under-deck view reading as one smooth mass: the march could resolve far
-    // finer structure than the cells that existed, and each cell was bigger than
-    // the whole visible field. Every generation halves the cell scale and loses
-    // weight, so one 144 km cell becomes a cluster of ~72 km lobes holding ~36 km
-    // turrets and an ~18 km fringe. A single sub generation stopped after
-    // shattering the mound into three slabs; cumulus reads as a chain of scales.
-    // Each generation fades on its own footprint window so orbit views, where
-    // they are below the noise LOD, keep the calibrated coverage untouched.
+    // Generational tower family: every generation halves the cell scale and
+    // loses weight; each fades on its own footprint window so orbit views keep
+    // the calibrated coverage untouched. Weights are renormalised so adding
+    // scales does not move the mean of the field.
     float f1 = 1 - smoothstep(cloudShape.y * 0.012, cloudShape.y * 0.045, footprint);
     float f2 = 1 - smoothstep(cloudShape.y * 0.003, cloudShape.y * 0.010, footprint);
     float f3 = 1 - smoothstep(cloudShape.y * 0.0014, cloudShape.y * 0.0050, footprint);
@@ -133,66 +100,39 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
                                             cloudLod(footprint, period * 0.125)).g;
         }
     }
-    // Weights halve per generation and the sum is renormalised, so adding scales
-    // does not move the mean of the field and lets the coverage calibration stay.
     float w1 = 0.46 * f1, w2 = 0.26 * f2, w3 = 0.13 * f3;
     shape = (shape + g1 * w1 + g2 * w2 + g3 * w3) / (1 + w1 + w2 + w3);
-    // Remove unresolved billows rather than inventing thousands of tiny clouds
-    // at orbital distances. The global weather mask remains unchanged.
+    // Drop unresolved billows instead of inventing tiny clouds from orbit.
     float detail = 1 - smoothstep(8000, 60000, footprint);
     shape = lerp(0.5, shape, detail);
-    // Convective regimes get sharper edges and a higher extinction so towers
-    // read as solid; shallow regimes stay diffuse and low-density.
+    // Convective regimes get sharper edges; shallow ones stay diffuse.
     float edgeGain = lerp(7.5, 10.5, weather.y);
     float amount = saturate((shape - 0.60 + weather.x * 0.22) * edgeGain);
-    // The gap between clusters clears the column outright.
     amount *= lerp(0.08, 1.0, cluster);
-    // Each band already fades itself out at its own Nyquist limit, so the hard
-    // gate that used to sit in front of them only ever suppressed the mid range:
-    // past a couple of kilometres the boundary lost all structure and every cell
-    // read as a smooth sheet. Let the bands through and keep the gate as a slow
-    // range envelope instead.
+    // Bands fade out on their own Nyquist limit, so no hard gate; keep a slow
+    // range envelope instead. amount*(1-amount) preserves clear air and cores.
     float bandRange = 1 - smoothstep(cloudShape.y * 0.021, cloudShape.y * 0.058, detailFootprint);
     [branch] if (cloudShape.z > 0 && amount > 0 && amount < 1 && bandRange > 0) {
         float edge = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.5, float3(0.37, 0.11, 0.67));
         float curl = cloudDetailBand(position.zxy, detailFootprint, cloudShape.y * 0.25, float3(0.19, 0.71, 0.43));
         float wisps = cloudDetailBand(position.yzx, detailFootprint, cloudShape.y * 0.11, float3(0.83, 0.37, 0.17));
         float frill = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.055, float3(0.71, 0.59, 0.23));
-        // The zero-mean bands affect the partially occupied boundary. The
-        // amount*(1-amount) envelope preserves clear air and opaque cores.
-        // Band periods are keyed to what the march can actually resolve: the
-        // old 0.13/0.055 scales put their features (365 m, 150 m) below the near
-        // step size, so they never contributed anything.
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * bandRange *
                           (0.90 * edge + 0.80 * curl + 0.60 * wisps + 0.34 * frill));
     }
-    // Macro band: the coarsest Worley scale, applied outside the near-detail
-    // gate. It keeps horizon-scale decks clumping into masses instead of
-    // fading into one smooth sheet once the fine bands are out of range.
+    // Macro band keeps horizon-scale decks clumping into masses.
     [branch] if (cloudShape.z > 0 && amount > 0 && amount < 1) {
         float macro = cloudDetailBand(position, detailFootprint, cloudShape.y * 5.5, float3(0.47, 0.83, 0.31));
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * 1.1 * macro);
     }
-    // The veil is a floor, not a fog that swallows the towers: where a tower
-    // body occupies the same column the veil is pulled back, so a cell reads as
-    // solid cloud standing out of a low haze instead of a lit dome behind gauze.
+    // The veil is a floor, not a fog that swallows the towers.
     float body = saturate(amount * profile);
     float density = amount * profile * lerp(0.75, 1.35, weather.y);
-    // Billows: the one thing the density was missing. Everything above varies
-    // smoothly along the vertical axis -- the dome is an analytic curve, the
-    // outline bands only bite a boundary that is already clipped, and once
-    // `amount` saturates at 1 the body is homogeneous. So a camera flying in or
-    // out of a layer only ever sees its density ramp up and down, and the
-    // interior reads as one wall of fog with a vertical gradient on it. A
-    // zero-mean 3D field sampled with its vertical axis stretched 2.4x carves
-    // lumps about a kilometre tall through the body, so crossing the layer
-    // passes through clumps and gaps instead of a gradient. Zero mean is what
-    // keeps this harmless: the column average, and with it the coverage
-    // calibration, does not move, and the band fades on its own footprint so
-    // orbit views (which never see an interior) stay as they were.
-    //   The second band is the tendril scale, two generations down; it is only
-    // alive within a couple of kilometres of the camera, which is exactly the
-    // moment the layer is being entered or left.
+    // Billows: a zero-mean 3D field with its vertical axis stretched 2.4x carves
+    // lumps about a kilometre tall through the body, so crossing the layer passes
+    // through clumps and gaps instead of a gradient. Zero mean keeps the column
+    // average (and the coverage calibration) intact. The tendril band is only
+    // alive within a couple of kilometres of the camera -- entering/leaving.
     [branch] if (density > 0.001 && cloudShape.z > 0) {
         float3 billowPosition = streetPosition + normalize(position) * ((height - localBase) * 2.4);
         float billow = cloudDetailBand(billowPosition, detailFootprint,
@@ -200,12 +140,8 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
         float tendril = cloudDetailBand(billowPosition.zxy, detailFootprint,
                                         cloudShape.y * 0.42, float3(0.43, 0.21, 0.87));
         density *= saturate(1 + cloudShape.z * (11.0 * billow + 5.0 * tendril));
-        // Let the shading see the billows too. localHeight is otherwise purely
-        // analytic, so an interior rendered against a wall of fog still gets one
-        // smooth vertical ramp no matter how much the density is carved: lit
-        // lobes and shaded pockets have to appear in the light, not only in the
-        // transmittance. Bumping the returned height by the same field puts the
-        // lumps into the shade and ambient terms together.
+        // Feed the billows into the shading too: lit lobes and shaded pockets
+        // have to appear in the light, not only in the transmittance.
         localHeight = saturate(localHeight + billow * 1.6);
     }
     return density + sheet * (1 - 0.58 * body);
@@ -261,18 +197,6 @@ float3 cloudSun(float3 position, float height, float footprint) {
             if (optical >= 8) break;
         }
     }
-    // Three octaves of progressively weaker extinction stand in for light that
-    // has scattered several times inside the cloud. A single exp() left thick
-    // cores with only the ambient term, which read as grey cotton instead of
-    // the luminous interiors the reference captures show.
+    // Three octaves of weaker extinction stand in for multiple scattering.
     return float3(exp(-optical), exp(-optical * 0.5), exp(-optical * 0.25));
 }
-
-
-
-
-
-
-
-
-
