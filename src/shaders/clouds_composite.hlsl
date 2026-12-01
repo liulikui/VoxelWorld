@@ -32,8 +32,17 @@ float cloudGroundShadow(float3 position) {
     float c = dot(position, position) - radius * radius;
     float root = sqrt(max(0, b * b - c));
     float t = b < 0 ? root - b : -c / max(1, root + b);
-    float3 p = position + sunlight.xyz * t;
-    float cover = cloudWeather(p + cloudRotationOffset(p, cloudWind.xy), 5000).x;
-    float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
-    return 0.25 + 0.75 * exp(-optical);
+    float3 base = position + sunlight.xyz * t;
+    float3 p = base + cloudRotationOffset(base, cloudWind.xy);
+    // Two scales: the synoptic mask decides whether this ground point is under a
+    // deck at all, a mid-scale sample a few kilometres upwind carves the gaps and
+    // cores into individual shadows. One 5000 m sample was so smooth it read as a
+    // constant tint instead of shadows cast by the same cells seen overhead.
+    float broad = cloudWeather(cloudStreetDomain(p), 6000).x;
+    float fine = cloudWeather(cloudStreetDomain(p + sunlight.xyz * 3500), 1100).x;
+    float cover = broad * 0.88 + fine * 0.12;
+    float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.48;
+    return 0.22 + 0.78 * exp(-optical);
 }
+
+

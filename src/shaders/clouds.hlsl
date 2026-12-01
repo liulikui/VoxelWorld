@@ -102,16 +102,32 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     if (weather.x <= 0.001) return 0;
     float localThickness = thickness * lerp(0.24, 1.0, weather.y);
     float localBase = bottom + thickness * 0.10 * (1 - weather.y);
+    // Second deck: a thin, diffuse sheet filling the lower third of the shell.
+    // Towers alone read as isolated puffs floating over bare ground; a veil
+    // beneath them both ties the field together at grazing angles and gives the
+    // lit tops something dark to sit against.
+    float sheet = 0;
+    [branch] if (globalH > 0.04 && globalH < 0.40) {
+        float sheetPeriod = cloudShape.y * 1.9;
+        float sheetBand = smoothstep(0.04, 0.12, globalH) * (1 - smoothstep(0.20, 0.34, globalH));
+        float sn = cloudNoise.SampleLevel(cloudSampler, streetPosition / sheetPeriod + float3(0.23, 0.51, 0.67),
+                                          cloudLod(footprint, sheetPeriod)).g;
+        sheet = saturate((sn - 0.62 + weather.x * 0.32) * 4.2) * sheetBand * 0.45;
+    }
     float h = (height - localBase) / localThickness;
-    if (h <= 0 || h >= 1) return 0;
+    if (h <= 0 || h >= 1) return sheet;
     float period = cloudShape.y * 3.2;
     // Convection height: a mid-scale field decides how tall this column grows.
     // Without it every cell tops out at the same altitude and the deck reads as
     // one flat sheet instead of a field of towers with different heights.
     float tower = cloudNoise.SampleLevel(cloudSampler, streetPosition / period, cloudLod(footprint, period)).r;
-    float top = saturate(lerp(0.55, 1.0, tower));
-    float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
-    if (profile <= 0) return 0;
+    float top = saturate(lerp(0.45, 1.0, tower));
+    // Dome profile instead of a cone: rounding the shoulders and flattening the
+    // cap makes a cell read as a cumulus tower with a finite flat top rather than
+    // a spike that tapers to a point.
+    float dome = saturate(1 - pow(saturate(h / top), 2.6));
+    float profile = smoothstep(0, 0.10, h) * pow(dome, 0.55);
+    if (profile <= 0) return sheet;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
     float3 shapedPosition = streetPosition + normalize(position) * (height - localBase) * (verticalStretch - 1);
     float3 q = shapedPosition / period;
@@ -139,7 +155,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
         float macro = cloudDetailBand(position, detailFootprint, cloudShape.y * 5.5, float3(0.47, 0.83, 0.31));
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * 1.1 * macro);
     }
-    return amount * profile * lerp(0.75, 1.35, weather.y);
+    return amount * profile * lerp(0.75, 1.35, weather.y) + sheet;
 }
 
 float cloudPhase(float cosine, float g) {
@@ -196,6 +212,8 @@ float3 cloudSun(float3 position, float height, float footprint) {
     // the luminous interiors the reference captures show.
     return float3(exp(-optical), exp(-optical * 0.5), exp(-optical * 0.25));
 }
+
+
 
 
 

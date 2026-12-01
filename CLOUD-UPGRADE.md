@@ -460,3 +460,36 @@ float3 cloudStreetDomain(float3 position) {
 - 或者接受"行星固定轴向"这一简化，把精力投向更容易出效果的地方（多层云、塔顶 sculpting、云影投射到地面）。
 
 以上改动未提交，工作区已回滚到第九轮 `0989be0`（回滚后重建、14 场景全过，`orbit_cloud_pixels=16604`，与第九轮截图一致）。
+
+## 第十一轮：双层云（新增下层薄幕）+ 两尺度地面云影 + 穹顶塔形
+
+第十轮把云街这条线的边界摸清了，这一轮转回文档里更容易出效果的方向：**层组织**。
+
+**① 下层薄幕（`cloudSample()` 里的 `sheet`）**
+在同一个球壳里，用 `globalH` 的低层段（0.04–0.34）叠一层独立的薄云：周期 `cloudShape.y*1.9`、独立相位偏移，密度 `saturate((sn - 0.62 + weather.x*0.32) * 4.2) * sheetBand * 0.45`，最后以 `amount*profile + sheet` 形式与主层相加。阈值定在 0.62、增益 4.2 是为了让它呈**斑块状纤薄云**而不是一张连续的灰布：连续版本（阈值 0.50、增益 3.2、强度 0.55）虽然地平线更像云海，但把层内机位的透光洞全部填平，画面变成纯阴天。
+
+**② 地面云影改成两个尺度（`cloudGroundShadow()`）**
+原来只取 `cloudWeather(p, 5000)` 一个极粗样本，其结果近乎常数，地面只是被整体压暗，看不出"影子"，而云隙里的地面也被压暗，导致整个画面读作一层灰雾。改成：
+```
+float broad = cloudWeather(cloudStreetDomain(p), 6000).x;
+float fine  = cloudWeather(cloudStreetDomain(p + sunlight.xyz * 3500), 1100).x;
+float cover = broad * 0.88 + fine * 0.12;
+float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.48;
+return 0.22 + 0.78 * exp(-optical);
+```
+顺流方向偏移 3.5 km 的半分辨率样本把影子切成一颗一颗、并带上下风位移。实测层内机位第一次能清楚看到**云影投在火星地面上的暗斑**。
+
+**③ 塔顶穹顶轮廓**
+`profile` 从"锥形"（`1 - smoothstep(top*0.72, top, h)`）换成穹顶：`dome = saturate(1 - pow(saturate(h/top), 2.6)); profile = smoothstep(0, 0.10, h) * pow(dome, 0.55)`，`top` 下限从 0.55 放到 0.45。云胞肩部变圆、顶部变平，从"尖锥"变成有体积感的积云塔。
+
+**实测（同一组机位与参数：base 3 / 厚 8 / coverage 0.62 / density 1.8 / formation 18 / streets 0.8）**
+- `orbit_cloud_pixels`：16604 → **16895**（+1.7%，主云场没有被层幕虚增）
+- 默认火星预设（coverage 0.32）：1102 → **1276**，轨道视角仍是"大片晴区 + 若干云团"，未出现假云海
+- 14 场景全部通过，`invalid_values=0`，`precision_translation` 正常
+
+**副作用（诚实记录）**
+- 层内机位（低空）从"厚云顶 + 透光洞"变成了偏连续的灰白台面，细节变平；这是下层薄幕在低空铺开的必然结果。若要保持透光洞，需要层幕在**近景**按 `detailFootprint` 淡出（下一刀）。
+- 云下机位现在是实心阴天顶 + 隐约条纹，方向对了但缺洞。
+- `traceCloud()` 的 `shade` 仍按**全局 h** 计算，而 `cloudSample()` 已经按局部 h 定义云体；层幕在全局 h 很低的位置会被算成"最暗"，这也是层幕偏灰的一部分原因。把局部 h 传回光照是明确的下一步。
+
+以上改动已提交至 `feature/cloud-weather-map`。
