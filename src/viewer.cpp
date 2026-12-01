@@ -1622,7 +1622,7 @@ private:
         bool active{};
         Vec normal{}, heading{};
         double startKm{1.2}, targetKm{8000}, duration{20}, elapsed{};
-        double lowLeg{0.30}, driftKm{1400}, startPitch{-0.22}, peakPitch{-0.16}, endPitch{0.26};
+        double lowLeg{0.30}, driftKm{2200}, startPitch{-0.22}, peakPitch{-0.16}, endPitch{0.26};
     };
 
     // Take off from a ground pose. The heading is whatever the camera was
@@ -1655,16 +1655,18 @@ private:
     Camera ascendView() const {
         AscendShot shot = ascend_;
         const double p = std::clamp(shot.elapsed / std::max(0.001, shot.duration), 0.0, 1.0);
-        // Mirror of the landing profile, run backwards: a geometric ramp keeps
-        // the speed rising the whole way, and the first leg is spent low enough
-        // that the deck gets time to slide past overhead before the launch.
+        // Both channels start from rest. The ground track is a constant-acceleration
+        // run (distance ~ p^2, so speed is 0 at the touchdown frame and grows
+        // linearly), and the altitude ramp is fed by a warped clock (q = p^1.5)
+        // for the same reason: the shot used to open at a few kilometres per
+        // second, which reads as a shove rather than a takeoff.
+        const double q = std::pow(p, 1.5);
         const double lowLeg = std::clamp(shot.lowLeg, 0.10, 0.60);
         const double holdKm = std::clamp(shot.startKm * 20.0, shot.startKm * 3.0, shot.targetKm * 0.5);
-        const double alt = p < lowLeg
-            ? shot.startKm * std::pow(holdKm / shot.startKm, p / lowLeg)
-            : holdKm * std::pow(shot.targetKm / holdKm, (p - lowLeg) / (1.0 - lowLeg));
-        const double lowDrift = p;
-        const double drift = shot.driftKm * std::pow(lowDrift, 1.25);
+        const double alt = q < lowLeg
+            ? shot.startKm * std::pow(holdKm / shot.startKm, q / lowLeg)
+            : holdKm * std::pow(shot.targetKm / holdKm, (q - lowLeg) / (1.0 - lowLeg));
+        const double drift = shot.driftKm * p * p;
         const double bearing = drift * 1000.0 / planetRadius;
         const Vec normal = unit(shot.normal * std::cos(bearing) + shot.heading * std::sin(bearing));
         const Vec tangent = unit(shot.normal * -std::sin(bearing) + shot.heading * std::cos(bearing));

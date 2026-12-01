@@ -92,11 +92,12 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float3 position = anchor.hi + (anchor.lo + ray * t);
             float footprint = max(distance * pixelAngle, step * 0.5);
             float detailFootprint = max(footprint, step * 0.85);
-            float sampleDensity = cloudSample(position, height, footprint, detailFootprint);
+            float localH = 0;
+            float sampleDensity = cloudSample(position, height, footprint, detailFootprint, localH);
             if (sampleDensity <= 0.0001) continue;
             float alpha = 1 - exp(-sampleDensity * cloudLayer.w * step);
             float3 sun = cloudSun(position, height, footprint);
-            float h = saturate((height - (cloudLayer.x - atmosphere.x)) / (cloudLayer.y - cloudLayer.x));
+            float h = saturate(localH);
             float day = smoothstep(-0.12, 0.08, dot(normalize(position), sunlight.xyz));
             float3 sunRadiance = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
             float powder = 1 - exp(-sampleDensity * 2.0);
@@ -106,9 +107,9 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             // never looked like cumulus no matter how the phase was tuned.
             // The 0.35 floor stands in for multiple scattering deeper down: a
             // pure exp() turned the 24 km preset into black blobs from orbit.
-            float tau = min(3.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.18);
-            float shade = 0.5 + 0.5 * exp(-(1 - h) * tau);
-            float3 light = (ambient * (0.35 + 0.65 * h) +
+            float tau = min(3.0, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.36);
+            float shade = 0.42 + 0.58 * exp(-(1 - h) * tau);
+            float3 light = (ambient * (0.22 + 0.78 * h) +
                             20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;

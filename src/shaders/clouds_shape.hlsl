@@ -16,7 +16,7 @@ float cloudDetailBand(float3 position, float footprint, float period, float3 pha
     return (value - mean) * visible * visible;
 }
 
-float cloudSample(float3 position, float height, float footprint, float detailFootprint) {
+float cloudSample(float3 position, float height, float footprint, float detailFootprint, out float localHeight) {
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
     // The shell radii stay global so ray/sphere intersection is unchanged, but
     // each column only fills part of that shell: the slab's base and thickness
@@ -24,6 +24,10 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // so towers genuinely differ in height instead of all topping out at
     // cloudLayer.y.
     float globalH = (height - bottom) / thickness;
+    // Height inside the slab, handed back so the march can shade against this
+    // column's own base and top instead of the global shell's: a tower whose cap
+    // sits at 60% of the shell still keeps its bright top and dark underside.
+    localHeight = globalH;
     if (globalH <= 0 || globalH >= 1) return 0;
     position += cloudRotationOffset(position, cloudWind.xy);
     float3 streetPosition = cloudStreetDomain(position);
@@ -63,6 +67,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     }
     float h = (height - localBase) / localThickness;
     if (h <= 0 || h >= 1) return sheet;
+    localHeight = h;
     float period = cloudShape.y * 3.2;
     // Convection height: a mid-scale field decides how tall this column grows.
     // Without it every cell tops out at the same altitude and the deck reads as
@@ -95,7 +100,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // shattering the mound into three slabs; cumulus reads as a chain of scales.
     // Each generation fades on its own footprint window so orbit views, where
     // they are below the noise LOD, keep the calibrated coverage untouched.
-    float f1 = 1 - smoothstep(cloudShape.y * 0.006, cloudShape.y * 0.020, footprint);
+    float f1 = 1 - smoothstep(cloudShape.y * 0.012, cloudShape.y * 0.045, footprint);
     float f2 = 1 - smoothstep(cloudShape.y * 0.003, cloudShape.y * 0.010, footprint);
     float f3 = 1 - smoothstep(cloudShape.y * 0.0014, cloudShape.y * 0.0050, footprint);
     float g1 = 0, g2 = 0, g3 = 0;
@@ -200,7 +205,8 @@ float3 cloudSun(float3 position, float height, float footprint) {
             float delta = groundDelta + t * (2 * radial + t);
             float h = delta / (sqrt(max(0, atmosphere.x * atmosphere.x + delta)) + atmosphere.x);
             float filter = max(footprint, max(step * 0.65, t * 0.0047));
-            optical += cloudSample(position + sunlight.xyz * t, h, filter, filter) * step * extinction;
+            float ignoredHeight = 0;
+            optical += cloudSample(position + sunlight.xyz * t, h, filter, filter, ignoredHeight) * step * extinction;
             if (optical >= 8) break;
         }
     }
