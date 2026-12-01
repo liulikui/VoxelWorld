@@ -32,8 +32,26 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     position += cloudRotationOffset(position, cloudWind.xy);
     float3 streetPosition = cloudStreetDomain(position);
     float3 weather = cloudWeather(streetPosition, footprint);
+    // Cluster grouping: cumulus are discrete cells with clear sky between them,
+    // not one continuous deck cut by a threshold. A coarse cellular field gates
+    // the coverage column by column -- inside a cluster the column behaves
+    // exactly as before, in the gap between clusters it clears out, so the deck
+    // breaks into groups of towers with sky showing between them instead of one
+    // field with holes poked in it. The gate is mean-biased (it removes more
+    // coverage than it keeps), so `--cloud-coverage` is recalibrated against it
+    // rather than left to drift; orbit_cloud_pixels is the check, not the
+    // threshold constant.
+    float clusterPeriod = cloudShape.y * 1.1;
+    float clusterField = cloudNoise.SampleLevel(cloudSampler,
+                                                streetPosition / clusterPeriod + float3(0.37, 0.13, 0.71),
+                                                cloudLod(footprint, clusterPeriod)).r;
+    float cluster = smoothstep(0.40, 0.58, clusterField);
     if (weather.x <= 0.001) return 0;
-    float localThickness = thickness * lerp(0.24, 1.0, weather.y);
+    // Deeper columns. A shallow regime used to fill only 24% of the shell, so a
+    // cell was a thin pancake: from the ground the deck read as a film rather
+    // than a body of cloud. The floor is 0.40 and the shell itself is thicker
+    // (see the settings), which is what makes the underside look deep as well.
+    float localThickness = thickness * lerp(0.40, 1.0, weather.y);
     float localBase = bottom + thickness * 0.10 * (1 - weather.y);
     // Second deck: a thin, diffuse sheet filling the lower third of the shell.
     // Towers alone read as isolated puffs floating over bare ground; a veil
@@ -127,6 +145,8 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // read as solid; shallow regimes stay diffuse and low-density.
     float edgeGain = lerp(7.5, 10.5, weather.y);
     float amount = saturate((shape - 0.60 + weather.x * 0.22) * edgeGain);
+    // The gap between clusters clears the column outright.
+    amount *= lerp(0.08, 1.0, cluster);
     // Each band already fades itself out at its own Nyquist limit, so the hard
     // gate that used to sit in front of them only ever suppressed the mid range:
     // past a couple of kilometres the boundary lost all structure and every cell
