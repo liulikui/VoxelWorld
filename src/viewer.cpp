@@ -92,9 +92,11 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     if (preset == TerrainPreset::Mars) {
         settings.atmosphereHeightKm = 300;
         settings.cloudThicknessKm = 24;
-        // Mainline value: round nine briefly lowered this to 0.32 to compensate
-        // for the street stretch; the branch now follows main again.
-        settings.cloudCoverage = 0.35;
+        // Main renders 0.35 with 1149 cloud pixels on the orbit view. The street
+        // stretch and the lower sheet made the same coverage much denser, so 0.35
+        // is dialled to 0.315 here to land on 1163 -- mainline density, not
+        // mainline literals. Every preset shown in CLOUD-UPGRADE.md assumes this.
+        settings.cloudCoverage = 0.315;
     }
     return settings;
 }
@@ -1215,7 +1217,14 @@ private:
         // inside the last tens of kilometres. Keying it to progress tilted the
         // camera to 17 degrees while still 800 km up, which read as flying over
         // the limb instead of descending.
-        const double pitch = std::clamp(0.20 + 0.32 * std::log10(std::max(1.0, altitudeKm)), 0.14, 1.48);
+        double pitch = std::clamp(0.20 + 0.32 * std::log10(std::max(1.0, altitudeKm)), 0.14, 1.48);
+        // Below the last thirty kilometres the attitude has to ease to a shallow
+        // approach, otherwise the eye keeps staring at the desert while the deck
+        // slides past the top edge of frame. Blend towards a 12 degree nose-down
+        // attitude so the cloud layer stays in frame all the way down.
+        const double approachBlend = std::clamp(
+            std::log10(std::max(1.0, altitudeKm) / 1.2) / std::log10(30.0 / 1.2), 0.0, 1.0);
+        pitch = 0.22 + approachBlend * (pitch - 0.22);
         view.forward = unit(localTangent * std::cos(pitch) - localNormal * std::sin(pitch));
         view.right = unit(cross(view.forward, localNormal));
         view.up = cross(view.right, view.forward);
