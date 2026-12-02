@@ -128,7 +128,7 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             // The 0.35 floor stands in for multiple scattering deeper down: a
             // pure exp() turned the 24 km preset into black blobs from orbit.
             float tau = min(3.6, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.55);
-            float shade = 0.28 + 0.72 * exp(-(1 - h) * tau);
+            float shade = 0.22 + 0.78 * exp(-(1 - h) * tau);
             float3 light = (ambient * (0.22 + 0.78 * h) +
                             20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade +
                            phase * sunRadiance * 16.0 * rim * day + 0.002;

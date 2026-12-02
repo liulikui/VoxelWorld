@@ -116,6 +116,13 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
         float macro = cloudDetailBand(position, detailFootprint, cloudShape.y * 5.5, float3(0.47, 0.83, 0.31));
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * 1.1 * macro);
     }
+    float nearField = 1 - smoothstep(2200, 11000, detailFootprint);
+    float lobe = 0, puff = 0;
+    [branch] if (cloudShape.z > 0 && nearField > 0 && amount > 0) {
+        lobe = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.090, float3(0.57, 0.31, 0.13));
+        puff = cloudDetailBand(position.yzx, detailFootprint, cloudShape.y * 0.034, float3(0.37, 0.79, 0.61));
+        amount = saturate(amount + amount * (1 - amount) * cloudShape.z * nearField * 2.9 * lobe);
+    }
     float body = saturate(amount * profile);
     float density = amount * profile * lerp(0.75, 1.35, weather.y);
     [branch] if (density > 0.001 && cloudShape.z > 0) {
@@ -131,15 +138,14 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
             density *= saturate(1 + cloudShape.z * 9.0 * storm * breakup);
         }
         localHeight = saturate(localHeight + billow * 1.6);
-    }
-    [branch] if (density > 0.001 && cloudShape.z > 0) {
-        float nearField = 1 - smoothstep(1800, 9000, detailFootprint);
         [branch] if (nearField > 0) {
-            float puff = cloudDetailBand(streetPosition, detailFootprint, cloudShape.y * 0.050,
-                                         float3(0.57, 0.31, 0.13));
-            float nub = cloudDetailBand(streetPosition.yzx, detailFootprint, cloudShape.y * 0.021,
-                                        float3(0.37, 0.79, 0.61));
-            density *= saturate(1 + cloudShape.z * nearField * (3.4 * puff + 2.6 * nub));
+            float nub = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.021,
+                                        float3(0.83, 0.17, 0.47));
+            float lobeSun = cloudDetailBand(position + sunlight.xyz * (cloudShape.y * 0.030), detailFootprint,
+                                            cloudShape.y * 0.090, float3(0.57, 0.31, 0.13));
+            density *= saturate(1 + cloudShape.z * nearField * (4.2 * puff + 2.8 * nub));
+            localHeight = saturate(localHeight + cloudShape.z * nearField *
+                                   (1.25 * lobe - 0.95 * lobeSun + 0.50 * puff + 0.22 * billow));
         }
     }
     return density + sheet * (1 - 0.58 * body);
