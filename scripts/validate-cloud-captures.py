@@ -30,9 +30,16 @@ def difference(a, b):
 
 
 def validate(directory):
+    scenario_report = directory / "cloud-validation.txt"
+    scenarios = dict(line.split("=", 1) for line in scenario_report.read_text().splitlines())
     names = ("orbit", "orbit-off", "zero-coverage", "zero-density", "orbit-low", "orbit-high",
              "below", "horizon", "inside", "wind", "precision-base", "precision-translated",
              "occluded-on", "occluded-off", "deck-above", "deck-through")
+    mars_views = tuple(f"mars-grazing-{bearing}" for bearing in range(2)) if scenarios["scenarios"] in ("22", "25") else ()
+    names += tuple(view + suffix for view in mars_views for suffix in ("", "-high", "-off"))
+    resolution_views = {"resolution-half": 50, "resolution-three-quarter": 75, "resolution-native": 100}
+    if scenarios["scenarios"] == "25":
+        names += tuple(resolution_views)
     images = {name: bitmap(directory / f"cloud-{name}.bmp") for name in names}
     reports = {}
     for name in names:
@@ -58,6 +65,24 @@ def validate(directory):
     if wind[2] < images["inside"][0][0] * images["inside"][0][1] * 0.001:
         raise ValueError("Wind did not move the local cloud density field")
 
+    for view in mars_views:
+        if float(reports[view]["cloud_max_opacity"]) < 0.5 or float(reports[view + "-off"]["cloud_max_opacity"]) != 0:
+            raise ValueError(f"{view} must contain a distinct cloud-on and clear view")
+        base, high = (bitmap(directory / f"cloud-{name}.cloud-opacity.bmp") for name in (view, view + "-high"))
+        delta = difference(base, high)[1]
+        if delta > 12:
+            raise ValueError(f"{view} cloud opacity changed too much between default and high quality: {delta:.3f}/255")
+        print(f"{view}: default/high opacity mean delta {delta:.3f}/255")
+
+    if scenarios["scenarios"] == "25":
+        for view, percent in resolution_views.items():
+            extent = tuple((edge * percent + 99) // 100 for edge in images[view][0])
+            opacity_extent, _ = bitmap(directory / f"cloud-{view}.cloud-opacity.bmp")
+            reported = tuple(int(reports[view][axis]) for axis in ("cloud_width", "cloud_height"))
+            if opacity_extent != extent or reported != extent or float(reports[view]["cloud_max_opacity"]) < 0.5:
+                raise ValueError(f"{view} did not render clouds into the expected {extent} buffer")
+            print(f"Cloud rendering at {percent}% used {extent[0]}x{extent[1]}")
+
     # Test large coherent regions rather than a carpet of isolated speckles.
     # The opacity buffer isolates the cloud shape from surface color/atmosphere.
     (width, height), mask = bitmap(directory / "cloud-orbit.cloud-opacity.bmp")
@@ -78,10 +103,14 @@ def validate(directory):
         components.append(count)
     if not occupied or max(components) / occupied < 0.10 or sum(c for c in components if c < 4) / occupied > 0.10:
         raise ValueError("Orbital cloud mask is dominated by small disconnected details")
-    disk_pixels = int(reports["orbit"]["gbuffer_geometry_pixels"]) / 4
+    view_width, view_height = images["orbit"][0]
+    disk_pixels = int(reports["orbit"]["gbuffer_geometry_pixels"]) * width * height / (view_width * view_height)
     cover = occupied * 16 / disk_pixels
     if not 0.03 < cover < 0.85:
         raise ValueError(f"Default weather must retain substantial clear sky: {cover:.1%}")
+    if mars_views:
+        thin_cover = sum(2 < value < 64 for value in mask[::4]) / disk_pixels
+        print(f"Mars orbital thin-opacity coverage ~{thin_cover:.1%}")
     print(f"{len(names)} cloud views passed; orbital mask coverage ~{cover:.1%}; largest region {max(components)/occupied:.1%}")
     print(f"Cloud toggle: {changed} changed pixels, mean delta {mean:.3f}/255")
     print(f"1e12 m shift: max {shift[0]}/255, mean {shift[1]:.6f}/255; foreground occlusion passed")

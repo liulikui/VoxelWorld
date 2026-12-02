@@ -20,6 +20,9 @@ constexpr bool validShadowResolution(int resolution) {
 enum class ToneMapping { Aces, Reinhard, Linear };
 enum class TerrainMaterial { Legacy, Triplanar, Biplanar, Stochastic, Solid };
 enum class MaterialAtlas { Off, Grid, FastAtlas, Tabi };
+enum class CloudResolution { Auto, Half, ThreeQuarter, Full };
+inline constexpr std::array<const wchar_t*, 4> cloudResolutionNames{L"auto", L"50", L"75", L"100"};
+inline constexpr std::array<const wchar_t*, 4> cloudResolutionLabels{L"Auto (75% near cloud layer)", L"50%", L"75%", L"100% (native)"};
 inline constexpr std::array<const wchar_t*,5> terrainMaterialLabels{
     L"Legacy procedural", L"Triplanar (3 projections)", L"Biplanar (2 projections)",
     L"Stochastic (1 projection + TAA)", L"Solid 3D + surface gradient"};
@@ -52,6 +55,7 @@ struct RenderSettings {
     double rayleighStrength{1}, mieStrength{1}, mieAnisotropy{0.76};
     bool cloudsEnabled{true};
     int cloudSteps{64};
+    CloudResolution cloudResolution{CloudResolution::Auto};
     double cloudBaseKm{6}, cloudThicknessKm{8}, cloudCoverage{0.5}, cloudDensity{1};
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1};
@@ -151,7 +155,8 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
        a.surfaceDistanceLod!=b.surfaceDistanceLod || a.surfaceDetiling!=b.surfaceDetiling || a.surfaceLayerLimit!=b.surfaceLayerLimit)return false;
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
         a.atmosphereEnabled != b.atmosphereEnabled || a.cloudsEnabled != b.cloudsEnabled ||
-        a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
+        a.cloudSteps != b.cloudSteps || a.cloudResolution != b.cloudResolution ||
+        a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
         a.cloudTemporalEnabled != b.cloudTemporalEnabled || a.cloudSampling != b.cloudSampling) return false;
     const auto equal = [&](const auto& parameters) {
         for (const auto& parameter : parameters) if (a.*parameter.value != b.*parameter.value) return false;

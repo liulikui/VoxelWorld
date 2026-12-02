@@ -88,8 +88,9 @@ float cloudDensity(float3 position, float height, float footprint, float detailF
     float cap = smoothstep(capStart, 1, crestHeight);
     // The displaced crest can reach the top of the global shell.
     float shellFade = 1 - smoothstep(0.92, 1, h);
-    float threshold = lerp(0.61, 0.55, smoothstep(2000, 12000, footprint)) -
-                      weather.x * (0.26 + 0.08 * deck) + cap * 0.24;
+    // Coarser samples filter the shape but use the same extinction threshold.
+    // Lowering it at a distance filled clear weather gaps with a thin veil.
+    float threshold = 0.61 - weather.x * (0.26 + 0.08 * deck) + cap * 0.24;
     float body = shape - threshold;
     [branch] if (body <= 0) return 0;
     [branch] if (erode && cloudShape.z > 0 && body < 0.27 && detailFootprint < cloudShape.y * (0.5 * 0.67 / 16)) {

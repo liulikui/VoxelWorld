@@ -316,17 +316,7 @@ struct Dx12Renderer::Impl {
         device->CreateRenderTargetView(triangleIds.Get(),nullptr,target(buffers+16));
         shader.Format=DXGI_FORMAT_R32_UINT;
         device->CreateShaderResourceView(triangleIds.Get(),&shader,shaderView(25));
-        texture(cloudLight, (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                D3D12_CLEAR_VALUE{hdrFormat, {0, 0, 0, 1}});
-        device->CreateRenderTargetView(cloudLight.Get(), nullptr, target(buffers + 3));
         D3D12_CLEAR_VALUE cloudClear{}; cloudClear.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        texture(cloudDepth, (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
-        device->CreateRenderTargetView(cloudDepth.Get(), nullptr, target(buffers + 4));
-        shader.Format = hdrFormat;
-        device->CreateShaderResourceView(cloudLight.Get(), &shader, shaderView(7));
-        shader.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        device->CreateShaderResourceView(cloudDepth.Get(), &shader, shaderView(8));
         shader.Format = pixelFormat;
         device->CreateShaderResourceView(nullptr, &shader, shaderView(5)); // Reserved by D3D11 precision tests.
         texture(motion, width, height, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
@@ -339,14 +329,29 @@ struct Dx12Renderer::Impl {
             D3D12_CLEAR_VALUE depthClear{}; depthClear.Format = DXGI_FORMAT_R32G32_FLOAT;
             texture(taaDepth[i], width, height, 1, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, depthClear);
             device->CreateRenderTargetView(taaDepth[i].Get(), nullptr, target(buffers + 7 + 2 * i));
-            texture(cloudColor[i], (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
+        }
+        resetHistory();
+    }
+
+    void createCloudTargets(UINT targetWidth, UINT targetHeight) {
+        constexpr auto flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        constexpr auto metadataFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        D3D12_CLEAR_VALUE depthClear{}; depthClear.Format = metadataFormat;
+        D3D12_CLEAR_VALUE historyClear{}; historyClear.Format = hdrFormat;
+        texture(cloudLight, targetWidth, targetHeight, 1, hdrFormat, flags, D3D12_CLEAR_VALUE{hdrFormat, {0, 0, 0, 1}});
+        device->CreateRenderTargetView(cloudLight.Get(), nullptr, target(buffers + 3));
+        texture(cloudDepth, targetWidth, targetHeight, 1, metadataFormat, flags, depthClear);
+        device->CreateRenderTargetView(cloudDepth.Get(), nullptr, target(buffers + 4));
+        for (UINT i = 0; i < 2; ++i) {
+            texture(cloudColor[i], targetWidth, targetHeight, 1, hdrFormat, flags, historyClear);
             device->CreateRenderTargetView(cloudColor[i].Get(), nullptr, target(buffers + 10 + 2 * i));
-            texture(cloudMetadata[i], (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
+            texture(cloudMetadata[i], targetWidth, targetHeight, 1, metadataFormat, flags, depthClear);
             device->CreateRenderTargetView(cloudMetadata[i].Get(), nullptr, target(buffers + 11 + 2 * i));
         }
         textureView(cloudLight.Get(), hdrFormat, 15);
-        textureView(cloudDepth.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 16);
+        textureView(cloudDepth.Get(), metadataFormat, 16);
+        cloudWidth = targetWidth;
+        cloudHeight = targetHeight;
         resetHistory();
     }
 
@@ -842,6 +847,7 @@ struct Dx12Renderer::Impl {
                << "\nshadow_resolution=" << lastDiagnostics.shadowResolution
                << "\nd3d12_debug_layer=" << debugLayer
                << "\ncloud_pixels=" << lastDiagnostics.cloudPixels
+               << "\ncloud_width=" << cloudWidth << "\ncloud_height=" << cloudHeight
                << "\ncloud_max_opacity=" << lastDiagnostics.maxCloudOpacity
                << "\ntaa_history_valid=" << historyUsed << "\ntaa_history_pixels=" << lastDiagnostics.taaHistoryPixels
                << "\ncloud_traced_pixels=" << lastDiagnostics.cloudTracedPixels
@@ -884,6 +890,19 @@ struct Dx12Renderer::Impl {
         const auto air = atmosphereDimensions(settings);
         setShadowResolution(settings.shadowResolution);
         const Vec planetEye = camera.eye - camera.planetCenter;
+        const double altitudeKm = (length(planetEye) - planetRadius) / 1000.0;
+        const double distanceToLayer = std::max({0.0, settings.cloudBaseKm - altitudeKm,
+                                                altitudeKm - settings.cloudBaseKm - settings.cloudThicknessKm});
+        // Hysteresis avoids reallocating when the camera hovers at the boundary.
+        autoCloudNear = distanceToLayer <= (autoCloudNear ? 4.5 : 2.5);
+        const UINT cloudPercent = settings.cloudResolution == CloudResolution::Full ? 100 :
+            settings.cloudResolution == CloudResolution::ThreeQuarter ||
+            (settings.cloudResolution == CloudResolution::Auto && autoCloudNear) ? 75 : 50;
+        const UINT targetCloudWidth = (width * cloudPercent + 99) / 100;
+        const UINT targetCloudHeight = (height * cloudPercent + 99) / 100;
+        // draw() completes its fence before returning, so the old targets are idle.
+        if (!cloudLight || cloudWidth != targetCloudWidth || cloudHeight != targetCloudHeight)
+            createCloudTargets(targetCloudWidth, targetCloudHeight);
         if (previousCamera) {
             const auto& previous = *previousCamera;
             if (!sameHistorySettings(settings, previous.settings) || camera.terrain != previous.terrain ||
@@ -968,7 +987,7 @@ struct Dx12Renderer::Impl {
         frame.cloudShape[3] = float(settings.cloudSelfShadowStrength);
         frame.cloudRender[0] = settings.cloudsEnabled ? 1.0f : 0.0f;
         frame.cloudRender[1] = float(settings.cloudSteps);
-        frame.cloudRender[2] = float((width + 1) / 2); frame.cloudRender[3] = float((height + 1) / 2);
+        frame.cloudRender[2] = float(cloudWidth); frame.cloudRender[3] = float(cloudHeight);
         const Camera& previous = previousCamera ? *previousCamera : camera;
         const auto inverseWind = [&](double seconds, float* rotation) {
             const double angle = std::remainder(-seconds * settings.cloudWindSpeed / planetRadius, 6.283185307179586);
@@ -1284,6 +1303,8 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12QueryHeap> cloudTimestamps;
     ComPtr<ID3D12Resource> cloudTimestampReadback;
     UINT width{}, height{}, rtvSize{}, dsvSize{}, srvSize{}, shadowResolution{};
+    UINT cloudWidth{}, cloudHeight{};
+    bool autoCloudNear{};
     UINT64 lastFence{};
     HANDLE completed{};
     ComPtr<ID3D12Device> device;

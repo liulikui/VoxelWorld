@@ -11,7 +11,7 @@ enum Page { ShadowPage, AtmospherePage, CloudPage, TaaPage, HdrPage, TerrainPage
 enum Field {
     ShadowEnabled = 1200, Resolution, ShadowMemory, AtmosphereEnabled, ToneMapper, Status, Defaults,
     Tabs = 1210, ShadowFirst = 1220, AtmosphereFirst = 1230, HdrFirst = 1240,
-    CloudEnabled = 1245, CloudQuality, CloudFirst = 1250,
+    CloudEnabled = 1245, CloudQuality, CloudRenderResolution, CloudFirst = 1250,
     CloudTemporalEnabled = 1265, CloudPattern, CloudTemporalFirst = 1270,
     TaaEnabled = 1280, TaaSamples, TaaFirst = 1290,
     TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320, VsyncEnabled=1330,
@@ -114,6 +114,7 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
     for (std::size_t i = 0; i < taaSampleCounts.size(); ++i) if (settings.taaSamples == taaSampleCounts[i])
         SendDlgItemMessageW(dialog, TaaSamples, CB_SETCURSEL, WPARAM(i), 0);
     SendDlgItemMessageW(dialog, CloudPattern, CB_SETCURSEL, WPARAM(settings.cloudSampling), 0);
+    SendDlgItemMessageW(dialog, CloudRenderResolution, CB_SETCURSEL, WPARAM(settings.cloudResolution), 0);
     SendDlgItemMessageW(dialog, ToneMapper, CB_SETCURSEL, WPARAM(settings.toneMapping), 0);
     SendDlgItemMessageW(dialog,TerrainSampling,CB_SETCURSEL,WPARAM(settings.terrainMaterial),0);
     SendDlgItemMessageW(dialog,TerrainAtlas,CB_SETCURSEL,WPARAM(settings.materialAtlas),0);
@@ -179,7 +180,11 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         for (const auto* label : {L"Full sampling", L"2-phase checkerboard (1/2 pixels)", L"4-phase 2x2 (1/4 pixels)"})
             SendDlgItemMessageW(dialog, CloudPattern, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         addFields(dialog, cloudTemporalParameters, CloudTemporalFirst, 220, 141);
-        addControl(dialog, L"STATIC", L"Sparse sampling requires TAA. Invalid history is raymarched immediately. Turning TAA off restores full sampling.", 0, -1, 220, 203, 190, 34);
+        addControl(dialog, L"STATIC", L"Cloud render resolution", 0, -1, 220, 201, 190, 11);
+        addControl(dialog, L"COMBOBOX", L"", dropdown, CloudRenderResolution, 220, 217, 190, 82);
+        for (const auto* label : cloudResolutionLabels)
+            SendDlgItemMessageW(dialog, CloudRenderResolution, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+        addControl(dialog, L"STATIC", L"Sparse sampling requires TAA.", 0, -1, 220, 240, 190, 11);
 
         state(dialog).buildingPage = TaaPage;
         addControl(dialog, L"BUTTON", L"Enable temporal anti-aliasing", WS_TABSTOP | BS_AUTOCHECKBOX, TaaEnabled, 18, 40, 190, 12);
@@ -283,10 +288,13 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     const auto resolution = SendDlgItemMessageW(dialog, Resolution, CB_GETCURSEL, 0, 0);
     const auto samples = SendDlgItemMessageW(dialog, TaaSamples, CB_GETCURSEL, 0, 0);
     const auto pattern = SendDlgItemMessageW(dialog, CloudPattern, CB_GETCURSEL, 0, 0);
+    const auto cloudResolution = SendDlgItemMessageW(dialog, CloudRenderResolution, CB_GETCURSEL, 0, 0);
     const auto tone = SendDlgItemMessageW(dialog, ToneMapper, CB_GETCURSEL, 0, 0);
     if (quality < 0 || quality >= LRESULT(cloudStepCounts.size()) || resolution < 0 || resolution >= LRESULT(shadowResolutions.size()) ||
+        cloudResolution < 0 || cloudResolution >= LRESULT(cloudResolutionNames.size()) ||
         samples < 0 || samples >= LRESULT(taaSampleCounts.size()) || pattern < 0 || pattern > 2 || tone < 0 || tone > int(ToneMapping::Linear)) return TRUE;
     next.cloudSteps = cloudStepCounts[std::size_t(quality)]; next.shadowResolution = shadowResolutions[std::size_t(resolution)];
+    next.cloudResolution = CloudResolution(cloudResolution);
     next.taaSamples = taaSampleCounts[std::size_t(samples)]; next.cloudSampling = int(pattern); next.toneMapping = ToneMapping(tone);
     if (!readFields(dialog,cameraParameters,CameraFirst,CameraPage,next) ||
         !readFields(dialog,surfaceParameters,SurfaceFirst,SurfacePage,next) ||

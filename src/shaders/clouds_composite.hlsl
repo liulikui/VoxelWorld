@@ -3,6 +3,13 @@
 
 float3 compositeClouds(float3 background, float2 uv, float opaqueDistance) {
     if (cloudRender.x < 0.5 || cloudLayer.z <= 0 || cloudLayer.w <= 0) return background;
+    if (all(cloudRender.zw == renderParams.xy)) {
+        int2 pixel = min(int2(uv * renderParams.xy), int2(renderParams.xy) - 1);
+        if (cloudDistances.Load(int3(pixel, 0)).x > opaqueDistance + max(100, opaqueDistance * 0.01))
+            return background;
+        float4 cloud = cloudLighting.Load(int3(pixel, 0));
+        return cloud.rgb + cloud.a * background;
+    }
     float2 p = uv * cloudRender.zw - 0.5;
     int2 first = int2(floor(p));
     float2 fraction = frac(p);
@@ -34,7 +41,7 @@ float cloudGroundShadow(float3 position) {
     float t = b < 0 ? root - b : -c / max(1, root + b);
     float3 p = position + sunlight.xyz * t;
     float cover = cloudWeather(p + cloudRotationOffset(p, cloudWind.xy), 5000).x;
-    float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
+    float optical = smoothstep(0.15, 0.85, cover) * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
     return 0.25 + 0.75 * exp(-optical);
 }
 CloudRay makeCloudRay(float2 uv) {
@@ -48,14 +55,18 @@ CloudRay makeCloudRay(float2 uv) {
     float opaqueDistance = depth > 0 ? (projection.z / depth) * viewLength : projection.w;
     camera.ray = ray; camera.opaqueDistance = opaqueDistance;
     if (cloudRender.x < 0.5 || cloudLayer.z <= 0 || cloudLayer.w <= 0) return camera;
-    float limit = opaqueDistance;
+    float limit = projection.w;
     // Only limit cloud integration at the planet: this never draws ground or
     // writes scene depth, which remains entirely supplied by actual meshes.
     float2 ground;
     if (dfRaySphere(planetEye(), ray, float2(atmosphere.x + terrainParams.z, 0), ground) && ground.x > 0)
         limit = min(limit, ground.x);
     camera.intervals = cloudIntervals(planetEye(), ray, limit);
-    camera.referenceDistance = 0.5 * (camera.intervals.x + camera.intervals.y);
+    // Keep the sample grid independent of the depth of a foreground object.
+    // The integrator clips the visible range without stretching the grid.
+    float firstEnd = min(camera.intervals.y, opaqueDistance);
+    if (firstEnd > camera.intervals.x)
+        camera.referenceDistance = 0.5 * (camera.intervals.x + firstEnd);
     return camera;
 }
 
@@ -69,7 +80,7 @@ CloudOutput cloudPS(Sky input) {
     bool active = cloudTemporal.w < 0.5 || (cloudTemporal.w < 1.5
         ? ((uint(pixel.x + pixel.y) + checkerPhase) & 1u) == 0
         : ((uint(pixel.x) & 1u) | ((uint(pixel.y) & 1u) << 1u)) == (quarterPhase & 3u));
-    if (cloudTemporal.x > 0.5 && cloudTemporal.y > 0.5 && !active && camera.intervals.y > camera.intervals.x) {
+    if (cloudTemporal.x > 0.5 && cloudTemporal.y > 0.5 && !active && camera.referenceDistance > 0) {
         CloudOutput skipped;
         skipped.light = float4(0, 0, 0, -1); // Never composed directly; temporal resolve fills this pixel.
         skipped.distances = float4(camera.referenceDistance, camera.opaqueDistance, -1, 0);

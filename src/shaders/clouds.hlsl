@@ -91,7 +91,7 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
     result.light = float4(0, 0, 0, 1);
     result.distances = float4(camera.referenceDistance, camera.opaqueDistance, 0, 0);
     float4 intervals = camera.intervals;
-    if (intervals.y <= intervals.x) return result;
+    if (camera.referenceDistance <= 0) return result;
     result.distances.z = 1;
     float3 ray = camera.ray;
     uint framePhase = cloudTemporal.x > 0.5 ? uint(taaFilter.w) : 0u;
@@ -100,7 +100,7 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
     // Use a stationary spatial offset when accumulation is off so the raw
     // march does not turn long grazing steps into coherent contour bands.
     float jitterStrength = cloudTemporal.x > 0.5 ? cloudTemporalFilter.y : 0.6;
-    float sampleOffset = 0.5 + (float(hash & 65535u) / 65535 - 0.5) * jitterStrength;
+    float rayNoise = float(hash >> 8u) * (1.0 / 16777216.0);
     float transmittance = 1, weightedDistance = 0, weight = 0;
     float3 radiance = 0;
     float mu = dot(ray, sunlight.xyz);
@@ -111,8 +111,10 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
     int steps = int(cloudRender.y);
     [loop] for (int segment = 0; segment < 2; ++segment) {
         float start = intervals[segment * 2], end = intervals[segment * 2 + 1];
-        if (end <= start || transmittance < 0.005) continue;
+        float visibleEnd = min(end, camera.opaqueDistance);
+        if (visibleEnd <= start || transmittance < 0.005) continue;
         float span = end - start;
+        float visibleSpan = visibleEnd - start;
         // Spend more strata near the viewer on long tangent rays, but
         // approach linear sampling when the entire cloud is far away.
         float nearScale = max(1300, cloudShape.y * 0.085) + start * 0.48;
@@ -144,23 +146,26 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float fraction = float(i + 1) / steps;
             float boundary = logSpan > 0.02 ? nearScale * (exp2(logSpan * fraction) - 1) : span * fraction;
             float next = i + 1 == steps ? span : clamp(boundary, previous, span);
-            float step = next - previous;
+            if (previous >= visibleSpan) break;
+            float clipped = min(next, visibleSpan);
+            float stratum = next - previous;
+            float step = clipped - previous;
             if (step <= 0) continue;
-            float middle = start + 0.5 * (previous + next);
-            // Keep the near strata close to their midpoints so newly resolved
-            // curls do not crawl with the frame jitter. Distant strata still
-            // use the full offset to hide long-step integration bands.
-            float offset = lerp(0.5, sampleOffset, lerp(0.20, 1, smoothstep(6000, 75000, middle)));
-            float t = lerp(previous, next, offset), distance = start + t;
+            // Long strata need decorrelation even when the camera is inside
+            // the layer. Keep tightly spaced samples stable during flight.
+            float noise = frac(rayNoise + float(i + segment * steps) * 0.61803399);
+            float jitter = jitterStrength * lerp(0.25, 1, smoothstep(90, 650, stratum));
+            float offset = 0.5 + (noise - 0.5) * jitter;
+            float t = lerp(previous, clipped, offset), distance = start + t;
             previous = next;
             result.distances.w += 1;
             float localDelta = delta + t * (2 * radial + t * raySquared);
             float height = localDelta / (sqrt(max(0, atmosphere.x * atmosphere.x + localDelta)) + atmosphere.x);
             float3 position = anchor.hi + (anchor.lo + ray * t);
-            float footprint = max(distance * pixelAngle, step * 0.5);
+            float footprint = max(distance * pixelAngle, stratum * 0.65);
             // Give fine erosion a wider filter through the mid-distance LOD
             // transitions. The large volume and crest keep their own footprint.
-            float detailFootprint = max(footprint, step * 0.85) *
+            float detailFootprint = max(footprint, stratum * 0.85) *
                                     lerp(1, 1.60, smoothstep(6000, 33000, distance));
             float3 weather;
             float sampleDensity = cloudSample(position, height, footprint, detailFootprint, weather);

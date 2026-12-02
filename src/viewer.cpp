@@ -173,6 +173,13 @@ Options readOptions() {
             else if (value == L"quarter") result.render.cloudSampling = 2;
             else throw std::invalid_argument("--cloud-sampling requires full, checkerboard or quarter");
         }
+        else if (option == L"--cloud-resolution") {
+            const auto value = next();
+            const auto found = std::find(cloudResolutionNames.begin(), cloudResolutionNames.end(), value);
+            if (found == cloudResolutionNames.end())
+                throw std::invalid_argument("--cloud-resolution requires auto, 50, 75 or 100");
+            result.render.cloudResolution = CloudResolution(found - cloudResolutionNames.begin());
+        }
         else if (option == L"--cloud-steps") {
             const auto steps = integer();
             if (std::find(cloudStepCounts.begin(), cloudStepCounts.end(), steps) == cloudStepCounts.end())
@@ -1628,10 +1635,45 @@ private:
         capture("cloud-deck-above", deck);
         deck.eye = normal * (base + thickness * 0.37);
         capture("cloud-deck-through", deck);
+        // Reproduce the reported Mars altitude and position. Use two headings
+        // because the original camera orientation was not recorded.
+        if (opts_.terrain == TerrainPreset::Mars) {
+            Camera grazing = orbit;
+            grazing.eye = {4051765.160, 4737217.860, 1398469.779};
+            const Vec radial = unit(grazing.eye);
+            const auto basis = frameAt(radial);
+            grazing.nearPlane = 0.5;
+            for (int bearing = 0; bearing < 2; ++bearing) {
+                grazing.forward = unit(basis[bearing] - radial * 0.08);
+                const Vec right = unit(cross(grazing.forward, radial));
+                grazing.right = unit(right + cross(right, grazing.forward) * 0.13);
+                grazing.up = cross(grazing.right, grazing.forward);
+                const auto name = "cloud-mars-grazing-" + std::to_string(bearing);
+                capture(name.c_str(), grazing);
+                auto high = grazing; high.settings.cloudSteps = 96;
+                capture((name + "-high").c_str(), high);
+                auto noClouds = grazing; noClouds.settings.cloudsEnabled = false;
+                capture((name + "-off").c_str(), noClouds);
+            }
+            renderer_->enableCloudGpuTiming();
+            std::ofstream resolutionTiming(opts_.captures / "cloud-resolution.csv");
+            resolutionTiming << "scale,integration_ms\n";
+            // Use the same viewport and locked camera for all three scales.
+            const auto captureResolution = [&](CloudResolution resolution, const char* name, int percent) {
+                grazing.settings.cloudResolution = resolution;
+                for (int frame = 0; frame < 2; ++frame) drawTerrain(grazing, {});
+                capture(name, grazing);
+                resolutionTiming << percent << ',' << renderer_->cloudGpuTiming().integrationMs << '\n';
+            };
+            captureResolution(CloudResolution::Half, "cloud-resolution-half", 50);
+            captureResolution(CloudResolution::ThreeQuarter, "cloud-resolution-three-quarter", 75);
+            captureResolution(CloudResolution::Full, "cloud-resolution-native", 100);
+        }
         std::ofstream report(opts_.captures / "cloud-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
                << "\norbit_cloud_pixels=" << orbitClouds
-               << "\nprecision_translation=1000000000000\nscenarios=16\n";
+                   << "\nprecision_translation=1000000000000\nscenarios="
+                   << (opts_.terrain == TerrainPreset::Mars ? 25 : 16) << '\n';
         return 0;
     }
 
