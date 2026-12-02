@@ -70,7 +70,7 @@ struct Options {
     int method{1};
     std::uint64_t seed{42};
     InvokerSettings invoker;
-    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
+    bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{},cloudNearCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool descentCaptures{}, aimCaptures{}, landCaptures{};
     int descentFrames{240};
@@ -203,6 +203,7 @@ Options readOptions() {
         else if (option == L"--capture-dir") result.captures = next();
         else if (option == L"--capture-clouds") { result.captures = next(); result.cloudCaptures = true; }
         else if (option == L"--capture-cloud-grazing") {result.captures=next();result.cloudGrazingCaptures=true;}
+        else if (option == L"--capture-cloud-near") {result.captures=next();result.cloudNearCaptures=true;}
         else if (option == L"--capture-temporal") { result.captures = next(); result.temporalCaptures = true; }
         else if (option == L"--capture-stability") { result.captures = next(); result.stabilityCaptures = true; }
         else if (option == L"--capture-shadows") { result.captures = next(); result.shadowCaptures = true; }
@@ -463,6 +464,7 @@ public:
     }
 
     int run() {
+        if (opts_.cloudNearCaptures) return captureCloudNear();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
         if(opts_.surfaceCaptures)return captureSurfaces();
         if(opts_.materialCaptures)return captureMaterials();
@@ -2425,6 +2427,79 @@ private:
         std::ofstream report(opts_.captures / "temporal-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware") << "\nfull_steps=" << steps[0]
                << "\nchecker_steps=" << steps[1] << "\nquarter_steps=" << steps[2] << "\nscenarios=passed\n";
+        return 0;
+    }
+
+    // The canned cloud views look at the deck from fixed distances, which says
+    // nothing about a clump seen from a few kilometres away. This mode reuses
+    // the existing landing probe, untouched, only to pick one genuinely heavy
+    // clump, then parks the camera beside / under / above / along it.
+    int captureCloudNear() {
+        std::filesystem::create_directories(opts_.captures);
+        opts_.render.cloudsEnabled = true;
+        opts_.render.taaEnabled = false;
+        SetWindowPos(window_, nullptr, 0, 0, opts_.warp ? 960 : 1280, opts_.warp ? 720 : 900, SWP_NOMOVE | SWP_NOZORDER);
+        renderer_->setClipmapLines({});
+        renderer_->setTerrain({});
+        const Vec origin = unit(Vec{0.35485, -0.61883, 0.70081});
+        beginCloudProbe(origin);
+        for (int i = 0; i < 40 && !stepCloudProbe(); ++i) {}
+        if (cloudProbe_.found && cloudProbe_.best > 0.03) {
+            refineCloudProbe(300.0, 250.0);
+            refineCloudProbe(90.0, 120.0);
+        }
+        Vec clump = cloudProbe_.bestTarget;
+        if (!cloudProbe_.found || cloudProbe_.best <= 0.05) {
+            clump = unit(cloudFlightTarget(opts_.render));
+        }
+        // The probe answers "is there deck over this ground", which at 1.3%
+        // coverage can be a few pixels of veil rather than a tower. The deck the
+        // landing shot actually descends through is the honest anchor for a
+        // close-up, so it wins.
+        clump = unit(cloudFlightTarget(opts_.render));
+        const auto basis = frameAt(clump);
+        const auto tangentAt = [&](double turnDeg) {
+            const double turn = turnDeg * pi / 180.0;
+            return unit(basis[0] * std::cos(turn) + basis[1] * std::sin(turn));
+        };
+        const auto pose = [&](double distanceKm, double altitudeKm, double pitchDeg, double turnDeg) {
+            const double angle = distanceKm * 1000.0 / planetRadius;
+            const Vec tangent = tangentAt(turnDeg);
+            const Vec eyeNormal = unit(clump * std::cos(angle) + tangent * std::sin(angle));
+            Camera view = camera();
+            view.settings.cloudsEnabled = true;
+            view.settings.taaEnabled = false;
+            view.timeSeconds = 0;
+            view.eye = eyeNormal * (planetRadius + altitudeKm * 1000.0);
+            const double pitch = pitchDeg * pi / 180.0;
+            view.forward = unit(tangent * std::cos(pitch) - eyeNormal * std::sin(pitch));
+            view.right = unit(cross(view.forward, eyeNormal));
+            view.up = cross(view.right, view.forward);
+            view.nearPlane = 1.0;
+            return view;
+        };
+        struct Shot { const char* name; double distanceKm, altitudeKm, pitchDeg, turnDeg; };
+        const Shot shots[] = {
+            {"up-2km-15", 15.0, 2.0, 30.0, 0.0},
+            {"up-2km-40", 40.0, 2.0, 45.0, 0.0},
+            {"up-2km-70", 70.0, 2.0, 60.0, 0.0},
+            {"up-12km-25", 25.0, 12.0, 20.0, 0.0},
+            {"up-12km-50", 50.0, 12.0, 25.0, 0.0},
+            {"up-20km-40", 40.0, 20.0, 15.0, 0.0},
+            {"below-3km-45", 45.0, 3.0, 5.0, 0.0},
+            {"deck-9km-85", 85.0, 9.0, -2.0, 0.0},
+        };
+        std::ofstream report(opts_.captures / "cloud-near.txt");
+        report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
+               << "\nclump_probe_frames=" << cloudProbe_.frames
+               << "\nclump_probe_best=" << cloudProbe_.best
+               << "\nclump_shift_km=" << cloudProbe_.bestShift << '\n';
+        for (const auto& shot : shots) {
+            const auto view = pose(shot.distanceKm, shot.altitudeKm, shot.pitchDeg, shot.turnDeg);
+            drawTerrain(view, {}, opts_.captures / (std::string(shot.name) + ".bmp"), true);
+            report << shot.name << " distance_km=" << shot.distanceKm << " altitude_km=" << shot.altitudeKm
+                   << " cloud_pixels=" << renderer_->diagnostics().cloudPixels << '\n';
+        }
         return 0;
     }
 
