@@ -85,10 +85,10 @@ void require(HRESULT result, const char* operation) {
     throw std::runtime_error(error.str());
 }
 
-ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
+ComPtr<ID3DBlob> compile(const char* entry, const char* profile, UINT optimization = D3DCOMPILE_OPTIMIZATION_LEVEL3) {
     ComPtr<ID3DBlob> shader, message;
     const HRESULT result = D3DCompile(shaderSource, sizeof(shaderSource) - 1, "VoxelWorld", nullptr, nullptr,
-                                      entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                                      entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | optimization,
                                       0, shader.GetAddressOf(), message.GetAddressOf());
     if (FAILED(result) && message) {
         throw std::runtime_error(std::string(static_cast<const char*>(message->GetBufferPointer()), message->GetBufferSize()));
@@ -596,11 +596,13 @@ struct Dx12Renderer::Impl {
         create(materialState,materialPipeline,"Create terrain material comparison pipeline");
         createAtlasPipelines(state,materialState);
         auto clouds = overlay;
-        const auto cloudPS = compile("cloudPS", "ps_5_0");
+        // The nested cloud marches are compiled at startup. Keep the FXC
+        // optimizer from spending minutes on their inlined texture and math code.
+        const auto cloudPS = compile("cloudPS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1);
         clouds.PS = {cloudPS->GetBufferPointer(), cloudPS->GetBufferSize()};
         clouds.NumRenderTargets = 2; clouds.RTVFormats[1] = DXGI_FORMAT_R32G32B32A32_FLOAT;
         create(clouds, cloudPipeline, "Create half-resolution planetary cloud pipeline");
-        const auto cloudResolve = compile("cloudResolvePS", "ps_5_0");
+        const auto cloudResolve = compile("cloudResolvePS", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL1);
         clouds.PS = {cloudResolve->GetBufferPointer(), cloudResolve->GetBufferSize()};
         create(clouds, cloudResolvePipeline, "Create cloud temporal reconstruction pipeline");
         const auto temporal = compile("temporalPS", "ps_5_0");

@@ -463,7 +463,13 @@ public:
                    << "\ncamera_follow_keeps_cruising=passed\ncruise_while_terrain_pending=passed\nscenarios=passed\n";
             return 0;
         }
-        if (opts_.cloudFlightCaptures) return captureCloudFlight();
+        if (opts_.cloudFlightCaptures) {
+            if (opts_.cloudCaptures) {
+                const int result = captureClouds();
+                if (result != 0) return result;
+            }
+            return captureCloudFlight();
+        }
         if (opts_.cloudFlight) return replayCloudFlight();
         if (opts_.lodRangeCaptures) return captureLodRanges();
         if (opts_.stabilityCaptures) return captureStability();
@@ -1162,7 +1168,9 @@ private:
     int captureCloudFlight() {
         SetWindowPos(window_, nullptr, 0, 0, 1100, 800, SWP_NOMOVE | SWP_NOZORDER);
         renderer_->setClipmapLines({});
-        renderer_->clearTerrain();
+        // Keep the flight fixture cloud-only for every pass. Page residency
+        // would otherwise repopulate the terrain as the camera moves.
+        renderer_->setTerrain({});
         renderer_->enableCloudGpuTiming();
         std::ofstream measurements(opts_.captures / "cloud-flight.csv");
         measurements.exceptions(std::ios::badbit | std::ios::failbit);
@@ -1603,10 +1611,27 @@ private:
         capture("cloud-occluded-on", local);
         local.settings.cloudsEnabled = false;
         capture("cloud-occluded-off", local);
+
+        // Fly along the same sunlit front at two heights so the deck silhouette
+        // and the transition through its edge can be compared at a fixed heading.
+        renderer_->setTerrain({});
+        Camera deck = orbit;
+        const Vec normal = unit(cloudFlightTarget(deck.settings));
+        const Vec tangent = frameAt(normal)[0];
+        deck.forward = unit(tangent - normal * 0.18);
+        deck.right = unit(cross(deck.forward, normal));
+        deck.up = cross(deck.right, deck.forward);
+        deck.nearPlane = 0.5;
+        const double base = planetRadius + deck.settings.cloudBaseKm * 1000;
+        const double thickness = deck.settings.cloudThicknessKm * 1000;
+        deck.eye = normal * (base + thickness * 0.74);
+        capture("cloud-deck-above", deck);
+        deck.eye = normal * (base + thickness * 0.37);
+        capture("cloud-deck-through", deck);
         std::ofstream report(opts_.captures / "cloud-validation.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
                << "\norbit_cloud_pixels=" << orbitClouds
-               << "\nprecision_translation=1000000000000\nscenarios=14\n";
+               << "\nprecision_translation=1000000000000\nscenarios=16\n";
         return 0;
     }
 

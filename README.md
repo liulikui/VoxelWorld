@@ -70,15 +70,21 @@ python scripts/validate-shadow-captures.py results-shadow-human
 
 2026-11-27 硬件 GPU 对照中，相同的 2048² 深度图、0.05 米近裁剪面和约 10 公里最远阴影覆盖下，最近一级从约 377 米缩到 64 米，每纹素从约 0.553 米降到 0.094 米。人类尺寸物体的接收面投影恢复，TAA 累积后仍保留；阴影图数量与显存预算不变。10¹² 米公共平移的画面对照只有 6 个边缘像素差异超过 3/255，整图每像素最大通道差的均值为 0.000711/255；验证允许少量未抗锯齿边缘的亚像素差异，并检查平坦区域和整体漂移。
 
-### 行星体积云原型
+### 行星体积云
 
 默认开启球面体积云，工具栏 `Clouds [V]` 或 `V` 切换。自由摄像机可以从轨道连续飞到云下、云上和云内。`Render settings...` 中可调整云底高度、厚度、天气覆盖、消光强度、天气区尺度、云团尺度、风速及 32 / 64 / 96 步质量。
 
-云场采用分层尺度。默认 1,400 公里级的连续球面天气分布决定云区与晴空，45 公里级的三维场塑造云团。约 1.4 km、370 m、155 m 的 Worley 频带只修改边缘的部分密度，扣除噪声均值后逐级衰减。每点按半分辨率像素的投影宽度和射线步长选择连续 mip，近处缩小采样点抖动幅度。天气、主体和细节使用统一的行星空间球面切向风，云历史按同一旋转回溯到前帧。
+#### 相对 `main`（`57f7703`）的改动
 
-GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两个交段。太阳光也按壳内有效区间累积消光，逐点查询天气和云密度。每个连续路径在着色点附近密集采样，随后沿阳光方向扩大步长和过滤足迹，并在光学深度足够大时提前结束。云先以半分辨率计算 Beer–Lambert 消光、前后向散射和经验多次散射补光，再经独立时域重建和深度感知上采样合成到线性 HDR。地形接收低频天气阴影，前景不透明物体遮挡云。64³ RGBA 噪声含完整 mip，约 1.14 MiB。
+- **天气与云冠。** [cloud_density.hlsli](src/shaders/cloud_density.hlsli) 将球面天气分成覆盖率、对流强度和层积云分布三部分。天气和局部噪声共同确定云柱高度，世界空间的三维细胞场再抬高或刻蚀云冠。天气、云体和细节随同一球面风场旋转，摄像机飞行时可从同一片云的下方、内部和上方观察。
+- **云缘与远景。** 默认云团尺寸下，约 1.4 km、370 m 和 155 m 的 Worley 频带在计算消光前侵蚀边界。按像素投影宽度和射线步长过滤这些频带，中距离进一步扩大细节过滤范围，减少飞行时细节切换造成的闪烁。轨道视角逐步交给低频天气组织。64³ RGBA 噪声含完整 mip，约 1.14 MiB。
+- **视线积分。** [clouds.hlsl](src/shaders/clouds.hlsl) 采用 df64 求球壳交段与积分锚点，处理云层内相机、空心层的两个交段和前景深度截断。每个交段按质量档使用 32 / 64 / 96 步，长而近的掠射路径按对数分布向相机侧加密。Beer–Lambert 积分输出预乘辐亮度与剩余透过率，并按贡献加权距离近似合入大气透视。
+- **受光与自阴影。** 太阳方向积分主体云密度，近处光照采样在过滤范围接近时共享低频天气查询，细颗粒侵蚀由主视线积分处理。直接光结合前向与后向散射，三档透射近似中较宽的散射分量随云内密度增加，形成亮云顶、冷色阴影和逆光边缘。地形接收由天气场近似的低频云影。
+- **时域与合成。** 云以半分辨率积分，按风位移与平均深度重投影，再进行深度感知上采样并合成至线性 HDR。[temporal_resolve.hlsl](src/shaders/temporal_resolve.hlsl) 共用无效历史与无可用邻域的补采样路径。关闭云历史时使用全采样和固定的屏幕空间抖动，便于复现静态截图。
 
-低分辨率深度过滤和有限步数在复杂遮挡与掠射角仍有误差。多次散射、地面云影和大气耦合采用实时近似。[CIG 的轨道云报告](https://robertsspaceindustries.com/en/comm-link/transmission/18251-Star-Citizen-Monthly-Report-July-2021) · [Guerrilla 的天气与噪声建模](https://www.guerrilla-games.com/read/nubis-authoring-real-time-volumetric-cloudscapes-with-the-decima-engine)
+云冠形状、密度侵蚀与光照设计参考了 [Guerrilla 的 Nubis³ 技术分享](https://www.guerrilla-games.com/read/nubis-cubed) 和 [CIG 的采样与云影报告](https://robertsspaceindustries.com/en/comm-link/transmission/18296-Star-Citizen-Monthly-Report-August-2021)。
+
+#### 运行与验证
 
 命令行支持 `--clouds` / `--no-clouds`、`--cloud-base-km`、`--cloud-thickness-km`、`--cloud-coverage`、`--cloud-density`、`--cloud-weather-km`、`--cloud-formation-km`、`--cloud-wind-speed`、`--cloud-steps 32|64|96`。例如：
 
@@ -88,7 +94,7 @@ GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两�
 python scripts/validate-cloud-captures.py results-clouds
 ```
 
-`--capture-clouds` 生成轨道开关、零覆盖、零消光、两档采样质量、云下、地平线、云内、风、10¹² 米公共平移和前景遮挡共 14 个视图，以及云的不透明度图和 GPU 缓冲检查报告。`--capture-dir` 与 `--capture-clouds` 均关闭 TAA。
+`--capture-clouds` 生成 16 个视图以及云不透明度图和 GPU 缓冲报告。除了轨道开关、零覆盖、零消光、两档采样质量、云下、地平线、云内、风、10¹² 米公共平移和前景遮挡，还沿同一条向阳天气锋面拍摄云顶侧视与穿云视图。`--capture-dir` 与 `--capture-clouds` 均关闭 TAA。
 
 `Render settings... → Clouds` 中的 `Fine detail strength` 和 `Self-shadow strength` 默认均为 1，可设为 0 做对照。命令行分别是 `--cloud-detail` 和 `--cloud-self-shadow`。以下命令播放约 16 秒轨道往返航线，或者冻结风和曝光生成逐帧对照及 D3D12 GPU 时间戳。验证脚本依赖 NumPy。
 
@@ -99,6 +105,24 @@ python scripts/validate-cloud-flight.py results-cloud-flight
 ```
 
 回放记录五种配置各 209 帧。GPU 时间分为云积分和云重建，后者包含无效历史触发的补采样。对照固定轨道和云内镜头，以及同路线的全采样结果检测时序噪点。两组太阳方向截图验证自阴影改变光照且保持不透明度。原始数据保存在输出目录的 `cloud-flight.csv`，指标汇总在 `cloud-flight-metrics.json`。
+
+以下命令复现本次 Classic 行星验证。两个采集选项使用同一个输出目录，查看器在一次启动中先采集静态场景，再用固定的纯云场景采集航线。静态截图中的 `cloud-deck-above.bmp` 和 `cloud-deck-through.bmp` 分别对应云顶侧视和穿云。
+
+```powershell
+$out = 'results-clouds-classic'
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain classic --exposure -1 --lod0-range 32 --no-vsync --capture-clouds $out --capture-cloud-flight $out
+python scripts/validate-cloud-captures.py $out
+python scripts/validate-cloud-flight.py $out
+.\build-windows-native\Release\voxel_gpu_precision.exe
+```
+
+#### 本次实测
+
+Release 构建、16 个硬件 GPU 静态场景、166 组 WARP 精度用例，以及完整航线的时域稳定性与自阴影检查均通过。静态场景在 10¹² 米公共平移前后逐像素一致，前景遮挡检查通过。Classic 轨道画面中，按验证脚本的阈值与采样网格估算，云掩膜覆盖约 49.7%，最大连通块占有效云掩膜约 88.4%。
+
+同一条 1074×469 纯云航线中，默认增强配置的云积分加重建 GPU 耗时中位数从本轮自适应细分实验的 128.0 ms 降到最终固定步数方案的 68.6 ms，最终 P95 为 121.7 ms。这个计时范围是云积分和云时域重建。时域测试中，下降与上升阶段的细节附加闪烁 RMS 为 1.38 个 8 位亮度级，阈值为 1.50。关闭自阴影对照的云阶段中位数为 36.2 ms。
+
+极低掠射角仍可见少量条纹，近景对流塔的体量与细碎云缘还有提升空间。平均深度重投影是对整个体积的近似，地面仍使用低频天气云影。GPU 帧时仍是高覆盖、近云视角的主要瓶颈。
 
 ### TAA 与体积云时域重建
 

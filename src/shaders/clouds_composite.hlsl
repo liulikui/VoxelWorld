@@ -37,3 +37,43 @@ float cloudGroundShadow(float3 position) {
     float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.45;
     return 0.25 + 0.75 * exp(-optical);
 }
+CloudRay makeCloudRay(float2 uv) {
+    CloudRay camera;
+    camera.intervals = 0; camera.referenceDistance = 0;
+    int2 pixel = min(int2(uv * renderParams.xy), int2(renderParams.xy) - 1);
+    float depth = gDepth.Load(int3(pixel, 0));
+    float3 view = cameraRay(uv);
+    float viewLength = length(view);
+    float3 ray = view / viewLength;
+    float opaqueDistance = depth > 0 ? (projection.z / depth) * viewLength : projection.w;
+    camera.ray = ray; camera.opaqueDistance = opaqueDistance;
+    if (cloudRender.x < 0.5 || cloudLayer.z <= 0 || cloudLayer.w <= 0) return camera;
+    float limit = opaqueDistance;
+    // Only limit cloud integration at the planet: this never draws ground or
+    // writes scene depth, which remains entirely supplied by actual meshes.
+    float2 ground;
+    if (dfRaySphere(planetEye(), ray, float2(atmosphere.x + terrainParams.z, 0), ground) && ground.x > 0)
+        limit = min(limit, ground.x);
+    camera.intervals = cloudIntervals(planetEye(), ray, limit);
+    camera.referenceDistance = 0.5 * (camera.intervals.x + camera.intervals.y);
+    return camera;
+}
+
+CloudOutput cloudPS(Sky input) {
+    int2 pixel = int2(input.clip.xy);
+    CloudRay camera = makeCloudRay(input.clip.xy / cloudRender.zw);
+    uint phase = uint(taaFilter.w);
+    // Rotate the phase between cycles so a pixel is not permanently paired
+    // with one subset of the Halton jitter sequence (especially its base-2 X).
+    uint checkerPhase = phase + (phase >> 1u), quarterPhase = phase + (phase >> 2u);
+    bool active = cloudTemporal.w < 0.5 || (cloudTemporal.w < 1.5
+        ? ((uint(pixel.x + pixel.y) + checkerPhase) & 1u) == 0
+        : ((uint(pixel.x) & 1u) | ((uint(pixel.y) & 1u) << 1u)) == (quarterPhase & 3u));
+    if (cloudTemporal.x > 0.5 && cloudTemporal.y > 0.5 && !active && camera.intervals.y > camera.intervals.x) {
+        CloudOutput skipped;
+        skipped.light = float4(0, 0, 0, -1); // Never composed directly; temporal resolve fills this pixel.
+        skipped.distances = float4(camera.referenceDistance, camera.opaqueDistance, -1, 0);
+        return skipped;
+    }
+    return traceCloud(camera, pixel);
+}

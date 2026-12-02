@@ -32,7 +32,7 @@ def difference(a, b):
 def validate(directory):
     names = ("orbit", "orbit-off", "zero-coverage", "zero-density", "orbit-low", "orbit-high",
              "below", "horizon", "inside", "wind", "precision-base", "precision-translated",
-             "occluded-on", "occluded-off")
+             "occluded-on", "occluded-off", "deck-above", "deck-through")
     images = {name: bitmap(directory / f"cloud-{name}.bmp") for name in names}
     reports = {}
     for name in names:
@@ -82,7 +82,7 @@ def validate(directory):
     cover = occupied * 16 / disk_pixels
     if not 0.03 < cover < 0.85:
         raise ValueError(f"Default weather must retain substantial clear sky: {cover:.1%}")
-    print(f"14 cloud views passed; orbital mask coverage ~{cover:.1%}; largest region {max(components)/occupied:.1%}")
+    print(f"{len(names)} cloud views passed; orbital mask coverage ~{cover:.1%}; largest region {max(components)/occupied:.1%}")
     print(f"Cloud toggle: {changed} changed pixels, mean delta {mean:.3f}/255")
     print(f"1e12 m shift: max {shift[0]}/255, mean {shift[1]:.6f}/255; foreground occlusion passed")
     print(f"32 vs 96 samples: mean delta {quality[1]:.3f}/255; wind: {wind[2]} changed pixels")
