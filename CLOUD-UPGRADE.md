@@ -985,3 +985,34 @@ localHeight += z*nearField*(1.25*lobe - 0.95*lobeSun + ...)
 **和第 250 帧的对比是这轮最大的收获**：左边是原来那种均匀的灰雾，右边第一次能在云里看到明暗斑驳——"进去以后很虚"这条有了实质变化，虽然离星际公民那种大瓣的立体感还差得远。
 
 **还差的部分**：星际公民的云之所以像石头一样有体积，一半来自**颜色**——顶面近乎白、侧面吃掉天空的蓝，明暗之间色相也在变。我们的环境光来自火星大气，是奶油色，阴影永远暖、永远脏。这不是加系数能修好的，要么允许云着色器的环境色偏离大气（等于承认艺术加工），要么接受火星云就是这个色。另一处是远景：屏幕外的塔仍然是薄薄一层白纸片，因为瓣的尺度（4 km）在 60 km 外不足一个像素。
+
+
+![volume](docs/clouds/round33-volume.png)
+
+![volume flight](docs/clouds/round33-volume-flight.png)
+# 第三十三轮：把云从壳层棱柱改成有法线的团块
+
+## 问题
+
+第三十二轮的瓣与自阴影没有通过验收：用户看到的是"完全没有细节都是薄片""没有形状"。
+
+复盘后定位到两个结构性原因，都不是调参能解决：
+
+1. `amount` 只在二维 `streetPosition` 上采样，`profile` 只管高度，所以每一团云其实是沿径向拉伸的棱柱。水平视线穿过它时截面恒定，只余纵向条纹，读起来就是薄片、幕布。
+2. 所有细节项都乘 `amount*(1-amount)`，在云内部等于零；同时 `cloudDetailBand` 的可见度窗口只要 footprint 变大就把 2~6 km 的瓣全部关掉。所以云体内部永远是光滑的。
+
+## 改动
+
+- 新增体积坐标 `volPos = streetPosition + up * (height - localBase) * 0.45`，让瓣噪声沿高度变化，云单元成为三维团块而不是棱柱。
+- 新增两级锐化瓣场 `lobeA`（6.5 km）与 `lobeB`（2.4 km）。`top` 按瓣场重写，云顶随每个团块起伏；`amountScale` 用 `lobeB` 在团块之间切出接近空的缝隙，`tau` 不再沿水平视线一路累积成灰墙。
+- 新增 `facing`：用 `lobeB` 场在 300 m 步长上做四点半差分得到水平梯度，与上方向构成近似表面法线，再与太阳方向点乘。太阳项按 `facing` 门控（0.45~1.0），被照面亮、背光面暗，形状由光照读出来，而不是只靠高度渐变。
+- 收窄 `amount` 的覆盖阈值与 `cell` 门控，把硬切出来的缝隙补回一部分覆盖，实测 `orbit_cloud_pixels` 1155 → 1389。
+- 修掉 `facing` 在 `cloudSample` 早退分支未初始化导致的 NaN（`Pipeline validation found invalid GPU values`，整帧全黑）。
+
+## 结果
+
+- `orbit_cloud_pixels` 1155 → 1389。
+- `cloud-below` 底面由连续灰板变成一团团分离的底瓣，瓣间出现暗槽。
+- `cloud-horizon` 云堤从连续带断成有缺口的垛口。
+- `cloud-inside` 不再是整片均匀灰雾，出现明暗团块与缝。
+- 飞行帧对照：`docs/clouds/round33-volume.png`、`docs/clouds/round33-volume-flight.png`。

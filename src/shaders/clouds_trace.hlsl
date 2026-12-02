@@ -74,7 +74,7 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
         // is pulled toward neutral: straight skylight keeps the dusty red of a
         // thick Martian atmosphere and turns cloud interiors into brown smudge.
         float skyLum = dot(skyAmbient, float3(0.2126, 0.7152, 0.0722));
-        float3 ambient = lerp(skyAmbient, skyLum * float3(0.85, 0.93, 1.06), 0.55) * 2.4;
+        float3 ambient = lerp(skyAmbient, skyLum * float3(0.85, 0.93, 1.06), 0.55) * 1.9;
         float raySquared = dot(ray, ray);
         [loop] for (int i = 0; i < steps; ++i) {
             float a = float(i) / steps, b = float(i + 1) / steps;
@@ -92,8 +92,8 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             float3 position = anchor.hi + (anchor.lo + ray * t);
             float footprint = max(distance * pixelAngle, step * 0.5);
             float detailFootprint = max(footprint, step * 0.85);
-            float localH = 0;
-            float sampleDensity = cloudSample(position, height, footprint, detailFootprint, localH);
+            float localH = 0, facing = 1;
+            float sampleDensity = cloudSample(position, height, footprint, detailFootprint, localH, facing);
             if (sampleDensity <= 0.0001) continue;
             float h = saturate(localH);
             // Extinction profile through the column: the body is densest in its
@@ -128,9 +128,9 @@ CloudOutput traceCloud(CloudRay camera, int2 pixel) {
             // The 0.35 floor stands in for multiple scattering deeper down: a
             // pure exp() turned the 24 km preset into black blobs from orbit.
             float tau = min(3.6, cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.55);
-            float shade = 0.22 + 0.78 * exp(-(1 - h) * tau);
-            float3 light = (ambient * (0.22 + 0.78 * h) +
-                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade +
+            float shade = 0.16 + 0.84 * exp(-(1 - h) * tau);
+            float3 light = (ambient * (0.22 + 0.78 * h) + 20 * phase * sunRadiance *
+                            (0.30 + 0.70 * powder) * lerp(0.45, 1.0, facing)) * day * shade +
                            phase * sunRadiance * 16.0 * rim * day + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;

@@ -10,10 +10,11 @@ float cloudDetailBand(float3 position, float footprint, float period, float3 pha
     return (value - mean) * visible * visible;
 }
 
-float cloudSample(float3 position, float height, float footprint, float detailFootprint, out float localHeight) {
+float cloudSample(float3 position, float height, float footprint, float detailFootprint, out float localHeight, out float facing) {
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
     float globalH = (height - bottom) / thickness;
     localHeight = globalH;
+    facing = 1.0;
     if (globalH <= 0 || globalH >= 1) return 0;
     position += cloudRotationOffset(position, cloudWind.xy);
     float3 streetPosition = cloudStreetDomain(position);
@@ -59,11 +60,48 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float h = (height - localBase) / localThickness;
     if (h <= 0 || h >= 1) return sheet;
     localHeight = h;
+    float amountScale = 1;
     float period = cloudShape.y * 3.2;
+    float3 up = normalize(position);
+    float3 t1 = normalize(cross(up, float3(0, 1, 0)) + float3(0.0001, 0, 0));
+    float3 t2 = cross(up, t1);
+    float3 volPos = streetPosition + up * ((height - localBase) * 0.45);
     float tower = cloudNoise.SampleLevel(cloudSampler, streetPosition / period, cloudLod(footprint, period)).r;
     float top = saturate(lerp(0.45, 1.0, tower));
+    float cellPeriod = cloudShape.y * 0.42;
+    float3 cellSample = cloudNoise.SampleLevel(cloudSampler, streetPosition / cellPeriod + float3(0.23, 0.71, 0.37),
+                                               cloudLod(footprint, cellPeriod)).rgb;
+    float cell = saturate((cellSample.r - 0.46) * 3.4);
+    if (cellPeriod * 0.28 > footprint) top = lerp(top, saturate(0.26 + cellSample.g * 1.05), 0.6);
     top = lerp(top, 1.0, storm);
-    float dome = saturate(1 - pow(saturate(h / top), lerp(2.6, 1.35, storm)));
+    float puffPeriod = 6500.0;
+    float3 puffPhase = float3(0.41, 0.67, 0.23);
+    float puffLod = cloudLod(footprint, puffPeriod);
+    float puffA = cloudNoise.SampleLevel(cloudSampler, streetPosition / puffPeriod + puffPhase, puffLod).g;
+    float puffB = cloudNoise.SampleLevel(cloudSampler, volPos / 2400.0 + float3(0.77, 0.19, 0.51),
+                                         cloudLod(footprint, 2400.0)).g;
+    float lobeA = saturate((puffA - 0.42) * 2.6);
+    float lobeB = saturate((puffB - 0.40) * 3.4);
+    float puffTop = 0.30 + 0.80 * lobeA + 0.42 * lobeB;
+    float puffAmp = clamp(localThickness * 0.46, 800.0, 3600.0);
+    [branch] if (puffPeriod / 5 > footprint) {
+        top = saturate(top * 0.50 + puffTop * 0.72);
+        amountScale = saturate(0.72 + (lobeB - 0.24) * 1.1);
+    }
+    [branch] if (cloudShape.z > 0 && puffPeriod / 9 > footprint) {
+        float eps = 300.0;
+        float bl = cloudLod(footprint, 2400.0);
+        float3 bp = float3(0.77, 0.19, 0.51);
+        float d1 = saturate((cloudNoise.SampleLevel(cloudSampler, (volPos + t1 * eps) / 2400.0 + bp, bl).g - 0.40) * 3.4)
+                 - saturate((cloudNoise.SampleLevel(cloudSampler, (volPos - t1 * eps) / 2400.0 + bp, bl).g - 0.40) * 3.4);
+        float d2 = saturate((cloudNoise.SampleLevel(cloudSampler, (volPos + t2 * eps) / 2400.0 + bp, bl).g - 0.40) * 3.4)
+                 - saturate((cloudNoise.SampleLevel(cloudSampler, (volPos - t2 * eps) / 2400.0 + bp, bl).g - 0.40) * 3.4);
+        float s1 = d1 * puffAmp * 0.42 / (2 * eps);
+        float s2 = d2 * puffAmp * 0.42 / (2 * eps);
+        float3 n = normalize(-s1 * t1 - s2 * t2 + up);
+        facing = saturate(dot(n, sunlight.xyz) * 1.5 + 0.34);
+    }
+    float dome = saturate(1 - pow(saturate(h / top), lerp(2.2, 1.30, storm)));
     float profile = smoothstep(0, 0.10, h) * pow(dome, 0.55);
     profile = max(profile, storm * 0.32 * smoothstep(0.0, 0.12, h));
     if (profile <= 0) return sheet;
@@ -95,8 +133,10 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float detail = 1 - smoothstep(8000, 60000, footprint);
     shape = lerp(0.5, shape, detail);
     float edgeGain = lerp(7.5, 10.5, weather.y);
-    float amount = saturate((shape - 0.60 + weather.x * 0.22) * edgeGain);
-    amount *= lerp(0.08, 1.0, cluster);
+    float amount = saturate((shape - 0.57 + weather.x * 0.22) * edgeGain);
+    amount *= lerp(0.12, 1.0, cluster);
+    amount *= lerp(0.15, 1.0, cell);
+    amount *= amountScale;
     [branch] if (storm > 0.02) {
         float cellPeriod = cloudShape.y * 2.1;
         float cellNoise = cloudNoise.SampleLevel(cloudSampler, streetPosition / cellPeriod + float3(0.91, 0.43, 0.27),
@@ -196,8 +236,8 @@ float3 cloudSun(float3 position, float height, float footprint) {
             float delta = groundDelta + t * (2 * radial + t);
             float h = delta / (sqrt(max(0, atmosphere.x * atmosphere.x + delta)) + atmosphere.x);
             float filter = max(footprint, max(step * 0.65, t * 0.0047));
-            float ignoredHeight = 0;
-            optical += cloudSample(position + sunlight.xyz * t, h, filter, filter, ignoredHeight) * step * extinction;
+            float ignoredHeight = 0, ignoredFacing = 1;
+            optical += cloudSample(position + sunlight.xyz * t, h, filter, filter, ignoredHeight, ignoredFacing) * step * extinction;
             if (optical >= 8) break;
         }
     }
