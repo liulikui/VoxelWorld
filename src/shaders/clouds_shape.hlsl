@@ -49,6 +49,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
                                              cloudLod(footprint, patchPeriod)).r;
         float open = smoothstep(0.20, 0.66, patch + weather.x * 0.18);
         sheet = saturate((sn - 0.627 + weather.x * 0.34) * 4.86) * sheetBand * 0.42 * open;
+        sheet *= lerp(0.04, 1.0, cluster);
         [branch] if (sheet > 0.002 && cloudShape.z > 0) {
             float lobe = cloudDetailBand(streetPosition, detailFootprint, cloudShape.y * 0.75, float3(0.53, 0.41, 0.79));
             float layer = cloudDetailBand(streetPosition.yzx, detailFootprint, cloudShape.y * 0.22, float3(0.29, 0.67, 0.47));
@@ -130,6 +131,16 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
             density *= saturate(1 + cloudShape.z * 9.0 * storm * breakup);
         }
         localHeight = saturate(localHeight + billow * 1.6);
+    }
+    [branch] if (density > 0.001 && cloudShape.z > 0) {
+        float nearField = 1 - smoothstep(1800, 9000, detailFootprint);
+        [branch] if (nearField > 0) {
+            float puff = cloudDetailBand(streetPosition, detailFootprint, cloudShape.y * 0.050,
+                                         float3(0.57, 0.31, 0.13));
+            float nub = cloudDetailBand(streetPosition.yzx, detailFootprint, cloudShape.y * 0.021,
+                                        float3(0.37, 0.79, 0.61));
+            density *= saturate(1 + cloudShape.z * nearField * (3.4 * puff + 2.6 * nub));
+        }
     }
     return density + sheet * (1 - 0.58 * body);
 }

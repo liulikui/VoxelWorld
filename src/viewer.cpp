@@ -2480,14 +2480,14 @@ private:
         };
         struct Shot { const char* name; double distanceKm, altitudeKm, pitchDeg, turnDeg; };
         const Shot shots[] = {
-            {"up-2km-15", 15.0, 2.0, 30.0, 0.0},
-            {"up-2km-40", 40.0, 2.0, 45.0, 0.0},
-            {"up-2km-70", 70.0, 2.0, 60.0, 0.0},
+            {"down-16km-8", 8.0, 16.0, -35.0, 0.0},
+            {"down-16km-15", 15.0, 16.0, -35.0, 0.0},
+            {"down-16km-25", 25.0, 16.0, -35.0, 0.0},
             {"up-12km-25", 25.0, 12.0, 20.0, 0.0},
-            {"up-12km-50", 50.0, 12.0, 25.0, 0.0},
             {"up-20km-40", 40.0, 20.0, 15.0, 0.0},
-            {"below-3km-45", 45.0, 3.0, 5.0, 0.0},
             {"deck-9km-85", 85.0, 9.0, -2.0, 0.0},
+            {"below-3km-45", 45.0, 3.0, 5.0, 0.0},
+            {"up-2km-15", 15.0, 2.0, 30.0, 0.0},
         };
         std::ofstream report(opts_.captures / "cloud-near.txt");
         report << "renderer=" << (renderer_->isWarp() ? "WARP" : "hardware")
