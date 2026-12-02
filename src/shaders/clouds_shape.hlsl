@@ -86,7 +86,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float puffAmp = clamp(localThickness * 0.46, 800.0, 3600.0);
     [branch] if (puffPeriod / 5 > footprint) {
         top = saturate(top * 0.50 + puffTop * 0.72);
-        amountScale = saturate(0.72 + (lobeB - 0.24) * 1.1);
+        amountScale = 1;
     }
     [branch] if (cloudShape.z > 0 && puffPeriod / 9 > footprint) {
         float eps = 300.0;
@@ -136,7 +136,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float amount = saturate((shape - 0.57 + weather.x * 0.22) * edgeGain);
     amount *= lerp(0.12, 1.0, cluster);
     amount *= lerp(0.15, 1.0, cell);
-    amount *= amountScale;
+
     [branch] if (storm > 0.02) {
         float cellPeriod = cloudShape.y * 2.1;
         float cellNoise = cloudNoise.SampleLevel(cloudSampler, streetPosition / cellPeriod + float3(0.91, 0.43, 0.27),
@@ -163,8 +163,17 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
         puff = cloudDetailBand(position.yzx, detailFootprint, cloudShape.y * 0.034, float3(0.37, 0.79, 0.61));
         amount = saturate(amount + amount * (1 - amount) * cloudShape.z * nearField * 2.9 * lobe);
     }
-    float body = saturate(amount * profile);
-    float density = amount * profile * lerp(0.75, 1.35, weather.y);
+    float corePeriod = 6200.0;
+    float coreGain = 1;
+    [branch] if (corePeriod * 0.32 > footprint) {
+        float3 corePos = streetPosition + up * ((height - localBase) * 0.80);
+        float coreN = cloudNoise.SampleLevel(cloudSampler, corePos / corePeriod + float3(0.31, 0.87, 0.23),
+                                             cloudLod(footprint, corePeriod)).g;
+        coreGain = saturate((coreN - 0.40) * 2.4);
+        localHeight = saturate(localHeight + (coreN - 0.5) * 0.35);
+    }
+    float body = saturate(amount * profile * coreGain);
+    float density = amount * profile * coreGain * lerp(0.75, 1.35, weather.y);
     [branch] if (density > 0.001 && cloudShape.z > 0) {
         float3 billowPosition = streetPosition + normalize(position) * ((height - localBase) * 2.4);
         float billow = cloudDetailBand(billowPosition, detailFootprint,

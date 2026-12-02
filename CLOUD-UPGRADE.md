@@ -1016,3 +1016,36 @@ localHeight += z*nearField*(1.25*lobe - 0.95*lobeSun + ...)
 - `cloud-horizon` 云堤从连续带断成有缺口的垛口。
 - `cloud-inside` 不再是整片均匀灰雾，出现明暗团块与缝。
 - 飞行帧对照：`docs/clouds/round33-volume.png`、`docs/clouds/round33-volume-flight.png`。
+
+
+![core](docs/clouds/round34-core.png)
+
+![core flight](docs/clouds/round34-core-flight.png)
+# 第三十四轮：真正的三维球核 + 全分辨率云缓冲
+
+## 上一轮留下的两处结构问题
+
+第三十三轮把瓣噪声搬到了体积坐标，但 `amount` 与 `profile` 仍是"二维覆盖 × 一维剖面"，云体本质上是把一块平面挤出到整层厚度；细节再多也只是在挤出体表面打转。另外云缓冲是半分辨率、双线性上采样，10~20 px 的起伏被再糊一次。
+
+## 改动
+
+1. 三维球核：
+   - `corePos = streetPosition + up * ((height - localBase) * 0.80)`，周期 6.2 km。垂直方向压缩 0.80，使核心在竖直方向的尺度约等于水平尺度，成为接近球状的密度核，而不是贯穿整层的柱体。
+   - `coreGain = saturate((coreN - 0.40) * 2.4)` 直接乘到 `density` 与 `body` 上，团块之间是真的空（密度为零），视线不会在缝隙里累积出灰墙。
+   - `coreN` 同时扰动 `localHeight`（±0.175），让同一个核的上下表面着色不同。
+   - 只在 `corePeriod * 0.32 > footprint` 时启用，远了退回平滑场，避免闪烁。
+2. 全分辨率：
+   - `cloudLight` / `cloudDepth` / `cloudColor[i]` / `cloudMetadata[i]` 四个目标从 `(w+1)/2,(h+1)/2` 改为 `w,h`，`cloudRender.zw` 同步给全分辨率，视口与 scissors 跟着走。
+   - 合成仍走同一段双线性上采样代码，1:1 时权重退化为单点，不需要改逻辑。
+   - 代价：WARP 下云通道约 3 倍耗时（单次 `--capture-clouds` 40 s → 118 s）。
+
+## 结果
+
+- 轨道 `orbit_cloud_pixels` 1389 → 5747（同分辨率下 4 倍像素，单位面积覆盖持平）。
+- 俯视（`cloud-below`）与掠视（`cloud-horizon`）里云团变成一颗颗分开的球状核，瓣间缝隙到地面都是空的。
+- 飞行帧 200 附近，云顶从"连片絮花"变成大小不一的圆包，包与包之间有暗槽。
+- 层内（`cloud-inside`）仍是弱项：相机正处在介质里，视线沿水平穿过十几个核，前后叠加后还是偏糊——这一项要等下一次的光照/多次散射改造。
+
+## 代价
+
+全分辨率让云通道成本 ×4；如果之后要保帧率，可以退到 0.75 倍或用近场才全分辨率的分层策略。

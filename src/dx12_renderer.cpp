@@ -316,11 +316,11 @@ struct Dx12Renderer::Impl {
         device->CreateRenderTargetView(triangleIds.Get(),nullptr,target(buffers+16));
         shader.Format=DXGI_FORMAT_R32_UINT;
         device->CreateShaderResourceView(triangleIds.Get(),&shader,shaderView(25));
-        texture(cloudLight, (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        texture(cloudLight, width, height, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_CLEAR_VALUE{hdrFormat, {0, 0, 0, 1}});
         device->CreateRenderTargetView(cloudLight.Get(), nullptr, target(buffers + 3));
         D3D12_CLEAR_VALUE cloudClear{}; cloudClear.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        texture(cloudDepth, (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        texture(cloudDepth, width, height, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
         device->CreateRenderTargetView(cloudDepth.Get(), nullptr, target(buffers + 4));
         shader.Format = hdrFormat;
@@ -339,9 +339,9 @@ struct Dx12Renderer::Impl {
             D3D12_CLEAR_VALUE depthClear{}; depthClear.Format = DXGI_FORMAT_R32G32_FLOAT;
             texture(taaDepth[i], width, height, 1, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, depthClear);
             device->CreateRenderTargetView(taaDepth[i].Get(), nullptr, target(buffers + 7 + 2 * i));
-            texture(cloudColor[i], (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
+            texture(cloudColor[i], width, height, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
             device->CreateRenderTargetView(cloudColor[i].Get(), nullptr, target(buffers + 10 + 2 * i));
-            texture(cloudMetadata[i], (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            texture(cloudMetadata[i], width, height, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
             device->CreateRenderTargetView(cloudMetadata[i].Get(), nullptr, target(buffers + 11 + 2 * i));
         }
@@ -977,7 +977,7 @@ struct Dx12Renderer::Impl {
         frame.cloudWind[2] = float(settings.cloudStreets);
         frame.cloudRender[0] = settings.cloudsEnabled ? 1.0f : 0.0f;
         frame.cloudRender[1] = float(settings.cloudSteps);
-        frame.cloudRender[2] = float((width + 1) / 2); frame.cloudRender[3] = float((height + 1) / 2);
+        frame.cloudRender[2] = float(width); frame.cloudRender[3] = float(height);
         const Camera& previous = previousCamera ? *previousCamera : camera;
         const auto inverseWind = [&](double seconds, float* rotation) {
             const double angle = std::remainder(-seconds * settings.cloudWindSpeed / planetRadius, 6.283185307179586);
