@@ -52,7 +52,7 @@ struct RenderSettings {
     double rayleighStrength{1}, mieStrength{1}, mieAnisotropy{0.76};
     bool cloudsEnabled{true};
     int cloudSteps{64};
-    double cloudBaseKm{6}, cloudThicknessKm{18}, cloudCoverage{0.315}, cloudDensity{1};
+    double cloudBaseKm{6}, cloudThicknessKm{18}, cloudCoverage{0.315}, cloudDensity{1.3};
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1};
     double cloudStreets{0.8};

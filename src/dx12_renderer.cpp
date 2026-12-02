@@ -969,7 +969,7 @@ struct Dx12Renderer::Impl {
         frame.cloudLayer[0] = float(planetRadius + 1000 * settings.cloudBaseKm);
         frame.cloudLayer[1] = float(planetRadius + 1000 * (settings.cloudBaseKm + settings.cloudThicknessKm));
         frame.cloudLayer[2] = float(settings.cloudCoverage);
-        frame.cloudLayer[3] = float(settings.cloudDensity * 0.00045);
+        frame.cloudLayer[3] = float(settings.cloudDensity * 0.00060);
         frame.cloudShape[0] = float(settings.cloudWeatherKm * 1000);
         frame.cloudShape[1] = float(settings.cloudFormationKm * 1000);
         frame.cloudShape[2] = float(settings.cloudDetailStrength);
