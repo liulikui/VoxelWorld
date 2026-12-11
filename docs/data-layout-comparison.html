@@ -527,6 +527,14 @@
 
   // ================= HashDAG 模型 =================
   var PERIOD = 8;
+  // 节点 -> 颜色的映射必须跟"内容"绑定，而不是跟 interning 的先后顺序绑定，
+  // 否则每帧重新 intern 后 id 会整体错位，看起来整片颜色都在跳。
+  var colorMap = new Map(), colorSeq = 0;
+  function colorOf(key){
+    var c = colorMap.get(key);
+    if (c === undefined){ c = colorSeq++; colorMap.set(key, c); }
+    return c;
+  }
 
   function buildLeaves(cx, cy){
     var out = [];
@@ -560,8 +568,10 @@
         var tx = ((x % PERIOD) + PERIOD) % PERIOD;
         var ty = ((y % PERIOD) + PERIOD) % PERIOD;
         // 地形按 PERIOD 周期重复：同尺寸、同周期内偏移的瓦片内容完全一致 → 同一节点
-        var id = intern("t" + s + ":" + tx + ":" + ty);
+        var key = "t" + s + ":" + tx + ":" + ty;
+        var id = intern(key);
         l.id = id;
+        l.cid = colorOf(key);   // 颜色只由内容决定，位置变了颜色不变
         return id;
       }
       var h = s / 2;
@@ -760,7 +770,7 @@
 
     for (var i = 0; i < dagLeaves.length; i++){
       var l = dagLeaves[i];
-      ctx.fillStyle = dagColor(l.id);
+      ctx.fillStyle = dagColor(l.cid);
       ctx.globalAlpha = 0.82;
       ctx.fillRect(l.x * U, l.y * U, l.s * U, l.s * U);
       ctx.globalAlpha = 1;
