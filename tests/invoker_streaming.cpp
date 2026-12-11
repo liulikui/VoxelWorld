@@ -12,7 +12,22 @@ int main(int argc, char** argv) {
     try {
         const int count = argc > 1 ? parseInvokerCount(std::string(argv[1])) : 6;
         const auto cells = argc > 2 ? parseLod0Cells(std::string(argv[2])) : 32;
-        const bool centersOnly = argc > 3 && std::string(argv[3]) == "--centers-only";
+        bool centersOnly = false, dag = false;
+        double density = 1;
+        int steadyBatches = 0;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            const auto next = [&] {
+                if (++i == argc) throw std::invalid_argument("Missing value for " + arg);
+                return std::string(argv[i]);
+            };
+            if (arg == "--centers-only") centersOnly = true;
+            else if (arg == "--dag") dag = true;
+            else if (arg == "--voxel-density") density = parseVoxelDensity(next());
+            else if (arg == "--steady-batches") steadyBatches = parseInvokerCount(next());
+            else throw std::invalid_argument("Unknown argument: " + arg);
+        }
+        const int shift = voxelDensityShift(density);
         // Verify the paging cull against actual segment/sphere intersections.
         for (double altitude : {2.0, 100.0, 10000.0, planetRadius}) {
             const double inner = planetRadius - 4700;
@@ -31,7 +46,8 @@ int main(int argc, char** argv) {
             }
         }
         const Planet planet(42, TerrainPreset::Mars);
-        World world(planet, Method::Grid, false);
+        World world(planet, Method::Grid, false, density);
+        world.setClipmapEnabled(!dag);
         world.setLod0Cells(cells);
         world.setProgressiveStreaming(true);
         std::vector<Vec> actors;
@@ -44,6 +60,7 @@ int main(int argc, char** argv) {
         const auto start = Clock::now();
         std::size_t batches = 0;
         bool allCentersSeen = false;
+        int steady = 0;
         for (;;) {
             ClipmapForecast forecast;
             forecast.minimumLod.assign(actors.size() + 1, 0);
@@ -63,15 +80,16 @@ int main(int argc, char** argv) {
             while (!(published = world.pollUpdate())) std::this_thread::yield();
             const auto status = world.streamingStatus();
             for (const auto& window : world.clipmapWindows()) if (window.lod == 0 &&
-                window.box.hi.x - window.box.lo.x < lodSideLength(cells, 0))
+                window.box.hi.x - window.box.lo.x < lodSideLength(cells, shift))
                 throw std::runtime_error("Streaming reduced the requested LOD0 footprint");
             std::size_t ready = 0;
             for (Vec actor : actors) ready += world.hasFinestLod(actor);
-            std::cout << "batch=" << batches << " centers=" << status.centers << " fine=" << ready
+            std::cout << "batch=" << batches << " steady=" << steady << " centers=" << status.centers << " fine=" << ready
                       << " full=" << status.fullRanges << '/' << count << " built=" << published->build.built
                       << " ms=" << published->updateMs << " select_ms=" << published->selectMs
                       << " sample_cpu_ms=" << published->build.sampleMs << " mesh_cpu_ms=" << published->build.meshMs
                       << " storage_cpu_ms=" << published->build.storageMs
+                      << " deferred_samples=" << published->build.deferredSamples
                       << " retire_ms=" << published->retireMs << " build_ms=" << published->buildMs
                       << " prepare_ms=" << published->prepareMs
                       << " resident_mib=" << world.terrainMemory().total() / 1048576.0 << std::endl;
@@ -87,27 +105,37 @@ int main(int argc, char** argv) {
                     const auto field = world.physics.ray(point + up * 2, point - up * 2);
                     if (field.state != Hit::State::Contact) throw std::runtime_error("Fine mesh and collision were not published together");
                 }
-                if (centersOnly || !status.pending()) break;
+                if (centersOnly || !status.pending()) {
+                    if (steady >= steadyBatches) break;
+                    ++steady;
+                }
             }
             if (batches > actors.size() * 2 + 4) throw std::runtime_error("Streaming did not finish without attach");
             // Every actor advances, including actors whose fine center is queued.
-            for (Vec& actor : actors) actor = planet.surface(unit(actor + frameAt(unit(actor))[0] * 0.5));
+            const double motion = steady ? std::max(0.5, lodSideLength(cells, shift) * 0.75) : 0.5;
+            for (Vec& actor : actors) actor = planet.surface(unit(actor + frameAt(unit(actor))[0] * motion));
         }
         if (!allCentersSeen) throw std::runtime_error("Not all centers became resident");
         // Published intermediate and final layouts must both be balanced and
         // exactly match their published windows (no overlapping parent mesh).
         Layout ideal, oracle, actual;
         std::size_t visits = 0;
-        updatePlanetLayout(ideal, oracle, world.clipmapWindows(), {}, 0, true, visits, planet.elevationRange(), &planet);
         for (const auto& entry : world.chunks) actual.emplace(entry.first, entry.second->lod);
-        if (actual != oracle) throw std::runtime_error("Published streaming layout differs from the balanced oracle");
-        if (!centersOnly) {
-            const int levels = lodWindowCount(cells);
+        if (dag) {
+            for (const auto& [key, lod] : actual)
+                for (Key neighbor : intersectingLeaves(actual, bounds(key)))
+                    if (std::abs(neighbor.level - lod) > 1) throw std::runtime_error("DAG streaming published an unbalanced seam");
+        } else {
+            updatePlanetLayout(ideal, oracle, world.clipmapWindows(), {}, shift, true, visits, planet.elevationRange(), &planet);
+            if (actual != oracle) throw std::runtime_error("Published streaming layout differs from the balanced oracle");
+        }
+        if (!centersOnly && !dag) {
+            const int levels = lodWindowCount(cells, shift);
             for (std::size_t i = 0; i < actors.size(); ++i) for (int lod = 0; lod < levels; ++lod) {
                 bool found = false;
                 for (const auto& window : world.clipmapWindows()) if (window.invoker == i && window.lod == lod) {
                     found = true;
-                    if (lod < 8 && window.box.hi.x - window.box.lo.x < lodSideLength(cells, 0, lod))
+                    if (lod < 8 && window.box.hi.x - window.box.lo.x < lodSideLength(cells, shift, lod))
                         throw std::runtime_error("A completed range retained the smaller center footprint");
                 }
                 if (!found) throw std::runtime_error("A completed Invoker is missing a LOD ring");

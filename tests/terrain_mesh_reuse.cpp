@@ -8,6 +8,49 @@
 
 using namespace voxel;
 
+void verifyMarsNarrowBand() {
+    const Planet planet(42, TerrainPreset::Mars);
+    const Vec center = planet.surface(initialInvokerDirection(0, 42));
+    constexpr int shift = -4;
+    std::size_t visits = 0;
+    const AdaptiveLayout layout(planet, {{center, 0, false}}, shift, 128, visits);
+    const Vec up = unit(center);
+    std::size_t deferred = 0;
+    int checked = 0;
+    for (const auto& [key, lod] : layout.leaves()) {
+        if (lod > 1 || length(bounds(key).center() - center) > 8) continue;
+        BuildStats fullStats, sparseStats;
+        auto full = buildChunk(planet, layout.leaves(), key, Method::Dag, false, fullStats);
+        auto sparse = buildChunk(planet, layout.leaves(), key, Method::Dag, false, sparseStats, nullptr, 0, &layout);
+        if (!sparseStats.deferredSamples) continue;
+        deferred += sparseStats.deferredSamples;
+        if (full->mesh.size() != sparse->mesh.size() ||
+            (!full->mesh.empty() && std::memcmp(full->mesh.data(), sparse->mesh.data(), full->mesh.size() * sizeof(Triangle))))
+            throw std::runtime_error("Narrow-band sampling changed a Mars mesh or its seams");
+        for (int z = 0; z < full->cells; ++z) for (int y = 0; y < full->cells; ++y) {
+            if (full->row(y, z).surface != sparse->row(y, z).surface ||
+                full->row(y, z).solid != sparse->row(y, z).solid)
+                throw std::runtime_error("Narrow-band sampling changed active or solid cells");
+            for (int x = 0; x < full->cells; ++x)
+                if (full->field->corners({x, y, z}) != sparse->field->corners({x, y, z}))
+                    throw std::runtime_error("Deferred Mars samples changed exact cell corners");
+        }
+        Chunks denseTerrain, sparseTerrain;
+        denseTerrain.emplace(key, std::move(full));
+        sparseTerrain.emplace(key, std::move(sparse));
+        const Vec point = bounds(key).center(), from = point + up * 3, to = point - up * 3;
+        for (int kind : {1, 2, 3}) for (const Vec start : {from, to}) {
+            const auto shape = sampleShape(kind, up);
+            const auto a = fieldSweep(denseTerrain, shape, start, point);
+            const auto b = fieldSweep(sparseTerrain, shape, start, point);
+            if (a.state != b.state || a.initial != b.initial || a.fraction != b.fraction)
+                throw std::runtime_error("Narrow-band Mars data changed a shape sweep");
+        }
+        if (++checked == 8) break;
+    }
+    if (checked < 8 || deferred == 0) throw std::runtime_error("Missing deferred Mars coverage");
+}
+
 int main(int argc, char** argv) {
     try {
         std::ofstream dump;
@@ -77,6 +120,7 @@ int main(int argc, char** argv) {
         std::cout << "compared=" << compared << " reused_triangles=" << reusedTriangles
                   << " full_mesh_ms=" << referenceMs << " reused_mesh_ms=" << reusedMs
                   << " raw_mesh_bytes=" << rawMeshBytes << " indexed_mesh_bytes=" << indexedMeshBytes << " bit_exact=1\n";
+        verifyMarsNarrowBand();
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

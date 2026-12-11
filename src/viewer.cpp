@@ -73,6 +73,7 @@ struct Options {
     bool clipmap{true}, showRanges{};
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
+    bool invokerLod0Captures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -207,6 +208,9 @@ Options readOptions() {
         else if (option == L"--capture-invoker-stress") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = true;
         }
+        else if (option == L"--capture-invoker-lod0") {
+            result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = result.invokerLod0Captures = true;
+        }
         else if (option == L"--capture-invoker-moving-load") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = result.invokerMovingLoadCaptures = true;
         }
@@ -284,7 +288,8 @@ Options readOptions() {
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
     if(result.render.surfaceLodEnd<=result.render.surfaceLodStart)throw std::invalid_argument("Surface LOD fade end must be greater than start");
     if (result.clipmapCaptures) {
-        if (!result.clipmap) throw std::invalid_argument("Clipmap-specific captures require --clipmap on");
+        if (!result.clipmap && !result.invokerStressCaptures)
+            throw std::invalid_argument("Clipmap-specific captures require --clipmap on");
         result.clipmapCaptureCount = result.invoker.count;
         result.invoker.count = std::min(2, result.invoker.count);
     }
@@ -958,22 +963,12 @@ private:
         const double geologyHalfRange = planet_.preset() == TerrainPreset::Mars ? 4700 : 4500;
         struct CachedVertex { const Chunk* chunk{}; Vec position; GpuVertex vertex; };
         std::array<CachedVertex, 256> cache{};
+        std::vector<GpuVertex> indexedVertices;
         for (const auto key : page.chunks) {
             const Chunk& chunk = chunkAt(key);
             const double t = std::clamp((chunk.spacing - 400.0) / 1200.0, 0.0, 1.0);
             const double reliefDetail = 1 - t * t * (3 - 2 * t);
-            for (const auto& triangle : chunk.triangles()) for (const Vec point : triangle.vertices) {
-                std::uint64_t bits[3];
-                static_assert(sizeof(point) == sizeof(bits));
-                std::memcpy(bits, &point, sizeof(bits));
-                const auto hash = bits[0] * 0x9e3779b97f4a7c15ULL ^ bits[1] * 0xbf58476d1ce4e5b9ULL ^
-                                  bits[2] * 0x94d049bb133111ebULL;
-                auto& cached = cache[(hash ^ (hash >> 32)) & (cache.size() - 1)];
-                if (cached.chunk == &chunk && cached.position.x == point.x && cached.position.y == point.y &&
-                    cached.position.z == point.z) {
-                    prepared.vertices.push_back(cached.vertex);
-                    continue;
-                }
+            const auto bakeVertex = [&](Vec point) {
                 prepared.bounds.lo = min(prepared.bounds.lo, point);
                 prepared.bounds.hi = max(prepared.bounds.hi, point);
                 const Vec up = unit(point);
@@ -988,7 +983,31 @@ private:
                 const double height = std::clamp(classic ? (elevation + 660) / 850 :
                     (elevation + geologyHalfRange) / (2 * geologyHalfRange), 0.0, 1.0);
                 const double rock = std::clamp(2.4 * (1 - dot(normal, up)), 0.0, 1.0);
-                cached = {&chunk, point, packVertex(vertex(point, normal, color({height, rock, craterMaterial}, chunk.lod)))};
+                return packVertex(vertex(point, normal, color({height, rock, craterMaterial}, chunk.lod)));
+            };
+            if (!chunk.meshIndices.empty()) {
+                // CPU meshes have already deduplicated exact vertices. Bake
+                // geology and normals once before expanding the upload stream.
+                indexedVertices.clear();
+                indexedVertices.reserve(chunk.meshVertices.size());
+                for (Vec point : chunk.meshVertices) indexedVertices.push_back(bakeVertex(point));
+                for (const auto& triangle : chunk.meshIndices) for (auto index : triangle)
+                    prepared.vertices.push_back(indexedVertices[index]);
+                continue;
+            }
+            for (const auto& triangle : chunk.triangles()) for (const Vec point : triangle.vertices) {
+                std::uint64_t bits[3];
+                static_assert(sizeof(point) == sizeof(bits));
+                std::memcpy(bits, &point, sizeof(bits));
+                const auto hash = bits[0] * 0x9e3779b97f4a7c15ULL ^ bits[1] * 0xbf58476d1ce4e5b9ULL ^
+                                  bits[2] * 0x94d049bb133111ebULL;
+                auto& cached = cache[(hash ^ (hash >> 32)) & (cache.size() - 1)];
+                if (cached.chunk == &chunk && cached.position.x == point.x && cached.position.y == point.y &&
+                    cached.position.z == point.z) {
+                    prepared.vertices.push_back(cached.vertex);
+                    continue;
+                }
+                cached = {&chunk, point, bakeVertex(point)};
                 prepared.vertices.push_back(cached.vertex);
             }
         }
@@ -1958,7 +1977,7 @@ private:
                         verifyInvokerCenters();
                         verifiedCenters = true;
                     }
-                    if (!world_->streamingStatus().pending() && fineCount() == invokers_.size()) break;
+                    if ((opts_.invokerLod0Captures || !world_->streamingStatus().pending()) && fineCount() == invokers_.size()) break;
                     requestTerrainUpdate(camera().eye);
                 }
                 drawTerrain(camera(), {});
@@ -2027,7 +2046,7 @@ private:
         const auto readyBeforeDrain = fineCount();
         double drainMs = 0;
         if (world_->updatePending()) drainMs += waitForTerrain("drain");
-        if (!world_->requestUpdate(invokerLodSources_, true, camera().eye, false, terrainForecast()))
+        if (!world_->requestUpdate(invokerLodSources_, true, camera().eye, opts_.invokerLod0Captures, terrainForecast()))
             throw std::runtime_error("Could not request the final stress snapshot");
         drainMs += waitForTerrain("final_snapshot");
         if (fineCount() != invokers_.size()) throw std::runtime_error("Final snapshot did not load every moving Invoker");
@@ -2045,7 +2064,8 @@ private:
         PROCESS_MEMORY_COUNTERS_EX memory{};
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
         std::ofstream report(opts_.captures / "stress-validation.txt");
-        report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(methods[method_])
+        report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
+               << "\nclipmap=" << world_->clipmapEnabled() << "\nlod0_only=" << opts_.invokerLod0Captures
                << "\ninvokers=" << invokers_.size() << "\nattached=0\nrequested_lod0=" << invokers_.size()
                << "\nlod0_cells_per_edge=" << lod0Cells_ << "\nvoxel_spacing_m=" << opts_.voxelDensity
                << "\nmode=" << (settings.mode == InvokerCruiseMode::Area ? "area" : "great-circle")

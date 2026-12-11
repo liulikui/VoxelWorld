@@ -287,7 +287,8 @@ void logBuild(std::ostream& out, Method method, int frame, const WorldStats& sta
     for (int count : lodCounts) out << ',' << count;
     out << ',' << memory.fields << ',' << memory.physics << ',' << memory.meshes << ',' << stepMs << ',' << contacts
         << ',' << scheduled << ',' << stats.windowVisits << ',' << stats.changedOwners << ',' << memory.metadata
-        << ',' << memory.total() << ',' << stats.stagingBytes << ',' << clipmap << ',' << stats.dagIndexMs << '\n';
+        << ',' << memory.total() << ',' << stats.stagingBytes << ',' << clipmap << ',' << stats.dagIndexMs
+        << ',' << stats.build.reusedLodSamples << '\n';
 }
 
 Vec replayCamera(Vec target, int frame) {
@@ -555,6 +556,33 @@ void verifyAdaptiveDag(const Planet& planet) {
     world.setLod0Cells(32);
     auto sources = invokerPositions(planet, 2, 0);
     const Vec first = sources.front(), up = unit(first), camera = first + up * 1000;
+    constexpr int shift = -4;
+    constexpr std::uint32_t cells = 32;
+    const int levels = lodWindowCount(cells, shift);
+    const double radius = lodSideLength(cells, shift) / 2;
+    const double padding = std::min(radius / 2, gridChunkSize(shift)) * 0.625;
+    // Compare the compact planner to the reference full balance with the
+    // same refinement volumes, including the progressive and disabled cases.
+    for (bool progressive : {false, true}) {
+        const std::vector<LodSource> refinement{{sources[0], 0, progressive}, {sources[1], 0, false},
+                                               {camera, progressive ? levels : 0, false}};
+        std::vector<ClipmapWindow> volumes;
+        for (std::size_t i = 0; i < refinement.size(); ++i) {
+            const auto& source = refinement[i];
+            for (int lod = source.minimumLod; lod < levels; ++lod) {
+                if (source.centerOnly && lod != 0 && lod != levels - 1) continue;
+                const auto extent = splat(std::ldexp(radius + padding, lod));
+                volumes.push_back({i, lod, {source.center - extent, source.center + extent}});
+            }
+        }
+        std::size_t visits = 0;
+        Layout ideal, reference;
+        updatePlanetLayout(ideal, reference, volumes, {}, shift, true, visits, planet.elevationRange(), &planet);
+        const AdaptiveLayout adaptive(planet, refinement, shift, cells, visits);
+        check(adaptive.leaves() == reference, "compact adaptive balance preserves the exact reference leaves");
+        for (const auto& [key, lod] : reference)
+            check(adaptive.neighborhood(key) == neighborhood(reference, key), "adaptive boundary probes preserve seam LOD");
+    }
     world.update(sources, true, camera);
     const auto body = world.physics.addBody(sampleShape(1, up), first + up * 30, up * -1);
     const Vec bodyPosition = world.physics.bodyPosition(body);
@@ -598,6 +626,7 @@ void verifyAdaptiveDag(const Planet& planet) {
     const auto moved = world.update(sources, false, camera);
     check(moved.build.built > 0 && moved.build.removed > 0 && moved.windowsChanged && !world.hasFinestLod(first),
           "moving invokers change the resident DAG and its debug boundaries");
+    check(moved.build.reusedLodSamples > 0, "moving the DAG reuses exact interior samples across levels");
     for (const auto source : sources) {
         check(world.hasFinestLod(source), "adaptive LOD follows each moving invoker");
         verifyCasts(source);
@@ -1444,7 +1473,7 @@ int main(int argc, char** argv) {
         frames << "scheme,frame,update_ms,select_ms,sample_ms,storage_ms,render_mesh_ms,register_remove_ms,built,removed,";
         for (int lod = 0; lod < voxel::lodCount; ++lod) frames << "lod" << lod << ',';
         frames << "field_bytes,physics_static_bytes,render_mesh_bytes,step_ms,terrain_contacts,"
-                  "scheduled,window_visits,changed_owners,metadata_bytes,resident_terrain_bytes,staged_terrain_bytes,clipmap,dag_index_ms\n";
+                  "scheduled,window_visits,changed_owners,metadata_bytes,resident_terrain_bytes,staged_terrain_bytes,clipmap,dag_index_ms,reused_lod_samples\n";
         streaming << "scheme,seed,actor_invokers,camera_invokers,global,initial_ms,scheduled_updates,changed_updates,"
                      "changed_p50_ms,changed_p95_ms,changed_max_ms,changed_select_p95_ms,unchanged_p95_ms,"
                      "built,removed,window_visits,changed_owners,peak_resident_bytes,estimated_peak_overlap_bytes,"

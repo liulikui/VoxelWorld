@@ -64,11 +64,10 @@ std::vector<Key> intersectingLeaves(const Layout& layout, Box box) {
 
 namespace {
 std::set<Key> balanceLayout(const Layout& ideal, Layout& balanced, const std::set<Key>& idealChanges,
-                            bool rebuild, std::size_t& visits, bool collectChanges = true) {
+                            bool rebuild, std::size_t& visits) {
     // Save only the published leaves touched by the patch or its balance closure.
     std::map<Key, std::optional<int>> previous;
     const auto remember = [&](Key key) {
-        if (!collectChanges) return;
         const auto it = balanced.find(key);
         previous.try_emplace(key, it == balanced.end() ? std::nullopt : std::optional<int>(it->second));
     };
@@ -81,7 +80,7 @@ std::set<Key> balanceLayout(const Layout& ideal, Layout& balanced, const std::se
         for (const auto& leaf : balanced) previous.emplace(leaf.first, leaf.second);
         balanced = ideal;
         for (const auto& leaf : ideal) {
-            if (collectChanges) previous.try_emplace(leaf.first, std::nullopt);
+            previous.try_emplace(leaf.first, std::nullopt);
             queue.insert(leaf.first);
         }
     } else {
@@ -245,20 +244,104 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
     return balanceLayout(ideal, balanced, idealChanges, rebuild, visits);
 }
 
-Layout adaptivePlanetLayout(const Planet& planet, const std::vector<LodSource>& sources,
-                            int densityShift, std::uint32_t lod0Cells, std::size_t& visits) {
-    const int top = gridRootLevel(densityShift);
+std::optional<AdaptiveLayout::Leaf> AdaptiveLayout::locate(Key point) const {
+    const int span = 1 << rootLevel_;
+    if (point.x < -span || point.y < -span || point.z < -span ||
+        point.x >= span || point.y >= span || point.z >= span) return {};
+    const auto octant = [&](int bit) {
+        return int((std::uint32_t(point.x) & bit) != 0) +
+             2 * int((std::uint32_t(point.y) & bit) != 0) + 4 * int((std::uint32_t(point.z) & bit) != 0);
+    };
+    std::size_t index = octant(span) ^ 7;
+    int level = rootLevel_;
+    while (const auto first = firstChild_[index]) {
+        --level;
+        index = first + octant(1 << level);
+    }
+    const int step = 1 << level;
+    return Leaf{{floorTo(point.x, step), floorTo(point.y, step), floorTo(point.z, step), level, densityShift_}, index};
+}
+
+std::size_t AdaptiveLayout::split(std::size_t index) {
+    const auto first = firstChild_.size();
+    firstChild_[index] = first;
+    firstChild_.resize(first + 8);
+    return first;
+}
+
+std::optional<Key> AdaptiveLayout::leafAt(Vec point) const {
+    const auto leaf = locate(keyAt(point, densityShift_));
+    return leaf ? std::optional<Key>(leaf->key) : std::nullopt;
+}
+
+namespace {
+template<class Visit> void neighboringSectors(Key key, Visit visit) {
+    const int span = 1 << key.level;
+    const auto x = std::array{key.x - 1, key.x + span / 2, key.x + span};
+    const auto y = std::array{key.y - 1, key.y + span / 2, key.y + span};
+    const auto z = std::array{key.z - 1, key.z + span / 2, key.z + span};
+    int sector = 0;
+    for (int pz : z) for (int py : y) for (int px : x)
+        visit(sector++, Key{px, py, pz, 0, key.densityShift});
+}
+} // namespace
+
+std::array<int, 27> AdaptiveLayout::neighborhood(Key key) const {
+    std::array<int, 27> result;
+    result.fill(key.level);
+    if (key.level == rootLevel_) return result;
+    // In a 2:1 balanced layout only the eight adjacent parent-sized regions
+    // can constrain this leaf. Regions in the same parent always contain
+    // this leaf, so that parent cannot itself be a coarser neighbor.
+    const int parentSpan = 1 << (key.level + 1);
+    const Key parent{floorTo(key.x, parentSpan), floorTo(key.y, parentSpan), floorTo(key.z, parentSpan),
+                     key.level + 1, densityShift_};
+    std::array<int, 8> coarser{};
+    int region = 0;
+    const int x = (key.x == parent.x) ? -1 : parentSpan;
+    const int y = (key.y == parent.y) ? -1 : parentSpan;
+    const int z = (key.z == parent.z) ? -1 : parentSpan;
+    for (int dz : {0, z}) for (int dy : {0, y}) for (int dx : {0, x}) {
+        if (region) {
+            const auto neighbor = locate({parent.x + dx, parent.y + dy, parent.z + dz, 0, densityShift_});
+            coarser[region] = neighbor && neighbor->key.level == parent.level;
+        }
+        ++region;
+    }
+    neighboringSectors(key, [&](int sector, Key point) {
+        const int mask = int(point.x < parent.x || point.x >= parent.x + parentSpan) +
+                      2 * int(point.y < parent.y || point.y >= parent.y + parentSpan) +
+                      4 * int(point.z < parent.z || point.z >= parent.z + parentSpan);
+        result[sector] += coarser[mask];
+    });
+    return result;
+}
+
+AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource>& sources,
+                               int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling)
+    : densityShift_(densityShift), rootLevel_(gridRootLevel(densityShift)), firstChild_(8) {
+    const int top = rootLevel_;
     const int levels = lodWindowCount(lod0Cells, densityShift);
     const double radius = lodSideLength(lod0Cells, densityShift) / 2;
-    const double padding = std::min(radius / 2, gridChunkSize(densityShift)) * 0.625;
+    const double step = std::min(radius / 2, gridChunkSize(densityShift));
+    const double padding = step * 0.625;
+    std::vector<std::array<Vec, lodCount>> anchors;
+    if (rolling) {
+        anchors.resize(sources.size());
+        for (int lod = 0; lod < top; ++lod) {
+            const double stride = std::ldexp(step, lod);
+            for (std::size_t i = 0; i < sources.size(); ++i) for (int axis = 0; axis < 3; ++axis)
+                anchors[i][lod][axis] = (std::floor(sources[i].center[axis] / stride) + 0.5) * stride;
+        }
+    }
     std::array<std::vector<std::size_t>, lodCount> candidates;
     for (std::size_t i = 0; i < sources.size(); ++i)
         if (sources[i].minimumLod < levels) candidates[top].push_back(i);
     const int fallback = candidates[top].empty() ? top : levels;
     const auto elevation = planet.elevationRange();
-    Layout ideal, layout;
+    std::array<std::vector<Leaf>, lodCount> levelsToBalance;
     visits = 0;
-    const auto select = [&](const auto& self, Key key) -> void {
+    const auto select = [&](const auto& self, Key key, std::size_t index) -> void {
         ++visits;
         const Box box = bounds(key);
         if (key.level && intersectsPlanetShell(key, elevation) && planet.mayContainSurface(box)) {
@@ -271,18 +354,45 @@ Layout adaptivePlanetLayout(const Planet& planet, const std::vector<LodSource>& 
                 const int target = source.centerOnly && finer < levels - 1 ? 0 : finer;
                 if (target < source.minimumLod) continue;
                 const double reach = std::ldexp(radius + padding, target);
-                if (box.expanded(splat(reach)).contains(source.center)) nearer.push_back(i);
+                // Nested anchors let coarse octants stay resident across
+                // fine motion. The padding covers the displacement from the
+                // invoker to each anchor, including fine-level hysteresis.
+                if (box.expanded(splat(reach)).contains(rolling ? anchors[i][target] : source.center))
+                    nearer.push_back(i);
             }
             if (!nearer.empty() || key.level > fallback) {
-                children(key, [&](Key child) { self(self, child); });
+                auto childIndex = split(index);
+                children(key, [&](Key child) { self(self, child, childIndex++); });
                 return;
             }
         }
-        ideal.emplace(key, key.level);
+        levelsToBalance[key.level].push_back({key, index});
     };
-    roots([&](Key key) { select(select, key); }, densityShift);
-    balanceLayout(ideal, layout, {}, true, visits, false);
-    return layout;
+    std::size_t rootIndex = 0;
+    roots([&](Key key) { select(select, key, rootIndex++); }, densityShift);
+
+    // Propagate constraints from fine to coarse. A coarser leaf touching a
+    // fine leaf covers at least one whole neighboring sector on its lattice.
+    // Each split adds work strictly above the level currently being processed.
+    for (int level = 0; level <= top; ++level) {
+        for (const auto leaf : levelsToBalance[level]) {
+            if (firstChild_[leaf.index]) continue;
+            leaves_.emplace(leaf.key, level);
+            if (level + 1 >= top) continue;
+            neighboringSectors(leaf.key, [&](int sector, Key point) {
+                if (sector == 13) return;
+                auto neighbor = locate(point);
+                while (neighbor && neighbor->key.level > level + 1) {
+                    auto index = split(neighbor->index);
+                    children(neighbor->key, [&](Key child) {
+                        levelsToBalance[child.level].push_back({child, index++});
+                        ++visits;
+                    });
+                    neighbor = locate(point);
+                }
+            });
+        }
+    }
 }
 
 Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits, int densityShift, std::uint32_t lod0Cells) {

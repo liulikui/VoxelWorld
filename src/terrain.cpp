@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "terrain_dag.hpp"
 #include "../third_party/marching_cases.hpp"
 
 #include <limits>
@@ -327,9 +328,9 @@ int floorTo(int value, int step) { return value - ((value % step + step) % step)
 
 class BoundarySampler {
 public:
-    BoundarySampler(const Planet& planet, const Layout& layout, std::uint64_t samplingEpoch)
+    BoundarySampler(const Planet& planet, const Layout& layout, std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive)
         : planet_(planet), layout_(layout), finestSpacing_(gridChunkSize(layoutDensityShift(layout)) / fineCells),
-          generation_(samplingEpoch ? samplingEpoch : newTerrainSamplingEpoch()) {}
+          generation_(samplingEpoch ? samplingEpoch : newTerrainSamplingEpoch()), adaptive_(adaptive) {}
 
     float value(Key grid, int level) {
         // Neighboring fine face samples interpolate the same coarse lattice
@@ -342,8 +343,11 @@ public:
         const Vec world = asVec(grid) * finestSpacing_;
         for (int i = 0; i < 8; ++i) {
             const Vec probe = world + Vec{(i & 1) ? 1e-4 : -1e-4, (i & 2) ? 1e-4 : -1e-4, (i & 4) ? 1e-4 : -1e-4};
-            const auto neighbor = leafAt(layout_, probe);
-            if (neighbor) coarsest = std::max(coarsest, layout_.at(*neighbor));
+            if (adaptive_) {
+                if (const auto neighbor = adaptive_->leafAt(probe)) coarsest = std::max(coarsest, neighbor->level);
+            } else if (const auto neighbor = leafAt(layout_, probe)) {
+                coarsest = std::max(coarsest, layout_.at(*neighbor));
+            }
         }
         const float result = interpolate(grid, coarsest);
         entry = {grid, level, result, generation_};
@@ -376,6 +380,7 @@ private:
     const Layout& layout_;
     double finestSpacing_;
     std::uint64_t generation_;
+    const AdaptiveLayout* adaptive_;
 };
 
 thread_local BoundarySampler::Cache BoundarySampler::cache_{};
@@ -395,22 +400,26 @@ int boundaryLod(const Chunk& chunk, int x, int y, int z) {
     return lod;
 }
 
-bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,
-                    int subdivisions, double& closest) {
-    const double distance = sign * planet.sdf(center);
-    if (distance <= margin) return false;
+double sdfVariation(Vec center, double radius) {
     // All presets have a relief-gradient bound below 12 m/m on the reference
     // sphere (Classic's maximum bowl/rim slopes and three waves total < 6).
     // Along a segment inside this box,
     // normalization can amplify that bound by at most R / minRadius.
     const double minimumRadius = length(center) - radius;
-    if (minimumRadius <= 0) return false;
-    const double variation = radius * (1 + 12 * planetRadius / minimumRadius) + 0.01;
+    if (minimumRadius <= 0) return std::numeric_limits<double>::infinity();
+    return radius * (1 + 12 * planetRadius / minimumRadius) + 0.01;
+}
+
+bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,
+                    int subdivisions, double& closest) {
+    const double distance = sign * planet.sdf(center);
+    if (distance <= margin) return false;
+    const double variation = sdfVariation(center, radius);
     if (distance - variation > margin) {
         closest = std::min(closest, distance - variation);
         return true;
     }
-    if (!subdivisions) return false;
+    if (!subdivisions || !std::isfinite(variation)) return false;
     constexpr double inverseSqrt3 = 0.5773502691896258;
     const double offset = radius * (0.5 * inverseSqrt3);
     for (int child = 0; child < 8; ++child) {
@@ -605,9 +614,8 @@ void stitchFaces(Chunk& chunk, BoundarySampler& boundary, const Layout& layout) 
     removeDegenerateTriangles(chunk);
 }
 
-}  // namespace
-
-void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
+template<class ReadCell, class ResolveCell>
+void meshChunkFrom(Chunk& chunk, bool indexField, const Chunk* previous, ReadCell readCell, ResolveCell resolveCell) {
     // The table uses VTK's corner order and swaps the final two vertical edges.
     constexpr int corner[8] = {0, 1, 3, 2, 4, 5, 7, 6};
     static_assert(fineCells <= 32);
@@ -649,7 +657,7 @@ void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
             }
             if (interior && x + 1 == chunk.cells && chunk.mesh.size() > interiorFirst)
                 chunk.interiorMesh.push_back({rowIndex, std::uint32_t(interiorFirst), std::uint32_t(chunk.mesh.size() - interiorFirst)});
-            const Cell cell = chunk.cell({x, y, z});
+            Cell cell = readCell(x, y, z);
             int mask = 0;
             for (int i = 0; i < 8; ++i) if (cell.values[corner[i]] < 0) mask |= 1 << i;
             if (row) {
@@ -666,25 +674,106 @@ void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
                 } else chunk.surfaceBounds = active;
             }
             if (mask == 0 || mask == 255) continue;
+            resolveCell(cell, x, y, z);
             if (!chunk.mesh.capacity()) chunk.mesh.reserve(std::size_t(2) * chunk.cells * chunk.cells);
             triangulateCell(cell, mask, [&](const Triangle& triangle) { chunk.mesh.push_back(triangle); });
         }
     }
 }
 
+}  // namespace
+
+void meshChunk(Chunk& chunk, bool indexField, const Chunk* previous) {
+    meshChunkFrom(chunk, indexField, previous, [&](int x, int y, int z) { return chunk.cell({x, y, z}); },
+                  [](Cell&, int, int, int) {});
+}
+
+namespace {
+std::size_t sampleIndex(int count, int x, int y, int z) {
+    return (std::size_t(z) * count + y) * count + x;
+}
+
+std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::vector<float>& samples) {
+    const int count = chunk.cells + 1;
+    std::size_t deferred = 0;
+    const auto visit = [&](const auto& self, int x, int y, int z, int span) -> void {
+        const double half = span * 0.5;
+        const Vec center = chunk.box.lo + Vec{x + half, y + half, z + half} * chunk.spacing;
+        const float value = planet.sdf(center);
+        const double radius = std::sqrt(3.0) * half * chunk.spacing;
+        if (std::abs(value) > sdfVariation(center, radius)) {
+            const auto sign = std::copysign(std::numeric_limits<float>::infinity(), value);
+            for (int pz = z; pz <= z + span; ++pz) for (int py = y; py <= y + span; ++py) {
+                auto i = sampleIndex(count, x, py, pz);
+                for (int px = x; px <= x + span; ++px, ++i) if (std::isnan(samples[i])) {
+                    samples[i] = sign;
+                    ++deferred;
+                }
+            }
+            return;
+        }
+        if (span <= 2) return;
+        const int child = span / 2;
+        for (int i = 0; i < 8; ++i)
+            self(self, x + (i & 1) * child, y + ((i >> 1) & 1) * child, z + (i >> 2) * child, child);
+    };
+    visit(visit, 0, 0, 0, chunk.cells);
+    return deferred;
+}
+
+std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, std::vector<float>& samples,
+                                   std::size_t& deferred, bool deferInactive) {
+    const int count = chunk.cells + 1;
+    const int stride = 1 << chunk.lod;
+    const Vec center = chunk.box.center();
+    const Key origin{chunk.key.x * fineCells, chunk.key.y * fineCells, chunk.key.z * fineCells};
+    std::size_t reused = 0;
+    dag.trace(center, center, chunk.box.hi - center, [&](Key prior, const Storage& field) {
+        // Uniform leaves may contain a conservative distance. Only use exact
+        // samples, and stay inside both bricks to exclude interpolated seams.
+        if (!isSampledDagField(field)) return;
+        const Key priorOrigin{prior.x * fineCells, prior.y * fineCells, prior.z * fineCells};
+        const int priorStride = 1 << prior.level;
+        const int step = std::max(stride, priorStride);
+        Key lo, hi;
+        for (int axis = 0; axis < 3; ++axis) {
+            const int first = std::max(origin[axis] + stride, priorOrigin[axis] + priorStride);
+            lo[axis] = floorTo(first + step - 1, step);
+            hi[axis] = std::min(origin[axis] + (chunk.cells - 1) * stride,
+                                priorOrigin[axis] + (fineCells - 1) * priorStride);
+            if (lo[axis] > hi[axis]) return;
+        }
+        for (int z = lo.z; z <= hi.z; z += step) for (int y = lo.y; y <= hi.y; y += step) {
+            const auto row = (std::size_t((z - origin.z) / stride) * count + (y - origin.y) / stride) * count;
+            for (int x = lo.x; x <= hi.x; x += step) {
+                const auto value = field.cachedSample(
+                    (x - priorOrigin.x) / priorStride, (y - priorOrigin.y) / priorStride, (z - priorOrigin.z) / priorStride);
+                if (std::isinf(value)) {
+                    if (!deferInactive) continue;
+                    ++deferred;
+                }
+                samples[row + (x - origin.x) / stride] = value;
+                ++reused;
+            }
+        }
+    });
+    return reused;
+}
+} // namespace
+
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
-                                  Method method, bool morton, BuildStats& stats, const Chunk* previous, std::uint64_t samplingEpoch) {
+                                  Method method, bool morton, BuildStats& stats, const Chunk* previous,
+                                  std::uint64_t samplingEpoch, const AdaptiveLayout* adaptive, const TerrainDag* previousDag) {
     const int lod = layout.at(key);
     const int cells = chunkCells(key, lod);
     const int count = cells + 1;
     const auto box = bounds(key);
     const bool shell = intersectsPlanetShell(key, planet.elevationRange());
-    auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells,
-                                               shell ? neighborhood(layout, key) : std::array<int, 27>{}, {}, {}, {}, {}});
+    auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells, {}, {}, {}, {}, {}});
     auto start = Clock::now();
-    const auto storeUniform = [&](float value) {
+    const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
-            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo);
+            chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred);
             const auto solidMask = value < 0 ? std::uint32_t((std::uint64_t(1) << cells) - 1) : 0;
             chunk->rows.assign(1, CellRow{0, solidMask});
         }
@@ -695,8 +784,9 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
         storeUniform(length(box.center()) < planetRadius ? -background : background);
         return chunk;
     }
+    chunk->neighborhood = adaptive ? adaptive->neighborhood(key) : neighborhood(layout, key);
     const int stride = 1 << lod;
-    BoundarySampler boundary(planet, layout, samplingEpoch);
+    BoundarySampler boundary(planet, layout, samplingEpoch, adaptive);
     const bool hasCoarserEdge = *std::max_element(chunk->neighborhood.begin(), chunk->neighborhood.end()) > lod;
     const auto sampleBoundary = [&](int x, int y, int z, int coarsest) {
         const Key grid{key.x * fineCells + x * stride, key.y * fineCells + y * stride,
@@ -736,23 +826,54 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     }
     // Only immutable, full fields may supply old samples. OpenVDB's live
     // accessor caches traversal state and is used by collision on the main thread.
-    const int priorStride = previous && previous->key == key && previous->field && previous->surfaceBounds && method != Method::Vdb
-                         ? 1 << previous->lod : 0;
-    std::vector<float> samples;
-    samples.reserve(std::size_t(count) * count * count);
+    const bool narrowBand = adaptive && planet.preset() == TerrainPreset::Mars;
+    const bool hasPriorField = previous && previous->key == key && previous->field &&
+        (previous->surfaceBounds || (narrowBand && isSampledDagField(*previous->field)));
+    const int priorStride = hasPriorField && method != Method::Vdb ? 1 << previous->lod : 0;
+    const auto sampleCount = std::size_t(count) * count * count;
+    const bool tryLodReuse = previousDag && !previous;
+    std::vector<float> samples(sampleCount, tryLodReuse || narrowBand ? std::numeric_limits<float>::quiet_NaN() : 0);
+    std::size_t deferred = 0;
+    const auto reusedLodSamples = tryLodReuse ? reuseInteriorDagSamples(*previousDag, *chunk, samples, deferred, narrowBand) : 0;
+    stats.reusedLodSamples += reusedLodSamples;
+    const bool reuseCertifiedInterior = narrowBand && priorStride == stride;
+    if (narrowBand && !reuseCertifiedInterior) deferred += deferInactiveSamples(planet, *chunk, samples);
+    const bool hasPrefilledSamples = reusedLodSamples || deferred;
+    const auto exactSample = [&](int x, int y, int z) {
+        return planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing);
+    };
+    auto destination = samples.begin();
     for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) {
-        for (int x = 0; x < count; ++x) {
+        for (int x = 0; x < count; ++x, ++destination) {
             const bool onBoundary = x == 0 || y == 0 || z == 0 || x == cells || y == cells || z == cells;
+            const bool prefilled = hasPrefilledSamples && !std::isnan(*destination);
+            if (prefilled && !(onBoundary && hasCoarserEdge)) continue;
             const int coarsest = onBoundary && hasCoarserEdge ? boundaryLod(*chunk, x, y, z) : lod;
-            if (coarsest != lod) samples.push_back(sampleBoundary(x, y, z, coarsest));
-            else if (!onBoundary && priorStride && ((x * stride | y * stride | z * stride) & (priorStride - 1)) == 0)
-                samples.push_back(previous->field->get(x * stride / priorStride, y * stride / priorStride, z * stride / priorStride));
-            else samples.push_back(planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing));
+            if (coarsest != lod) {
+                // A coarse seam can cross the zero set even if the analytic
+                // sample is signed. Its interpolated value must be stored.
+                if (prefilled && std::isinf(*destination)) --deferred;
+                *destination = sampleBoundary(x, y, z, coarsest);
+            } else if (prefilled) continue;
+            else if (!onBoundary && priorStride && ((x * stride | y * stride | z * stride) & (priorStride - 1)) == 0) {
+                const float cached = previous->field->cachedSample(x * stride / priorStride, y * stride / priorStride, z * stride / priorStride);
+                if (std::isinf(cached)) {
+                    if (narrowBand) ++deferred;
+                    else { *destination = exactSample(x, y, z); continue; }
+                }
+                *destination = cached;
+            } else *destination = exactSample(x, y, z);
         }
     }
     stats.sampleMs += milliseconds(start);
     start = Clock::now();
-    {
+    if (deferred == sampleCount &&
+        std::all_of(samples.begin(), samples.end(), [&](float value) { return value == samples.front(); })) {
+        storeUniform(samples.front(), &planet);
+        stats.deferredSamples += deferred;
+        return chunk;
+    }
+    if (!deferred) {
         // Test the final samples, including the coarser boundary interpolation.
         // Trilinear cells cannot cross zero when all corners are on one side.
         // Keep signed distances in the band used by contact and seam queries.
@@ -762,11 +883,35 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             return chunk;
         }
     }
-    chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo);
+    if (method != Method::Dag) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo);
     stats.storageMs += milliseconds(start);
     start = Clock::now();
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
-    meshChunk(*chunk, method != Method::Mesh, reuseInterior ? previous : nullptr);
+    const Chunk* previousMesh = reuseInterior ? previous : nullptr;
+    if (method == Method::Dag) {
+        // Marching Cubes scans the whole brick. The exact samples already in
+        // this batch's scratch buffer avoid an octree lookup for every corner.
+        meshChunkFrom(*chunk, true, previousMesh, [&](int x, int y, int z) {
+            const auto first = sampleIndex(count, x, y, z);
+            const auto nextZ = first + std::size_t(count) * count;
+            return Cell{box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing, chunk->spacing,
+                        {samples[first], samples[first + 1], samples[first + count], samples[first + count + 1],
+                         samples[nextZ], samples[nextZ + 1], samples[nextZ + count], samples[nextZ + count + 1]}};
+        }, [&](Cell& cell, int x, int y, int z) {
+            if (!deferred) return;
+            for (int i = 0; i < 8; ++i) if (std::isinf(cell.values[i])) {
+                const int sx = x + (i & 1), sy = y + ((i >> 1) & 1), sz = z + (i >> 2);
+                cell.values[i] = samples[sampleIndex(count, sx, sy, sz)] = exactSample(sx, sy, sz);
+                --deferred;
+            }
+        });
+        if (narrowBand && !chunk->surfaceBounds) {
+            // A connected brick with no active cells has one sign throughout.
+            // Keep its exact-access DAG but share the identical row masks.
+            chunk->rows.resize(1);
+            chunk->rows.shrink_to_fit();
+        }
+    } else meshChunk(*chunk, method != Method::Mesh, previousMesh);
     if (reuseInterior) for (const auto& span : previous->interiorMesh) stats.reusedTriangles += span.count;
     if (hasCoarserEdge) stitchFaces(*chunk, boundary, layout);
     // Published meshes are immutable. Do not retain vector growth capacity
@@ -774,6 +919,12 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     chunk->mesh.shrink_to_fit();
     chunk->interiorMesh.shrink_to_fit();
     stats.meshMs += milliseconds(start);
+    if (method == Method::Dag) {
+        start = Clock::now();
+        chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr);
+        stats.storageMs += milliseconds(start);
+    }
+    stats.deferredSamples += deferred;
     if (method == Method::Mesh) chunk->field.reset();
     ++stats.built;
     return chunk;

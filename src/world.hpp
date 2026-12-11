@@ -119,7 +119,8 @@ private:
     StreamingState streamingPlan(ClipmapForecast& forecast, std::size_t invokerCount,
                                  bool global, int densityShift, std::uint32_t cells) const;
     void planUpdate(Batch& batch, const Layout& layout, std::set<Key> changed, bool global, bool replace);
-    void build(Batch& batch, const Layout& layout);
+    void planAdaptiveUpdate(Batch& batch, const AdaptiveLayout& adaptive, bool replace);
+    void build(Batch& batch, const Layout& layout, const AdaptiveLayout* adaptive);
     WorldStats publish(Batch batch);
     const Planet& planet_;
     Method method_;
@@ -139,6 +140,7 @@ private:
     bool clipmapEnabled_{true}, publishedClipmapEnabled_{true};
     std::optional<Clipmap> clipmap_;
     std::vector<LodSource> dagSources_;
+    bool dagRolling_{};
     std::unique_ptr<TerrainDag> dag_;
     std::vector<ClipmapWindow> publishedWindows_;
     TerrainPreparation prepareTerrain_;

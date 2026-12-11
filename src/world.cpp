@@ -361,44 +361,47 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         auto plannedForecast = forecast;
         batch.streaming = streamingPlan(plannedForecast, invokerCount, global || !clipmapEnabled, densityShift, lod0Cells);
         const bool replace = clipmapEnabled != publishedClipmapEnabled_ && !chunks.empty();
-        Layout adaptive;
-        const Layout* layout = &adaptive;
-        std::set<Key> changed;
+        std::optional<AdaptiveLayout> adaptive;
+        const Layout* layout;
         std::vector<LodSource> nextSources;
         if (clipmapEnabled) {
             if (!clipmap_) clipmap_.emplace(densityShift, planet_.elevationRange(), &planet_);
             clipmap_->setDensityShift(densityShift);
             const auto revision = clipmap_->windowRevision();
-            changed = clipmap_->update(sources, global, batch.stats.windowVisits, lod0Cells, rolling, plannedForecast);
+            auto changed = clipmap_->update(sources, global, batch.stats.windowVisits, lod0Cells, rolling, plannedForecast);
             batch.stats.windowsChanged = clipmap_->windowRevision() != revision || recoverPlan_ || replace;
             layout = &clipmap_->layout();
+            planUpdate(batch, *layout, std::move(changed), global, replace);
         } else {
             const double radius = lodSideLength(lod0Cells, densityShift) / 2;
             const double step = std::min(radius / 2, gridChunkSize(densityShift));
+            const bool sameSettings = dag_ && !recoverPlan_ && densityShift == publishedDensityShift_ &&
+                lod0Cells == publishedLod0Cells_ && dagRolling_ == rolling;
             nextSources.reserve(sources.size());
             for (std::size_t i = 0; i < sources.size(); ++i) {
                 Vec center = sources[i];
-                for (int axis = 0; axis < 3; ++axis)
-                    center[axis] = (std::floor(center[axis] / step) + 0.5) * step;
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (rolling && sameSettings && i < dagSources_.size() &&
+                        std::abs(center[axis] - dagSources_[i].center[axis]) <= step * 0.625)
+                        center[axis] = dagSources_[i].center[axis];
+                    else center[axis] = (std::floor(center[axis] / step) + 0.5) * step;
+                }
                 nextSources.push_back({center, i < plannedForecast.minimumLod.size() ? plannedForecast.minimumLod[i] : 0,
                                       i < plannedForecast.centerOnly.size() && plannedForecast.centerOnly[i]});
             }
-            if (dag_ && !recoverPlan_ && densityShift == publishedDensityShift_ && lod0Cells == publishedLod0Cells_ &&
-                dagSources_ == nextSources) {
+            if (sameSettings && dagSources_ == nextSources) {
                 const auto preparation = Clock::now();
                 batch.stats.selectMs = milliseconds(batch.start);
                 if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
                 batch.stats.prepareMs = milliseconds(preparation);
                 return batch;
             }
-            adaptive = adaptivePlanetLayout(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits);
-            for (const auto& [key, chunk] : chunks) if (adaptive.find(key) == adaptive.end()) changed.insert(key);
-            for (const auto& [key, lod] : adaptive) if (chunks.find(key) == chunks.end()) changed.insert(key);
-            batch.stats.windowsChanged = !changed.empty() || !dag_;
+            adaptive.emplace(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits, rolling);
+            layout = &adaptive->leaves();
+            planAdaptiveUpdate(batch, *adaptive, replace);
         }
-        planUpdate(batch, *layout, std::move(changed), global || !clipmapEnabled, replace);
         const auto construction = Clock::now();
-        build(batch, *layout);
+        build(batch, *layout, adaptive ? &*adaptive : nullptr);
         batch.stats.buildMs = milliseconds(construction);
         if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
             const auto indexing = Clock::now();
@@ -412,6 +415,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         batch.stats.prepareMs = milliseconds(preparation);
         if (!clipmapEnabled) {
             dagSources_ = std::move(nextSources);
+            dagRolling_ = rolling;
             clipmap_.reset();
         } else dagSources_ = std::vector<LodSource>{};
         recoverPlan_ = false;
@@ -507,7 +511,34 @@ void World::planUpdate(Batch& batch, const Layout& layout, std::set<Key> changed
     batch.stats.selectMs = milliseconds(batch.start);
 }
 
-void World::build(Batch& batch, const Layout& layout) {
+void World::planAdaptiveUpdate(Batch& batch, const AdaptiveLayout& adaptive, bool replace) {
+    auto previous = chunks.begin();
+    for (const auto& [key, lod] : adaptive.leaves()) {
+        while (previous != chunks.end() && previous->first < key) {
+            batch.remove.push_back(previous++->first);
+            ++batch.stats.changedOwners;
+        }
+        if (previous == chunks.end() || key < previous->first) {
+            batch.build.push_back(key);
+            ++batch.stats.changedOwners;
+            continue;
+        }
+        if (replace || (intersectsPlanetShell(key, planet_.elevationRange()) &&
+                        previous->second->neighborhood != adaptive.neighborhood(key))) {
+            batch.build.push_back(key);
+            batch.remove.push_back(key);
+        }
+        ++previous;
+    }
+    while (previous != chunks.end()) {
+        batch.remove.push_back(previous++->first);
+        ++batch.stats.changedOwners;
+    }
+    batch.stats.windowsChanged = batch.stats.changedOwners != 0 || !dag_;
+    batch.stats.selectMs = milliseconds(batch.start);
+}
+
+void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adaptive) {
     if (batch.build.empty()) return;
     struct BuiltChunk { std::unique_ptr<Chunk> chunk; BuildStats stats; Physics::Terrain collider; };
     std::vector<BuiltChunk> built(batch.build.size());
@@ -516,6 +547,7 @@ void World::build(Batch& batch, const Layout& layout) {
     // across a different layout, density or planet generation.
     const auto samplingEpoch = newTerrainSamplingEpoch();
     const Method previousMethod = publishedClipmapEnabled_ ? method_ : Method::Dag;
+    const auto* previousDag = adaptive && batch.densityShift == publishedDensityShift_ ? dag_.get() : nullptr;
     const int workers = std::clamp(tbb::info::default_concurrency() * 3 / 4, 1, 16);
     tbb::task_arena arena(workers);
     arena.execute([&] {
@@ -524,7 +556,8 @@ void World::build(Batch& batch, const Layout& layout) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
-                                            previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(), samplingEpoch);
+                                            previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
+                                            samplingEpoch, adaptive, previousDag);
                 built[i].chunk->indexMesh();
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
@@ -537,6 +570,8 @@ void World::build(Batch& batch, const Layout& layout) {
         batch.stats.build.meshMs += item.stats.meshMs;
         batch.stats.build.built += item.stats.built;
         batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
+        batch.stats.build.reusedLodSamples += item.stats.reusedLodSamples;
+        batch.stats.build.deferredSamples += item.stats.deferredSamples;
         chunk->fieldBytes = fieldSize(*chunk, batch.clipmapEnabled);
         batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->meshMemoryBytes()
                                  + Physics::preparedTerrainBytes(item.collider);

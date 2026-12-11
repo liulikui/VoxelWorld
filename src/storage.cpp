@@ -85,24 +85,39 @@ std::uint32_t floatBits(float value) {
     return bits;
 }
 
-std::size_t appendHash(std::size_t hash, std::uint32_t word) {
-    return (hash ^ word) * std::size_t(0x100000001b3ULL);
+std::uint64_t appendHash(std::uint64_t hash, std::uint32_t word) {
+    return (hash ^ word) * 0x100000001b3ULL;
 }
-
-struct ChildrenHash {
-    std::size_t operator()(const Children& children) const {
-        std::size_t h = 0xcbf29ce484222325ULL;
-        for (NodeId child : children) h = appendHash(h, child);
-        return h;
-    }
-};
 
 class HashDag final : public Storage {
 public:
-    HashDag(int count, const std::vector<float>& values) {
+    HashDag(int count, const std::vector<float>& values, const Planet* deferred, Vec origin, double spacing)
+        : deferred_(deferred), origin_(origin), spacing_(spacing) {
         while (size_ < count) size_ *= 2;
+        if (deferred && values.size() == 1) {
+            uniform_.push_back(floatBits(values.front()));
+            root_ = uniformTag;
+            hash_ = appendHash(hash_, uniform_.front());
+            return;
+        }
         std::unordered_map<std::uint32_t, NodeId> uniformIds;
-        std::unordered_map<Children, NodeId, ChildrenHash> branches, tiles;
+        // Node IDs index the packed output vectors. Use them directly in a
+        // reusable open-addressed table to avoid allocating a hash node per tile.
+        struct Slot { NodeId idPlusOne; std::uint32_t hash; };
+        static thread_local std::vector<Slot> table;
+        std::size_t maxNodes = 0;
+        for (int edge = 2; edge <= size_; edge *= 2) {
+            const std::size_t width = (count + edge - 1) / edge;
+            maxNodes += width * width * width;
+        }
+        const auto tileWidth = std::size_t(count + 1) / 2;
+        const auto maxTiles = count > 1 ? tileWidth * tileWidth * tileWidth : 0;
+        tiles_.reserve(maxTiles);
+        branches_.reserve(maxNodes - maxTiles);
+        std::size_t slots = 1;
+        while (slots < 2 * maxNodes) slots *= 2;
+        table.assign(slots, {});
+        const auto tableMask = slots - 1;
         const auto uniform = [&](std::uint32_t bits) {
             const auto [it, inserted] = uniformIds.try_emplace(bits, uniformTag | NodeId(uniform_.size()));
             if (inserted) {
@@ -111,13 +126,22 @@ public:
             }
             return it->second;
         };
-        const auto intern = [&](auto& ids, auto& nodes, const Children& words, NodeId tag) {
-            const auto [it, inserted] = ids.try_emplace(words, tag | NodeId(nodes.size()));
-            if (inserted) {
-                nodes.push_back(words);
-                for (const auto word : words) hash_ = appendHash(hash_, word);
+        const auto intern = [&](std::vector<Children>& nodes, const Children& words, NodeId tag) {
+            std::uint64_t hash = 0xcbf29ce484222325ULL ^ tag;
+            for (const auto word : words) hash = appendHash(hash, word);
+            const auto fingerprint = std::uint32_t(hash ^ (hash >> 32));
+            std::size_t index = fingerprint & tableMask;
+            while (table[index].idPlusOne) {
+                const NodeId id = table[index].idPlusOne - 1;
+                if (table[index].hash == fingerprint && (id & tileTag) == tag && nodes[id & ~tags] == words)
+                    return id;
+                index = (index + 1) & tableMask;
             }
-            return it->second;
+            const NodeId id = tag | NodeId(nodes.size());
+            table[index] = {id + 1, fingerprint};
+            nodes.push_back(words);
+            hash_ = appendHash(appendHash(hash_, fingerprint), tag);
+            return id;
         };
         const auto backgroundBits = floatBits(background);
         const NodeId outside = uniform(backgroundBits);
@@ -129,20 +153,29 @@ public:
             if (size == 2) {
                 // Retain exact bits in an aligned 2^3 sample tile. Common tiles
                 // share an ID without interning each individual float.
-                for (int i = 0; i < 8; ++i) {
-                    const int sx = x + (i & 1), sy = y + ((i >> 1) & 1), sz = z + (i >> 2);
-                    words[i] = sx < count && sy < count && sz < count
-                        ? floatBits(values[linear(count, sx, sy, sz)]) : backgroundBits;
+                if (x + 1 < count && y + 1 < count && z + 1 < count) {
+                    const auto first = linear(count, x, y, z);
+                    const auto nextZ = first + std::size_t(count) * count;
+                    words = {floatBits(values[first]), floatBits(values[first + 1]),
+                             floatBits(values[first + count]), floatBits(values[first + count + 1]),
+                             floatBits(values[nextZ]), floatBits(values[nextZ + 1]),
+                             floatBits(values[nextZ + count]), floatBits(values[nextZ + count + 1])};
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        const int sx = x + (i & 1), sy = y + ((i >> 1) & 1), sz = z + (i >> 2);
+                        words[i] = sx < count && sy < count && sz < count
+                            ? floatBits(values[linear(count, sx, sy, sz)]) : backgroundBits;
+                    }
                 }
                 if (identical(words)) return uniform(words[0]);
-                return intern(tiles, tiles_, words, tileTag);
+                return intern(tiles_, words, tileTag);
             }
             for (int i = 0; i < 8; ++i) {
                 words[i] = self(self, x + (i & 1) * half, y + ((i >> 1) & 1) * half,
                                 z + (i >> 2) * half, half);
             }
             if ((words[0] & uniformTag) && identical(words)) return words[0];
-            return intern(branches, branches_, words, 0);
+            return intern(branches_, words, 0);
         };
         root_ = build(build, 0, 0, 0, size_);
         hash_ = appendHash(appendHash(hash_, root_), size_);
@@ -151,7 +184,12 @@ public:
         uniform_.shrink_to_fit();
     }
 
-    float get(int x, int y, int z) const override { return sample(root_, size_ / 2, {x, y, z}); }
+    float cachedSample(int x, int y, int z) const override { return sample(root_, size_ / 2, {x, y, z}); }
+
+    float get(int x, int y, int z) const override {
+        const float value = cachedSample(x, y, z);
+        return exactSample(value, {x, y, z});
+    }
 
     std::array<float, 8> corners(Key p) const override {
         const int differing = (p.x ^ (p.x + 1)) | (p.y ^ (p.y + 1)) | (p.z ^ (p.z + 1));
@@ -169,6 +207,8 @@ public:
                 result[i] = sample(node, bit, {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)});
             }
         }
+        if (deferred_) for (int i = 0; i < 8; ++i)
+            result[i] = exactSample(result[i], {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)});
         return result;
     }
 
@@ -176,13 +216,25 @@ public:
         return sizeof(*this) + (branches_.capacity() + tiles_.capacity()) * sizeof(Children)
             + uniform_.capacity() * sizeof(std::uint32_t);
     }
-    std::size_t hash() const { return hash_; }
+    std::size_t hash() const {
+        if (!deferred_) return static_cast<std::size_t>(hash_);
+        const std::hash<double> coordinateHash;
+        return static_cast<std::size_t>(hash_ + coordinateHash(origin_.x) +
+            31 * coordinateHash(origin_.y) + 997 * coordinateHash(origin_.z) + coordinateHash(spacing_));
+    }
     bool equals(const HashDag& other) const {
+        if (deferred_ != other.deferred_ || (deferred_ && (origin_.x != other.origin_.x || origin_.y != other.origin_.y ||
+                                                          origin_.z != other.origin_.z || spacing_ != other.spacing_)))
+            return false;
         return root_ == other.root_ && size_ == other.size_ && branches_ == other.branches_ &&
             tiles_ == other.tiles_ && uniform_ == other.uniform_;
     }
 
 private:
+    float exactSample(float value, Key p) const {
+        return deferred_ && std::isinf(value) ? deferred_->sdf(origin_ + asVec(p) * spacing_) : value;
+    }
+
     static bool identical(const Children& words) {
         return std::all_of(words.begin() + 1, words.end(), [&](auto word) { return word == words[0]; });
     }
@@ -205,7 +257,10 @@ private:
     static constexpr NodeId tags = uniformTag | tileTag;
     std::vector<Children> branches_, tiles_;
     std::vector<std::uint32_t> uniform_;
-    std::size_t hash_{0xcbf29ce484222325ULL};
+    const Planet* deferred_;
+    Vec origin_;
+    double spacing_;
+    std::uint64_t hash_{0xcbf29ce484222325ULL};
     NodeId root_{};
     int size_{1};
 };
@@ -272,14 +327,16 @@ bool sameDagField(const Storage& a, const Storage& b) {
     return other && dynamic_cast<const HashDag&>(a).equals(*other);
 }
 
+bool isSampledDagField(const Storage& field) { return dynamic_cast<const HashDag*>(&field) != nullptr; }
+
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin) {
-    if (!values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
+                                     bool morton, double spacing, Vec origin, const Planet* deferred) {
+    if (!deferred && !values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
         case Method::Mesh: return std::make_unique<Dense>(count, values, false);
         case Method::Grid: return std::make_unique<Dense>(count, values, morton);
-        case Method::Dag: return std::make_unique<HashDag>(count, values);
+        case Method::Dag: return std::make_unique<HashDag>(count, values, deferred, origin, spacing);
         case Method::Vdb: {
             static const bool initialized = [] { openvdb::initialize(); return true; }();
             (void)initialized;

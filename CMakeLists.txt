@@ -217,3 +217,12 @@ if(WIN32)
     add_test(NAME voxel_gpu_precision COMMAND voxel_gpu_precision)
     add_test(NAME voxel_material_atlas COMMAND voxel_material_atlas)
 endif()
+
+if(MSVC AND NOT VOXEL_ENABLE_ASAN)
+    # Terrain workers allocate field and mesh buffers concurrently. The
+    # segment heap avoids long waits in the legacy heap at high residency.
+    foreach(target voxel_world voxel_invoker_streaming VoxelWorldViewer)
+        target_link_options(${target} PRIVATE /MANIFEST:EMBED
+            "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/src/windows_heap.manifest")
+    endforeach()
+endif()

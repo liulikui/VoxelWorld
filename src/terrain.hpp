@@ -169,13 +169,16 @@ class Storage {
 public:
     virtual ~Storage() = default;
     virtual float get(int x, int y, int z) const = 0;
+    // A signed infinity denotes a certified sign with no cached exact sample.
+    virtual float cachedSample(int x, int y, int z) const { return get(x, y, z); }
     virtual std::array<float, 8> corners(Key index) const;
     virtual std::size_t bytes() const = 0;
 };
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin);
+                                     bool morton, double spacing, Vec origin, const Planet* deferred = nullptr);
 std::size_t dagFieldHash(const Storage& field);
 bool sameDagField(const Storage& a, const Storage& b);
+bool isSampledDagField(const Storage& field);
 
 struct Cell {
     Vec origin;
@@ -245,6 +248,8 @@ struct BuildStats {
     double sampleMs{}, storageMs{}, meshMs{};
     int built{}, removed{};
     std::size_t reusedTriangles{};
+    std::size_t reusedLodSamples{};
+    std::size_t deferredSamples{};
 };
 
 using Layout = std::map<Key, int>;
@@ -270,18 +275,34 @@ Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits = null
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
                                  TerrainElevationRange range = elevationRange(TerrainPreset::Classic), const Planet* planet = nullptr);
-Layout adaptivePlanetLayout(const Planet& planet, const std::vector<LodSource>& sources,
-                            int densityShift, std::uint32_t lod0Cells, std::size_t& visits);
+class AdaptiveLayout {
+public:
+    AdaptiveLayout(const Planet& planet, const std::vector<LodSource>& sources,
+                   int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling = false);
+    const Layout& leaves() const { return leaves_; }
+    std::optional<Key> leafAt(Vec point) const;
+    std::array<int, 27> neighborhood(Key key) const;
+private:
+    struct Leaf { Key key; std::size_t index; };
+    std::optional<Leaf> locate(Key point) const;
+    std::size_t split(std::size_t index);
+    int densityShift_;
+    int rootLevel_;
+    std::vector<std::size_t> firstChild_;
+    Layout leaves_;
+};
 std::optional<Key> leafAt(const Layout& layout, Vec point);
 std::vector<Key> intersectingLeaves(const Layout& layout, Box box);
 Layout selectChunks(const std::vector<Vec>& invokers, bool global, int densityShift = 0);
 std::array<int, 27> neighborhood(const Layout& layout, Key key);
 std::uint64_t newTerrainSamplingEpoch();
+class TerrainDag;
 // A nonzero epoch may only be shared with the same immutable planet, layout
 // and density. Zero gives an isolated cache generation for standalone builds.
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
-                                  std::uint64_t samplingEpoch = 0);
+                                  std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
+                                  const TerrainDag* previousDag = nullptr);
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel
