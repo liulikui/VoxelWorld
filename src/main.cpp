@@ -35,7 +35,8 @@ struct Options {
     TerrainPreset terrain{TerrainPreset::Classic};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
     std::optional<bool> clipmap;
-    bool compareTerrain{};
+    std::optional<double> castSpan;
+    bool compareTerrain{}, compareMesh{}, residentCasts{};
     fs::path output{"results"};
 };
 
@@ -45,6 +46,9 @@ void help() {
               << "  [--morton] [--global] [--obj] [--out DIRECTORY] [--capsule-stress]\n"
               << "  [--self-test] [--self-test-global] (full-planet integration tests)\n"
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
+              << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
+              << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
+              << "  [--cast-span M] (near-cast workload scale in meters; defaults to the LOD0 side)\n"
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
@@ -97,6 +101,12 @@ Options options(int argc, char** argv) {
         else if (arg == "--morton") opts.morton = true;
         else if (arg == "--global") opts.global = true;
         else if (arg == "--compare-terrain") opts.compareTerrain = true;
+        else if (arg == "--compare-casts") { opts.compareTerrain = true; opts.compareMesh = true; }
+        else if (arg == "--resident-casts") { opts.residentCasts = true; opts.global = true; }
+        else if (arg == "--cast-span") {
+            opts.castSpan = parseInvokerNumber(next());
+            if (*opts.castSpan <= 0) throw std::invalid_argument("--cast-span requires a positive size in meters");
+        }
         else if (arg == "--clipmap") {
             const auto mode = next();
             if (mode != "on" && mode != "off") throw std::invalid_argument("--clipmap requires on or off");
@@ -113,8 +123,9 @@ Options options(int argc, char** argv) {
     }
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
     if (opts.compareTerrain) {
-        if (opts.clipmap.has_value()) throw std::invalid_argument("--compare-terrain selects both clipmap modes");
+        if (opts.clipmap.has_value()) throw std::invalid_argument("Comparison modes select their own clipmap settings");
         opts.methods = {Method::Grid, Method::Dag};
+        if (opts.compareMesh) opts.methods.insert(opts.methods.begin(), Method::Mesh);
         opts.global = true;
     } else if (!opts.clipmap.value_or(true)) {
         opts.methods = {Method::Dag};
@@ -129,13 +140,13 @@ constexpr const char* capsuleCases[] = {"tilted", "grazing", "cross_chunk", "cle
 
 std::vector<Query> queries(const Planet& planet, const std::vector<Vec>& invokers, int count, int frame,
                            std::uint64_t seed, bool capsuleStress, double lod0Side = 0,
-                           const std::vector<Vec>* loaded = nullptr) {
+                           const std::vector<Vec>* loaded = nullptr, bool localOnly = false) {
     std::mt19937_64 rng(seed ^ (0xb65944d0259327d3ULL * std::uint64_t(frame + 1)));
     auto random = [&] { return (rng() >> 11) * 0x1p-53; };
     std::vector<Query> list;
     list.reserve(std::size_t(count) * 4);
     for (int i = 0; i < count; ++i) {
-        if (loaded && !capsuleStress && i % 4 != 0) {
+        if (loaded && !capsuleStress && (localOnly || i % 4 != 0)) {
             const Vec point = (*loaded)[std::size_t(i) % loaded->size()];
             const auto basis = frameAt(unit(point));
             const double offset = 0.18 * lod0Side;
@@ -288,7 +299,7 @@ void logBuild(std::ostream& out, Method method, int frame, const WorldStats& sta
     out << ',' << memory.fields << ',' << memory.physics << ',' << memory.meshes << ',' << stepMs << ',' << contacts
         << ',' << scheduled << ',' << stats.windowVisits << ',' << stats.changedOwners << ',' << memory.metadata
         << ',' << memory.total() << ',' << stats.stagingBytes << ',' << clipmap << ',' << stats.dagIndexMs
-        << ',' << stats.build.reusedLodSamples << '\n';
+        << ',' << stats.build.reusedLodSamples << ',' << memory.meshAabb << '\n';
 }
 
 Vec replayCamera(Vec target, int frame) {
@@ -305,19 +316,31 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
     Planet planet(opts.seed, opts.terrain);
     World world(planet, method, opts.morton, opts.voxelDensity);
-    const bool clipmap = opts.compareTerrain ? method == Method::Grid : opts.clipmap.value_or(true);
+    const bool clipmap = opts.compareTerrain ? method != Method::Dag : opts.clipmap.value_or(true);
     world.setClipmapEnabled(clipmap);
     world.setLod0Cells(opts.lod0Cells);
-    const double lod0Side = opts.lod0Cells * opts.voxelDensity;
+    const double nearCastSpan = opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity);
     auto invokers = invokerPositions(planet, opts.invokers, 0);
+    if (opts.residentCasts) for (std::size_t i = 0; i < invokers.size(); ++i)
+        invokers[i] = planet.surface(initialInvokerDirection(i, opts.seed));
     Vec camera = replayCamera(invokers.front(), 0);
     const WorldStats initial = world.update(invokers, opts.global, camera);
+    if (opts.residentCasts) {
+        const auto status = world.streamingStatus();
+        const auto fine = std::count_if(invokers.begin(), invokers.end(), [&](Vec point) { return world.hasFinestLod(point); });
+        if (fine != opts.invokers || status.fullRanges != invokers.size())
+            throw std::runtime_error("Resident cast benchmark requires every Invoker's LOD0 and full range");
+        std::cout << name(method) << " resident snapshot LOD0 " << fine << '/' << invokers.size()
+                  << ", full ranges " << status.fullRanges << '/' << invokers.size() << '\n';
+    }
     auto memory = world.terrainMemory();
     auto lodCounts = world.lodCounts();
     logBuild(frames, method, -1, initial, lodCounts, memory, 0, 0, true, clipmap);
     spawn(world, planet, opts.bodies, invokers);
+    const auto* nearSources = opts.compareTerrain || opts.residentCasts ? &invokers : nullptr;
     for (int i = 0; i < opts.warmup; ++i) {
-        for (const Query& q : queries(planet, invokers, opts.queries, i, opts.seed, opts.capsuleStress, lod0Side, opts.compareTerrain ? &invokers : nullptr)) {
+        for (const Query& q : queries(planet, invokers, opts.queries, i, opts.seed, opts.capsuleStress,
+                                      nearCastSpan, nearSources, opts.residentCasts)) {
             if (q.kind == 0) world.physics.ray(q.from, q.to);
             else world.physics.sweep(q.shape, q.from, q.to);
         }
@@ -333,8 +356,8 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     std::size_t visited = 0, changedOwners = 0;
     for (int frame = 0; frame < opts.frames; ++frame) {
         WorldStats stats;
-        const auto moving = invokerPositions(planet, opts.invokers, frame);
-        const bool scheduled = frame > 0 && frame % opts.streamEvery == 0;
+        const auto moving = opts.residentCasts ? std::vector<Vec>{} : invokerPositions(planet, opts.invokers, frame);
+        const bool scheduled = !opts.residentCasts && frame > 0 && frame % opts.streamEvery == 0;
         if (scheduled) {
             camera = replayCamera(moving.front(), frame);
             stats = world.update(moving, opts.global, camera);
@@ -360,8 +383,8 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
             peakFields = std::max(peakFields, memory.fields);
             peakMeshes = std::max(peakMeshes, memory.meshes);
         }
-        const auto workload = queries(planet, moving, opts.queries, frame, opts.seed, opts.capsuleStress,
-                                      lod0Side, opts.compareTerrain ? &invokers : nullptr);
+        const auto workload = queries(planet, opts.residentCasts ? invokers : moving, opts.queries, frame,
+                                      opts.seed, opts.capsuleStress, nearCastSpan, nearSources, opts.residentCasts);
         for (const auto& q : workload) {
             const auto timer = Clock::now();
             const Hit result = q.kind == 0 ? world.physics.ray(q.from, q.to) : world.physics.sweep(q.shape, q.from, q.to);
@@ -391,8 +414,7 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
         logBuild(frames, method, frame, stats, lodCounts, memory, elapsed, contacts, scheduled, clipmap);
     }
     if (opts.obj) {
-        exportMesh(opts.output / (std::string(name(method)) + ".obj"), world,
-                   invokerPositions(planet, opts.invokers, (opts.frames - 1) / opts.streamEvery * opts.streamEvery), camera);
+        exportMesh(opts.output / (std::string(name(method)) + ".obj"), world, invokers, camera);
     }
 
     int below = 0;
@@ -433,15 +455,26 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
                 << ',' << initial.updateMs << ',' << percentile(updates, 0.95)
                 << ',' << percentile(steps, 0.50) << ',' << percentile(steps, 0.95) << ',' << percentile(steps, 0.99)
                 << ',' << peakCollision << ',' << totalBuilt << ',' << totalRemoved << ',' << maxContacts << ',' << below << ',';
+        int stateDifferent = 0, initialDifferent = 0;
+        double maxPairedDistance = 0;
         if (fieldReference) {
             const auto& reference = fieldReference->types[i].results;
-            const auto different = std::inner_product(reference.begin(), reference.end(), m.results.begin(), 0,
-                std::plus<int>{}, [](const QueryMetrics::Outcome& a, const QueryMetrics::Outcome& b) {
-                    return a.state != b.state || a.initial != b.initial || std::abs(a.pathPosition - b.pathPosition) > 1e-8;
-                });
+            int different = 0;
+            for (std::size_t j = 0; j < m.results.size(); ++j) {
+                const auto a = reference[j], b = m.results[j];
+                const double distance = std::abs(a.pathPosition - b.pathPosition);
+                stateDifferent += a.state != b.state;
+                initialDifferent += a.initial != b.initial;
+                different += a.state != b.state || a.initial != b.initial || distance > 1e-8;
+                if (a.state == Hit::State::Contact && b.state == Hit::State::Contact)
+                    maxPairedDistance = std::max(maxPairedDistance, distance);
+            }
             summary << different;
         }
-        summary << ',' << clipmap << '\n';
+        summary << ',' << clipmap << ',';
+        if (fieldReference) summary << stateDifferent << ',' << initialDifferent << ',' << maxPairedDistance;
+        else summary << ",,";
+        summary << '\n';
         std::cout << "  " << labels[i] << " P95 " << percentile(m.durations, 0.95) << " us, hits "
                   << m.hits << ", unresolved " << m.unresolved;
         if (meshReference) std::cout << ", mismatches " << comparison.mismatch << ", paired P95 error " << comparison.p95Distance << " m";
@@ -1458,6 +1491,9 @@ int main(int argc, char** argv) {
                  << "lod0_half_extent_m=" << lodSideLength(opts.lod0Cells, voxelDensityShift(opts.voxelDensity)) / 2 << '\n'
                  << "planet_radius_m=" << planetRadius << '\n'
                  << "terrain=" << name(opts.terrain) << '\n'
+                 << "resident_casts=" << opts.residentCasts << '\n'
+                 << "near_cast_span_m=" << opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity) << '\n'
+                 << "compare_mesh_bvh=" << opts.compareMesh << '\n'
                  << "clipmap=" << (opts.compareTerrain ? "compare" : opts.clipmap.value_or(true) ? "on" : "off") << '\n';
         std::cout << "LOD0 spacing " << opts.voxelDensity << " meters; range " << opts.lod0Cells
                   << " cells/edge, nominal side " << opts.lod0Cells * opts.voxelDensity << " meters\n";
@@ -1473,7 +1509,8 @@ int main(int argc, char** argv) {
         frames << "scheme,frame,update_ms,select_ms,sample_ms,storage_ms,render_mesh_ms,register_remove_ms,built,removed,";
         for (int lod = 0; lod < voxel::lodCount; ++lod) frames << "lod" << lod << ',';
         frames << "field_bytes,physics_static_bytes,render_mesh_bytes,step_ms,terrain_contacts,"
-                  "scheduled,window_visits,changed_owners,metadata_bytes,resident_terrain_bytes,staged_terrain_bytes,clipmap,dag_index_ms,reused_lod_samples\n";
+                  "scheduled,window_visits,changed_owners,metadata_bytes,resident_terrain_bytes,staged_terrain_bytes,clipmap,dag_index_ms,"
+                  "reused_lod_samples,mesh_aabb_bytes\n";
         streaming << "scheme,seed,actor_invokers,camera_invokers,global,initial_ms,scheduled_updates,changed_updates,"
                      "changed_p50_ms,changed_p95_ms,changed_max_ms,changed_select_p95_ms,unchanged_p95_ms,"
                      "built,removed,window_visits,changed_owners,peak_resident_bytes,estimated_peak_overlap_bytes,"
@@ -1482,7 +1519,8 @@ int main(int argc, char** argv) {
         summary << "scheme,query,layout,seed,frames,invokers,bodies,global,warmup,stream_every,queries,hits,initial,unresolved,"
                    "vs_mesh_mismatch,paired_hits,vs_mesh_toi_p95_m,p50_us,p95_us,p99_us,queries_per_second,initial_ms,update_p95_ms,step_p50_ms,"
                    "step_p95_ms,step_p99_ms,peak_collision_bytes,stream_built,stream_removed,max_terrain_contacts,body_centers_below_analytic,"
-                   "vs_first_field_different,clipmap\n";
+                   "vs_first_field_different,clipmap,vs_first_field_state_different,vs_first_field_initial_different,"
+                   "vs_first_field_paired_toi_max_m\n";
         std::optional<QueryResults> reference, fieldReference;
         std::cout << std::fixed << std::setprecision(3);
         for (Method method : opts.methods) {

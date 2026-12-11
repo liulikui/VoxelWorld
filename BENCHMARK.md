@@ -1,5 +1,7 @@
 # VoxelField 查询性能
 
+[2 m 到 0.0625 m 的 RayCast、ShapeCast 与内存对照](CAST_BENCHMARK.md)
+
 ## 火星 64 个 Invoker 的 HashDAG 流式加载
 
 Windows x64 Release，Core i7-13700KF，火星，种子 42。CPU 测试从 2 个 Invoker 增加到 64 个，无相机绑定。设置为 **0.0625 m** 采样间距和 **128 单元每边**，LOD0 名义边长 8 m。全员 LOD0 就绪前，每批将所有点沿各自切线推进 0.5 m。就绪后，每批移动 6 m。测试逐点检查实际 LOD0 网格接地、字段 RayCast 以及最终布局的 2:1 接缝。
