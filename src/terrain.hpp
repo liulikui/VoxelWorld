@@ -164,6 +164,8 @@ private:
 
 enum class Method { Mesh, Grid, Dag, Vdb };
 const char* name(Method method);
+enum class DagEncoding { Svdag, Ssvdag };
+inline const char* name(DagEncoding encoding) { return encoding == DagEncoding::Ssvdag ? "ssvdag" : "svdag"; }
 
 class Storage {
 public:
@@ -175,7 +177,8 @@ public:
     virtual std::size_t bytes() const = 0;
 };
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin, const Planet* deferred = nullptr);
+                                     bool morton, double spacing, Vec origin, const Planet* deferred = nullptr,
+                                     DagEncoding encoding = DagEncoding::Svdag);
 std::size_t dagFieldHash(const Storage& field);
 bool sameDagField(const Storage& a, const Storage& b);
 bool isSampledDagField(const Storage& field);
@@ -325,7 +328,7 @@ class TerrainDag;
 std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Key key,
                                   Method method, bool morton, BuildStats& stats, const Chunk* previous = nullptr,
                                   std::uint64_t samplingEpoch = 0, const AdaptiveLayout* adaptive = nullptr,
-                                  const TerrainDag* previousDag = nullptr);
+                                  const TerrainDag* previousDag = nullptr, DagEncoding encoding = DagEncoding::Svdag);
 void meshChunk(Chunk& chunk, bool indexField = true, const Chunk* previous = nullptr);
 
 }  // namespace voxel

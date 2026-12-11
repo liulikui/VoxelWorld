@@ -330,8 +330,9 @@ std::size_t Clipmap::bytes() const {
          + (layout_.size() + idealLayout_.size()) * (sizeof(Layout::value_type) + mapNodeOverhead);
 }
 
-World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain)
-    : physics(method, chunks), planet_(planet), method_(method), morton_(morton),
+World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain,
+             DagEncoding dagEncoding)
+    : physics(method, chunks), planet_(planet), method_(method), dagEncoding_(dagEncoding), morton_(morton),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
       prepareTerrain_(std::move(prepareTerrain)) {}
 
@@ -424,7 +425,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
             const auto indexing = Clock::now();
             std::size_t addedFieldBytes = 0;
-            batch.dag = std::make_unique<TerrainDag>(*adaptive, chunks, batch.staged, addedFieldBytes);
+            batch.dag = std::make_unique<TerrainDag>(*adaptive, chunks, batch.staged, addedFieldBytes, dagEncoding_);
             batch.stats.dagIndexMs = milliseconds(indexing);
             batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
         }
@@ -639,7 +640,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                 const auto previous = chunks.find(key);
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
                                             previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
-                                            samplingEpoch, adaptive, previousDag);
+                                            samplingEpoch, adaptive, previousDag, dagEncoding_);
                 built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }

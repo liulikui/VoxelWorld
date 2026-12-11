@@ -78,6 +78,7 @@ struct Options {
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
+    DagEncoding dagEncoding{DagEncoding::Svdag};
     RenderSettings render;
     std::filesystem::path captures;
     std::filesystem::path streamProfile;
@@ -225,6 +226,11 @@ Options readOptions() {
             const auto mode = next();
             if (mode != L"on" && mode != L"off") throw std::invalid_argument("--clipmap requires on or off");
             result.clipmap = mode == L"on";
+        }
+        else if (option == L"--dag-encoding") {
+            const auto mode = next();
+            if (mode == L"ssvdag") result.dagEncoding = DagEncoding::Ssvdag;
+            else if (mode != L"svdag") throw std::invalid_argument("--dag-encoding requires svdag or ssvdag");
         }
         else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
@@ -747,7 +753,7 @@ private:
         world_ = std::make_unique<World>(planet_, methods[method_], opts_.morton, opts_.voxelDensity,
             [this](const Chunks& live, const Chunks& staged, const std::vector<Key>& removed) {
                 prepareTerrainPages(live, staged, removed);
-            });
+            }, opts_.dagEncoding);
         world_->setClipmapEnabled(opts_.clipmap);
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
@@ -1951,11 +1957,13 @@ private:
 
         std::ofstream progress(opts_.captures / "stress-progress.csv");
         progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges,"
-                    "voxel_mib,mesh_aabb_mib,cpu_mesh_mib,collision_mib,metadata_mib,gpu_process_mib\n";
+                    "voxel_mib,mesh_aabb_mib,cpu_mesh_mib,collision_mib,metadata_mib,gpu_process_mib,"
+                    "sample_dag_bytes,world_dag_bytes,world_dag_branches\n";
         const auto checkpoint = [&](const char* phase, double elapsed) {
             PROCESS_MEMORY_COUNTERS_EX memory{};
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
             const auto terrain = world_->terrainMemory();
+            const auto* dag = world_->terrainDag();
             const auto gpu = renderer_->gpuMemoryInfo();
             constexpr double mib = 1024.0 * 1024.0;
             const bool simulating = (opts_.invokerMovingLoadCaptures && std::strcmp(phase, "warmup") == 0) ||
@@ -1964,7 +1972,9 @@ private:
                      << fineCount() << ',' << memory.WorkingSetSize / mib << ','
                      << memory.PrivateUsage / mib << ',' << triangles_ << ',' << world_->streamingStatus().fullRanges << ','
                      << terrain.fields / mib << ',' << terrain.meshAabb / mib << ',' << terrain.meshes / mib << ','
-                     << terrain.physics / mib << ',' << terrain.metadata / mib << ',' << gpu.usage / mib << '\n';
+                     << terrain.physics / mib << ',' << terrain.metadata / mib << ',' << gpu.usage / mib
+                     << ',' << (dag ? dag->fieldBytes() : 0) << ',' << (dag ? dag->indexBytes() : 0)
+                     << ',' << (dag ? dag->branchCount() : 0) << '\n';
             progress.flush();
         };
         checkpoint("before_warmup", 0);
@@ -2111,6 +2121,7 @@ private:
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
         std::ofstream report(opts_.captures / "stress-validation.txt");
         report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
+               << "\ndag_encoding=" << name(opts_.dagEncoding)
                << "\nclipmap=" << world_->clipmapEnabled() << "\nlod0_only=" << opts_.invokerLod0Captures
                << "\ninvokers=" << invokers_.size() << "\nattached=0\nrequested_lod0=" << invokers_.size()
                << "\nlod0_cells_per_edge=" << lod0Cells_ << "\nvoxel_spacing_m=" << opts_.voxelDensity
@@ -3072,7 +3083,9 @@ private:
     }
 
     std::wstring terrainModeLabel() const {
-        if (!world_->clipmapEnabled()) return L"Adaptive HashDAG";
+        const wchar_t* dagMode = opts_.dagEncoding == DagEncoding::Ssvdag ? L"SSVDAG" : L"SVDAG";
+        if (!world_->clipmapEnabled()) return std::wstring(L"Adaptive HashDAG / ") + dagMode;
+        if (methods[method_] == Method::Dag) return std::wstring(dagMode) + L" + 3D Clipmap";
         return std::wstring(methodLabels[method_]) + L" + 3D Clipmap";
     }
 

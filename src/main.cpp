@@ -33,6 +33,8 @@ struct Options {
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
+    DagEncoding dagEncoding{DagEncoding::Svdag};
+    int residentDagMoves{};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
     std::optional<bool> clipmap;
     std::optional<double> castSpan;
@@ -48,6 +50,8 @@ void help() {
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
               << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
               << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
+              << "  [--dag-encoding svdag|ssvdag] (HashDAG node deduplication mode)\n"
+              << "  [--resident-dag-moves N] (measure N deterministic cruise updates after a fully resident DAG snapshot)\n"
               << "  [--cast-span M] (near-cast workload scale in meters; defaults to the LOD0 side)\n"
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
@@ -103,6 +107,12 @@ Options options(int argc, char** argv) {
         else if (arg == "--compare-terrain") opts.compareTerrain = true;
         else if (arg == "--compare-casts") { opts.compareTerrain = true; opts.compareMesh = true; }
         else if (arg == "--resident-casts") { opts.residentCasts = true; opts.global = true; }
+        else if (arg == "--resident-dag-moves") opts.residentDagMoves = bounded(1, 100);
+        else if (arg == "--dag-encoding") {
+            const auto mode = next();
+            if (mode == "ssvdag") opts.dagEncoding = DagEncoding::Ssvdag;
+            else if (mode != "svdag") throw std::invalid_argument("--dag-encoding requires svdag or ssvdag");
+        }
         else if (arg == "--cast-span") {
             opts.castSpan = parseInvokerNumber(next());
             if (*opts.castSpan <= 0) throw std::invalid_argument("--cast-span requires a positive size in meters");
@@ -122,6 +132,11 @@ Options options(int argc, char** argv) {
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
+    if (opts.residentDagMoves) {
+        if (opts.compareTerrain || opts.residentCasts || opts.clipmap.value_or(false))
+            throw std::invalid_argument("--resident-dag-moves requires the adaptive HashDAG");
+        opts.clipmap = false;
+    }
     if (opts.compareTerrain) {
         if (opts.clipmap.has_value()) throw std::invalid_argument("Comparison modes select their own clipmap settings");
         opts.methods = {Method::Grid, Method::Dag};
@@ -307,6 +322,65 @@ Vec replayCamera(Vec target, int frame) {
     return target + up * 1450 + frameAt(up)[0] * (1100 + 850 * std::sin(0.06 * frame));
 }
 
+void runResidentDagMoves(const Options& opts) {
+    const Planet planet(opts.seed, opts.terrain);
+    World world(planet, Method::Dag, opts.morton, opts.voxelDensity, {}, opts.dagEncoding);
+    world.setClipmapEnabled(false);
+    world.setLod0Cells(opts.lod0Cells);
+    std::vector<Vec> invokers(opts.invokers);
+    std::vector<InvokerRoute> routes(invokers.size());
+    for (std::size_t i = 0; i < invokers.size(); ++i) {
+        const Vec direction = initialInvokerDirection(i, opts.seed);
+        invokers[i] = planet.surface(direction);
+        routes[i].reset(direction * planetRadius, int(i));
+    }
+    const InvokerSettings movement;
+    const Vec camera = replayCamera(invokers.front(), 0);
+    constexpr double moveSeconds = 4;
+    auto out = createFile(opts.output / "resident-dag-moves.csv");
+    out << "encoding,move,simulated_s,update_ms,select_ms,sample_cpu_ms,storage_cpu_ms,mesh_cpu_ms,dag_index_ms,"
+           "physics_ms,built,removed,lod0_ready,full_ranges,chunks,layout_hash,triangles,terrain_bytes,voxel_bytes,"
+           "sample_dag_bytes,world_dag_bytes,world_dag_branches,mesh_bytes,physics_bytes,metadata_bytes,staged_bytes\n";
+    out << std::fixed << std::setprecision(6);
+    for (int move = 0; move <= opts.residentDagMoves; ++move) {
+        if (move) for (std::size_t i = 0; i < invokers.size(); ++i) {
+            routes[i].advance(moveSeconds, movement);
+            const Vec target = planet.surface(routes[i].direction(movement));
+            invokers[i] = advanceInvokerOnSurface(planet, invokers[i], target, movement.cruiseSpeed * moveSeconds).position;
+        }
+        const auto stats = world.update(invokers, true, camera);
+        const auto ranges = world.streamingStatus().fullRanges;
+        const auto* dag = world.terrainDag();
+        if (ranges != invokers.size()) throw std::runtime_error("Resident benchmark did not publish every full range");
+        for (Vec point : invokers) {
+            const Vec radial = unit(point);
+            const Vec from = point + radial * 2, to = point - radial * 2;
+            Key owner;
+            if (!world.hasFinestLod(point) ||
+                meshRay(world.chunks, from, to, nullptr, &owner, dag).state != Hit::State::Contact || owner.level != 0 ||
+                world.physics.ray(from, to).state != Hit::State::Contact)
+                throw std::runtime_error("Resident benchmark did not publish real LOD0 mesh and field collision");
+        }
+        std::uint64_t hash = 0xcbf29ce484222325ULL;
+        std::size_t triangles = 0;
+        for (const auto& [key, chunk] : world.chunks) {
+            for (int word : {key.x, key.y, key.z, key.level, key.densityShift, chunk->lod})
+                hash = (hash ^ std::uint32_t(word)) * 0x100000001b3ULL;
+            triangles += chunk->triangleCount();
+        }
+        const auto memory = world.terrainMemory();
+        out << name(opts.dagEncoding) << ',' << move << ',' << move * moveSeconds << ',' << stats.updateMs
+            << ',' << stats.selectMs << ',' << stats.build.sampleMs << ',' << stats.build.storageMs << ',' << stats.build.meshMs
+            << ',' << stats.dagIndexMs << ',' << stats.physicsLoadMs << ',' << stats.build.built << ',' << stats.build.removed
+            << ',' << invokers.size() << ',' << ranges << ',' << world.chunks.size() << ',' << hash << ',' << triangles
+            << ',' << memory.total() << ',' << memory.fields << ',' << dag->fieldBytes() << ',' << dag->indexBytes()
+            << ',' << dag->branchCount() << ',' << memory.meshes << ',' << memory.physics << ',' << memory.metadata
+            << ',' << stats.stagingBytes << std::endl;
+        std::cout << name(opts.dagEncoding) << " move=" << move << " LOD0/full=" << ranges << '/' << ranges
+                  << " update_ms=" << stats.updateMs << std::endl;
+    }
+}
+
 struct QueryResults {
     std::array<QueryMetrics, 4> types;
     std::array<QueryMetrics, std::size(capsuleCases)> capsules;
@@ -315,7 +389,7 @@ struct QueryResults {
 QueryResults run(const Options& opts, Method method, std::ostream& frames, std::ostream& summary, std::ostream& streaming,
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
     Planet planet(opts.seed, opts.terrain);
-    World world(planet, method, opts.morton, opts.voxelDensity);
+    World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding);
     const bool clipmap = opts.compareTerrain ? method != Method::Dag : opts.clipmap.value_or(true);
     world.setClipmapEnabled(clipmap);
     world.setLod0Cells(opts.lod0Cells);
@@ -1496,12 +1570,18 @@ int main(int argc, char** argv) {
                  << "lod0_half_extent_m=" << lodSideLength(opts.lod0Cells, voxelDensityShift(opts.voxelDensity)) / 2 << '\n'
                  << "planet_radius_m=" << planetRadius << '\n'
                  << "terrain=" << name(opts.terrain) << '\n'
+                 << "dag_encoding=" << name(opts.dagEncoding) << '\n'
+                 << "resident_dag_moves=" << opts.residentDagMoves << '\n'
                  << "resident_casts=" << opts.residentCasts << '\n'
                  << "near_cast_span_m=" << opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity) << '\n'
                  << "compare_mesh_bvh=" << opts.compareMesh << '\n'
                  << "clipmap=" << (opts.compareTerrain ? "compare" : opts.clipmap.value_or(true) ? "on" : "off") << '\n';
         std::cout << "LOD0 spacing " << opts.voxelDensity << " meters; range " << opts.lod0Cells
                   << " cells/edge, nominal side " << opts.lod0Cells * opts.voxelDensity << " meters\n";
+        if (opts.residentDagMoves) {
+            runResidentDagMoves(opts);
+            return 0;
+        }
         auto frames = createFile(opts.output / "frames.csv");
         auto summary = createFile(opts.output / "summary.csv");
         auto streaming = createFile(opts.output / "streaming.csv");

@@ -78,7 +78,8 @@ struct TerrainMemory {
 class World {
 public:
     using TerrainPreparation = std::function<void(const Chunks& live, const Chunks& staged, const std::vector<Key>& removed)>;
-    World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {});
+    World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {},
+          DagEncoding dagEncoding = DagEncoding::Svdag);
     void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
     bool clipmapEnabled() const { return publishedClipmapEnabled_; }
     void setVoxelDensity(double density) { densityShift_ = voxelDensityShift(density); }
@@ -138,6 +139,7 @@ private:
     WorldStats publish(Batch batch);
     const Planet& planet_;
     Method method_;
+    DagEncoding dagEncoding_;
     bool morton_;
     int densityShift_{};
     std::uint32_t lod0Cells_{defaultLod0Cells};

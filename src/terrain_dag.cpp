@@ -17,7 +17,7 @@ Key TerrainDag::childKey(Key parent, int octant) {
 }
 
 TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks& staged,
-                       std::size_t& stagedFieldBytes)
+                       std::size_t& stagedFieldBytes, DagEncoding encoding)
     : densityShift_(layout.densityShift_) {
     struct FieldHash {
         std::size_t operator()(const Storage* field) const { return dagFieldHash(*field); }
@@ -40,6 +40,7 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
     const auto internField = [&](const std::shared_ptr<const Storage>& field) {
         const auto [it, inserted] = fieldIds.try_emplace(field.get(), NodeId(fields_.size()));
         if (inserted) {
+            if (fields_.size() > dag::indexBits) throw std::length_error("Too many world DAG fields");
             fields_.push_back(field);
             fieldBytes_ += field->bytes();
         }
@@ -75,14 +76,27 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
 
     // The planner allocates each group of children after its parent. Pack
     // the existing topology bottom-up so equal branches share an ID.
+    std::vector<std::uint8_t> branchSymmetries;
+    const auto reflectChild = [&](NodeId child, unsigned flip) {
+        // A world leaf is an opaque field reference. Its samples use the
+        // leaf's world coordinates regardless of which index branch led here.
+        if (child & leafTag) return child;
+        return dag::reflected(child, flip, branchSymmetries[child & dag::indexBits]);
+    };
     for (std::size_t index = packed.size(); index-- > 0;) {
         const auto first = layout.firstChild_[index];
         if (!first) continue;
         Children children{};
         std::copy_n(packed.begin() + first, children.size(), children.begin());
-        const auto [it, inserted] = branchIds.try_emplace(children, NodeId(branches_.size()));
-        if (inserted) branches_.push_back(children);
-        packed[index] = it->second;
+        const auto canonical = encoding == DagEncoding::Ssvdag ? dag::canonicalize(children, reflectChild)
+                                                               : dag::Canonical{children, 0, 1};
+        const auto [it, inserted] = branchIds.try_emplace(canonical.children, NodeId(branches_.size()));
+        if (inserted) {
+            if (branches_.size() > dag::indexBits) throw std::length_error("Too many world DAG branches");
+            branches_.push_back(canonical.children);
+            if (encoding == DagEncoding::Ssvdag) branchSymmetries.push_back(canonical.symmetries);
+        }
+        packed[index] = dag::withMirror(it->second, canonical.flip);
     }
     std::copy_n(packed.begin(), roots_.size(), roots_.begin());
     stagedFieldBytes = fieldBytes_ - liveFieldBytes;

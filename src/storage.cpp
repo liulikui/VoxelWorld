@@ -1,4 +1,5 @@
 #include "terrain.hpp"
+#include "dag_symmetry.hpp"
 
 #include <openvdb/openvdb.h>
 
@@ -98,7 +99,7 @@ std::uint64_t appendHash(std::uint64_t hash, std::uint32_t word) {
 
 class HashDag final : public Storage {
 public:
-    HashDag(int count, const std::vector<float>& values, const Planet* deferred, Vec origin, double spacing)
+    HashDag(int count, const std::vector<float>& values, const Planet* deferred, Vec origin, double spacing, DagEncoding encoding)
         : deferred_(deferred), origin_(origin), spacing_(spacing) {
         while (size_ < count) size_ *= 2;
         if (deferred && values.size() == 1) {
@@ -140,7 +141,7 @@ public:
             std::size_t index = fingerprint & tableMask;
             while (table[index].idPlusOne) {
                 const NodeId id = table[index].idPlusOne - 1;
-                if (table[index].hash == fingerprint && (id & tileTag) == tag && nodes[id & ~tags] == words)
+                if (table[index].hash == fingerprint && (id & tileTag) == tag && nodes[id & dag::indexBits] == words)
                     return id;
                 index = (index + 1) & tableMask;
             }
@@ -149,6 +150,19 @@ public:
             nodes.push_back(words);
             hash_ = appendHash(appendHash(hash_, fingerprint), tag);
             return id;
+        };
+        const bool symmetry = encoding == DagEncoding::Ssvdag;
+        std::vector<std::uint8_t> tileSymmetries, branchSymmetries;
+        const auto internMirrored = [&](std::vector<Children>& nodes, std::vector<std::uint8_t>& symmetries,
+                                        const dag::Canonical& canonical, NodeId tag) {
+            const auto id = intern(nodes, canonical.children, tag);
+            if (symmetries.size() < nodes.size()) symmetries.push_back(canonical.symmetries);
+            return dag::withMirror(id, canonical.flip);
+        };
+        const auto reflectBranchChild = [&](NodeId child, unsigned flip) {
+            if (child & uniformTag) return child;
+            const auto& symmetries = child & tileTag ? tileSymmetries : branchSymmetries;
+            return dag::reflected(child, flip, symmetries[child & dag::indexBits]);
         };
         const auto backgroundBits = floatBits(background);
         const NodeId outside = uniform(backgroundBits);
@@ -175,6 +189,8 @@ public:
                     }
                 }
                 if (identical(words)) return uniform(words[0]);
+                if (symmetry) return internMirrored(tiles_, tileSymmetries,
+                    dag::canonicalize(words, [](NodeId bits, unsigned) { return bits; }), tileTag);
                 return intern(tiles_, words, tileTag);
             }
             for (int i = 0; i < 8; ++i) {
@@ -182,6 +198,8 @@ public:
                                 z + (i >> 2) * half, half);
             }
             if ((words[0] & uniformTag) && identical(words)) return words[0];
+            if (symmetry) return internMirrored(branches_, branchSymmetries,
+                                               dag::canonicalize(words, reflectBranchChild), 0);
             return intern(branches_, words, 0);
         };
         root_ = build(build, 0, 0, 0, size_);
@@ -203,21 +221,28 @@ public:
         const int differing = (p.x ^ (p.x + 1)) | (p.y ^ (p.y + 1)) | (p.z ^ (p.z + 1));
         NodeId node = root_;
         int bit = size_ / 2;
-        for (; bit > differing && !(node & tags); bit /= 2) node = branches_[node][octant(bit, p)];
+        unsigned flip = 0;
+        for (; bit > differing && !(node & tags); bit /= 2) {
+            flip ^= dag::mirror(node);
+            node = branches_[node & dag::indexBits][octant(bit, p) ^ flip];
+        }
         std::array<float, 8> result;
         if (node & uniformTag) {
-            result.fill(fromBits(uniform_[node & ~tags]));
+            result.fill(fromBits(uniform_[node & dag::indexBits]));
         } else if (node & tileTag) {
-            const auto index = node & ~tags;
+            const auto index = node & dag::indexBits;
             if (packedTiles_) {
                 const auto tile = packedTiles_->headers[index];
                 auto exact = packedTiles_->values.begin() + tile.offset;
                 for (int i = 0; i < 8; ++i)
                     result[i] = tile.finiteMask & (1u << i) ? fromBits(*exact++) : deferredSign(tile.negativeMask, i);
             } else std::memcpy(result.data(), tiles_[index].data(), sizeof(Children));
+            flip ^= dag::mirror(node);
+            if (flip) for (unsigned i = 0; i < 8; ++i)
+                if (i < (i ^ flip)) std::swap(result[i], result[i ^ flip]);
         } else {
             for (int i = 0; i < 8; ++i) {
-                result[i] = sample(node, bit, {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)});
+                result[i] = sample(node, bit, {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)}, flip);
             }
         }
         if (deferred_) for (int i = 0; i < 8; ++i)
@@ -305,11 +330,14 @@ private:
     static int octant(int bit, Key p) {
         return ((p.x & bit) != 0) | (((p.y & bit) != 0) << 1) | (((p.z & bit) != 0) << 2);
     }
-    float sample(NodeId node, int bit, Key p) const {
-        for (; !(node & tags); bit /= 2) node = branches_[node][octant(bit, p)];
-        if (node & uniformTag) return fromBits(uniform_[node & ~tags]);
-        const auto index = node & ~tags;
-        const int corner = octant(1, p);
+    float sample(NodeId node, int bit, Key p, unsigned flip = 0) const {
+        for (; !(node & tags); bit /= 2) {
+            flip ^= dag::mirror(node);
+            node = branches_[node & dag::indexBits][octant(bit, p) ^ flip];
+        }
+        if (node & uniformTag) return fromBits(uniform_[node & dag::indexBits]);
+        const auto index = node & dag::indexBits;
+        const unsigned corner = octant(1, p) ^ flip ^ dag::mirror(node);
         if (!packedTiles_) return fromBits(tiles_[index][corner]);
         const auto tile = packedTiles_->headers[index];
         const unsigned bitMask = 1u << corner;
@@ -396,13 +424,13 @@ bool sameDagField(const Storage& a, const Storage& b) {
 bool isSampledDagField(const Storage& field) { return dynamic_cast<const HashDag*>(&field) != nullptr; }
 
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
-                                     bool morton, double spacing, Vec origin, const Planet* deferred) {
+                                     bool morton, double spacing, Vec origin, const Planet* deferred, DagEncoding encoding) {
     if (!deferred && !values.empty() && std::all_of(values.begin(), values.end(), [&](float v) { return v == values.front(); }))
         return std::make_unique<Constant>(values.front());
     switch (method) {
         case Method::Mesh: return std::make_unique<Dense>(count, values, false);
         case Method::Grid: return std::make_unique<Dense>(count, values, morton);
-        case Method::Dag: return std::make_unique<HashDag>(count, values, deferred, origin, spacing);
+        case Method::Dag: return std::make_unique<HashDag>(count, values, deferred, origin, spacing, encoding);
         case Method::Vdb: {
             static const bool initialized = [] { openvdb::initialize(); return true; }();
             (void)initialized;

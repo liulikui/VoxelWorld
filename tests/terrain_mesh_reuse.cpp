@@ -51,6 +51,68 @@ void verifyMarsNarrowBand() {
     if (checked < 8 || deferred == 0) throw std::runtime_error("Missing deferred Mars coverage");
 }
 
+void verifyMirrorDag() {
+    const Planet planet(42, TerrainPreset::Mars);
+    const Vec origin = planet.surface(initialInvokerDirection(0, 42));
+    constexpr double spacing = 0.0625;
+    const float infinity = std::numeric_limits<float>::infinity();
+    for (int count : {16, 17}) {
+        const Planet* deferred = count == 17 ? &planet : nullptr;
+        std::vector<float> samples;
+        for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) for (int x = 0; x < count; ++x) {
+            const auto local = [](int coord) { return (coord & 7) ^ (coord & 8 ? 7 : 0); };
+            const int u = local(x), v = local(y), w = local(z);
+            const int code = u * 67 + v * 23 + w * 13 + u * v * w;
+            samples.push_back(deferred && code % 5 ? (code % 2 ? infinity : -infinity) : float(code - 400) / 32);
+        }
+        const auto plain = makeStorage(Method::Dag, count, samples, false, spacing, origin, deferred);
+        const auto symmetric = makeStorage(Method::Dag, count, samples, false, spacing, origin, deferred, DagEncoding::Ssvdag);
+        if (symmetric->bytes() >= plain->bytes()) throw std::runtime_error("Mirrored octants did not share storage");
+        for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) for (int x = 0; x < count; ++x) {
+            if (plain->cachedSample(x,y,z) != symmetric->cachedSample(x,y,z) ||
+                plain->get(x,y,z) != symmetric->get(x,y,z))
+                throw std::runtime_error("SSVDAG changed a sample or its deferred world coordinates");
+            if (x + 1 < count && y + 1 < count && z + 1 < count &&
+                plain->corners({x,y,z}) != symmetric->corners({x,y,z}))
+                throw std::runtime_error("SSVDAG changed corner order across a mirrored node");
+        }
+    }
+}
+
+void verifyMirrorWorldIndex() {
+    const Planet planet(42, TerrainPreset::Mars);
+    const Vec point = planet.surface(initialInvokerDirection(0, 42));
+    std::size_t visits = 0;
+    const AdaptiveLayout layout(planet, {{point, 0, false}}, -1, 32, visits, false);
+    std::array<std::shared_ptr<const Storage>, 4> fields;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        fields[i] = makeStorage(Method::Dag, 2, {float(i), 4, 5, 6, 7, 8, 9, 10}, false, 1, {});
+    }
+    Chunks live, staged;
+    for (const auto& [key, lod] : layout.leaves()) {
+        auto chunk = std::make_unique<Chunk>();
+        const int step = 1 << key.level;
+        const auto parity = [step](int coordinate) { return (coordinate < 0 ? -coordinate - step : coordinate) / step; };
+        chunk->field = fields[(parity(key.x) ^ (parity(key.y) << 1) ^ parity(key.z)) & 3];
+        live.emplace(key, std::move(chunk));
+    }
+    std::size_t bytes = 0;
+    const TerrainDag plain(layout, live, staged, bytes);
+    const TerrainDag symmetric(layout, live, staged, bytes, DagEncoding::Ssvdag);
+    if (symmetric.branchCount() >= plain.branchCount()) throw std::runtime_error("Mirrored world branches did not merge");
+    for (int i = 0; i < 16; ++i) {
+        const Vec up = initialInvokerDirection(std::size_t(i), 42);
+        const Vec from = up * (planetRadius + 20000), to = up * -(planetRadius + 20000);
+        std::vector<Key> expected, actual;
+        plain.trace(from, to, {}, [&](Key key, const Storage&) { expected.push_back(key); });
+        symmetric.trace(from, to, {}, [&](Key key, const Storage& field) {
+            if (&field != live.at(key)->field.get()) throw std::runtime_error("Reflection changed a world field binding");
+            actual.push_back(key);
+        });
+        if (expected.empty() || expected != actual) throw std::runtime_error("Reflection changed world leaf traversal");
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         std::ofstream dump;
@@ -124,6 +186,8 @@ int main(int argc, char** argv) {
                   << " full_mesh_ms=" << referenceMs << " reused_mesh_ms=" << reusedMs
                   << " raw_mesh_bytes=" << rawMeshBytes << " indexed_mesh_bytes=" << indexedMeshBytes << " bit_exact=1\n";
         verifyMarsNarrowBand();
+        verifyMirrorDag();
+        verifyMirrorWorldIndex();
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
