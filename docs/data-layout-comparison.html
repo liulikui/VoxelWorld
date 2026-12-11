@@ -207,6 +207,35 @@
   </ul>
 </section>
 
+<!-- ================= SCom DAG：相似等价 ================= -->
+<section class="card" id="secScom" style="margin-top:24px">
+  <div class="demo-head">
+    <h2>SCom DAG：把「相同」放宽成「相似」</h2>
+    <div class="ctrl">
+      <button id="btnScom">暂停</button>
+      <button id="btnScomStep">单步</button>
+    </div>
+  </div>
+  <div class="sub">SVDAG 只合并<b>完全相同</b>的子树，SSVDAG 再多认镜像。SCom 认为<b>相差一个超八面体群元素</b>也等价：变换挂在边上，节点和数据块都能跨朝向复用。</div>
+
+  <canvas id="cvScom"></canvas>
+
+  <div class="chips">
+    <span class="chip">节点<b id="kNodes">4</b></span>
+    <span class="chip">数据块<b id="kBlocks">4</b></span>
+    <span class="chip hot">路径<b id="kPaths">4</b></span>
+    <span class="chip">3D 群元素<b id="kGroup">48</b></span>
+  </div>
+  <div class="event" id="kEvent">…</div>
+
+  <ul class="rulelist">
+    <li><b>三种方法其实是同一个等价关系的三级放大。</b>「完全相同」是恒等变换；SSVDAG 加上镜像，等价类变成 8 个元素（恒等 + 三个轴反射 + 三个 180° 旋转 + 中心反演）；SCom 直接放到整个超八面体群——3D 48 个元素（24 真旋转 + 24 反射），4D 384 个。</li>
+    <li><b>变换存在边上，不占节点。</b>节点只记「8 个孩子的内容 ID」，每条边额外记一个群元素。于是同一份子树可以被几十种朝向引用，而<b>路径数一条没少</b>：射线遍历的分支结构与 SVDAG 同阶，只是每条边多一次查表。</li>
+    <li><b>终端还能再挂一层数据变换。</b>叶子指向数据块时带 (旋转, 基值/偏移)，所以数据块本身也能跨朝向复用。代价从这一步开始：聚类按距离阈值 ε 合并「相似但不等」的块，属于<b>有损压缩</b>，质量由 ε 控制。</li>
+    <li><b>和本仓库的关系。</b>现在的 HashDAG 只做恒等（完全相同）；接 SSVDAG 是把等价类扩到 8 个元素，走 SCom 是扩到 48 个再加近似——同一条轴上的第三级，不是另一套系统。地形里「同一种悬崖、同一段洞窟反复出现、只是朝向不同」正是它的目标场景。</li>
+  </ul>
+</section>
+
 <!-- ================= 静态结构 ================= -->
 <div class="grid2">
   <!-- 左：Grid + Clipmap -->
@@ -1132,6 +1161,180 @@
     else el3.sEvent.textContent = "A、B 只是镜像关系，普通 SVDAG 只能各存一份";
   }
 
+  // ================= SCom DAG：相似等价 =================
+  var SCW = 1120, SCH = 462;
+  var cvScom = document.getElementById("cvScom");
+  var ctxSc = ctxOfSize(cvScom, SCW, SCH);
+  var scomClock = 0, scomPlaying = true, SCOM_LOOP = 9.6;
+
+  // 四块是同一个 L 形在四种朝向下的样子：靠旋转下标生成，不用画四张图
+  var SCOM_L = [[0, 0], [0, 1], [0, 2], [1, 2], [2, 2]];
+  function scomCells(k){
+    var out = [];
+    for (var i = 0; i < SCOM_L.length; i++){
+      var c = SCOM_L[i][0], r = SCOM_L[i][1];
+      for (var q = 0; q < k; q++){ var t = c; c = 2 - r; r = t; }   // 3×3 网格内顺时针 90°
+      out.push([c, r]);
+    }
+    return out;
+  }
+
+  function scomBlock(ctx, cx, cy, k, alpha, tint, extra){
+    ctx.globalAlpha = alpha;
+    iRRect(ctx, cx - 33, cy - 33, 66, 66, 8);
+    ctx.fillStyle = "rgba(255,255,255,.035)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.16)"; ctx.lineWidth = 1; ctx.stroke();
+    var cells = scomCells(k), cell = 20;
+    for (var i = 0; i < cells.length; i++){
+      ctx.fillStyle = tint;
+      iRRect(ctx, cx - 30 + cells[i][0] * cell + 1.5, cy - 30 + cells[i][1] * cell + 1.5, cell - 3, cell - 3, 4);
+      ctx.fill();
+    }
+    if (extra > 0.02){                      // 第 4 块差一点点：多一个格，表示"不严格相等"
+      ctx.globalAlpha = alpha * extra;
+      ctx.fillStyle = "rgba(255,183,77,.95)";
+      iRRect(ctx, cx + 11.5, cy - 28.5, 17, 17, 4); ctx.fill();
+      ctx.globalAlpha = alpha;
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function scomData(ctx, cx, cy, alpha){
+    ctx.globalAlpha = alpha;
+    iRRect(ctx, cx - 23, cy - 16, 46, 32, 7);
+    ctx.fillStyle = "rgba(190,215,230,.10)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.22)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.strokeStyle = "rgba(190,215,230,.45)"; ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (var i = 0; i < 3; i++){
+      var y = cy - 7 + i * 7;
+      ctx.moveTo(cx - 14, y); ctx.lineTo(cx + 14, y);
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  function scomPill(ctx, cx, cy, text, color, alpha){
+    if (alpha <= 0.02) return;
+    ctx.globalAlpha = alpha;
+    iRRect(ctx, cx - 17, cy - 9.5, 34, 19, 6);
+    ctx.fillStyle = "rgba(11,16,22,.92)"; ctx.fill();
+    ctx.strokeStyle = color; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.font = "600 11px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = color;
+    ctx.textAlign = "center";
+    ctx.fillText(text, cx, cy + 4);
+    ctx.textAlign = "left";
+    ctx.globalAlpha = 1;
+  }
+
+  function renderScom(){
+    var ctx = ctxSc;
+    ctx.clearRect(0, 0, SCW, SCH);
+    ctx.fillStyle = "#0b1016"; ctx.fillRect(0, 0, SCW, SCH);
+
+    var t = scomClock % SCOM_LOOP;
+    var tail = 1 - sSmooth(9.0, 9.55, t);     // 结尾整段回退，形成无缝循环
+    var swap = sSmooth(2.4, 4.2, t) * tail;   // 出现变换标签
+    var merge = sSmooth(4.6, 6.6, t) * tail;  // 节点 / 数据块合并
+    var lossy = sSmooth(7.0, 8.3, t) * tail;  // 第 4 块近似合并
+
+    iPanel(ctx, 16, 40, 520, 382, "SVDAG / SSVDAG：只认「相同」", "精确内容或镜像相同才算等价 → 转 90° 就不认", "#dfe7ee");
+    iPanel(ctx, 576, 40, 528, 382, "SCom DAG：认可「相似」", "差一个超八面体群元素也算等价", "#c9a6ff");
+
+    var BLK_Y = 142, NODE_Y = 252, DATA_Y = 316, RCX = 840;
+    var hashes = ["3f2a", "9c11", "7a04", "21de"];
+
+    // ---------- 左：四份各存一份 ----------
+    for (var i = 0; i < 4; i++){
+      var bx = 108 + i * 104;
+      scomBlock(ctx, bx, BLK_Y, i, 1, "rgba(143,182,214,.85)", 0);
+      symText(ctx, "hash " + hashes[i], bx - 26, 196, "#7d90a0", "11px 'Microsoft YaHei', sans-serif");
+      iEdge(ctx, bx, 177, bx, NODE_Y - 11, "rgba(255,255,255,.18)", 1, 0);
+      iNode(ctx, bx, NODE_Y, 9, "#93a6b6", 1);
+      iEdge(ctx, bx, NODE_Y + 11, bx, DATA_Y - 17, "rgba(255,255,255,.18)", 1, 0);
+      scomData(ctx, bx, DATA_Y, 1);
+    }
+    symText(ctx, "四块是同一个形状的四种朝向，但哈希各不相同", 36, 356, "#8fa4b4");
+    symText(ctx, "→ 4 个节点 + 4 个数据块，各存一份", 36, 380, "#8fa4b4");
+
+    // ---------- 右：挂变换、再合并 ----------
+    for (var j = 0; j < 4; j++){
+      var rx = 668 + j * 104;
+      var last = j === 3;
+      var tint = (last && lossy > 0.4) ? "rgba(184,150,102,.92)" : "rgba(143,182,214,.85)";
+      scomBlock(ctx, rx, BLK_Y, j, 1, tint, last ? lossy : 0);
+
+      // 精确哈希照旧显示，但归一化之后它不再是身份；右上角补一个"同族"对勾
+      symText(ctx, "hash " + hashes[j], rx - 26, 196, swap > 0.4 ? "#55646f" : "#7d90a0", "11px 'Microsoft YaHei', sans-serif");
+      if (swap > 0.04){
+        ctx.globalAlpha = swap;
+        ctx.beginPath(); ctx.arc(rx + 25, BLK_Y - 25, 8, 0, 6.2832);
+        ctx.fillStyle = "rgba(122,214,160,.18)"; ctx.fill();
+        ctx.strokeStyle = "rgba(122,214,160,.85)"; ctx.lineWidth = 1.2; ctx.stroke();
+        ctx.font = "600 11px 'Microsoft YaHei', sans-serif";
+        ctx.fillStyle = "rgba(122,214,160,.95)";
+        ctx.textAlign = "center"; ctx.fillText("✓", rx + 25, BLK_Y - 21); ctx.textAlign = "left";
+        ctx.globalAlpha = 1;
+      }
+
+      // 合并时四份都向中心收，但各自留一点偏移，看起来是"叠在一起"而不是糊成一团
+      // 收拢过程中给重复节点留一点横向错位免得叠糊，但 merge 到 1 时必须正好落在中心
+      var off = j === 0 ? 0 : (j - 1.5) * 14 * (1 - merge);
+      var nx = iLerp(rx, RCX + off, merge);
+      var na = j === 0 ? 1 : Math.max(0, 1 - merge * 1.5);
+      var px2 = iLerp(rx, RCX + (j - 1.5) * 38, merge);   // 变换标签的位置
+
+      // 一条路径画两段：块 → 变换标签 → 节点。两段的亮度固定：
+      // 合并掉的是重复的"节点"，不是路径本身，四条边要一直看得见
+      iEdge(ctx, rx, 177, px2, 209, "rgba(201,166,255,.34)", 1, 0);
+      iEdge(ctx, px2, 227, nx, NODE_Y - 11, "rgba(201,166,255,.5)", 1, 0);
+      if (na > 0.03) iNode(ctx, nx, NODE_Y, 9, j === 0 ? "#c9a6ff" : "#a98fd6", na);
+
+      // 群元素：合并后仍排成一列，一条都不消失
+      scomPill(ctx, px2, 218, "g" + j,
+               (last && lossy > 0.5) ? "rgba(255,183,77,.95)" : "rgba(201,166,255,.9)", swap);
+
+      var dx = iLerp(rx, RCX + off, merge);
+      var da = j === 0 ? 1 : Math.max(0, 1 - merge * 1.5);
+      iEdge(ctx, nx, NODE_Y + 11, dx, DATA_Y - 16, "rgba(201,166,255,.32)", da, 0);
+      if (da > 0.03) scomData(ctx, dx, DATA_Y, da);
+    }
+
+    if (merge > 0.85){
+      ctx.globalAlpha = (merge - 0.85) / 0.15;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(122,214,160,.75)"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(RCX, NODE_Y, 16, 0, 6.2832); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+
+    // 面板内文案随阶段切换
+    if (merge > 0.6){
+      symText(ctx, "1 节点 + 1 数据块，4 条路径一条不少", 596, 356, "#8fa4b4");
+      symText(ctx, lossy > 0.5 ? "第 4 块不严格相等：d = 0.6% < ε，允许有损" : "路径数没变 → 射线遍历的分支数与 SVDAG 同阶", 596, 380, "#8fa4b4");
+    } else if (swap > 0.4){
+      symText(ctx, "每条边挂一个变换：节点本身不存朝向", 596, 356, "#8fa4b4");
+      symText(ctx, "3D 群 48 个元素（24 真旋转 + 24 反射），4D 384 个", 596, 380, "#8fa4b4");
+    } else {
+      symText(ctx, "同样是四块，但先算「变换归一化」后的哈希", 596, 356, "#8fa4b4");
+      symText(ctx, "四条路径分别带 g0…g3，节点还没合并", 596, 380, "#8fa4b4");
+    }
+
+    ctx.font = "11.5px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#5f7383";
+    ctx.fillText("SCom DAG = Similarity Compressed DAG（ACM TOG 2026）：把「相同」放宽成「差一个超八面体群元素」；路径数不变，压缩全来自节点与数据块的减少", 16, 450);
+
+    el4.kNodes.textContent = merge > 0.6 ? "1" : "4";
+    el4.kBlocks.textContent = merge > 0.6 ? "1" : "4";
+    el4.kPaths.textContent = "4";
+    el4.kGroup.textContent = "48";
+    if (merge > 0.6) el4.kEvent.textContent = "合并完成：1 节点 + 1 数据块，4 条路径全部保留，遍历分支数不变";
+    else if (swap > 0.4) el4.kEvent.textContent = "四块是同一形状的四种朝向：归一化哈希相同，各带一个群元素";
+    else el4.kEvent.textContent = "四块的精确哈希各不相同：SVDAG、SSVDAG 都只能各存一份";
+  }
+
   // ================= 统计面板 =================
   var el = {
     cTotal: document.getElementById("cTotal"), cIn: document.getElementById("cIn"),
@@ -1148,6 +1351,11 @@
   var el3 = {
     sSvdag: document.getElementById("sSvdag"), sSsvdag: document.getElementById("sSsvdag"),
     sSaved: document.getElementById("sSaved"), sEvent: document.getElementById("sEvent")
+  };
+  var el4 = {
+    kNodes: document.getElementById("kNodes"), kBlocks: document.getElementById("kBlocks"),
+    kPaths: document.getElementById("kPaths"), kGroup: document.getElementById("kGroup"),
+    kEvent: document.getElementById("kEvent")
   };
 
   function syncStats(){
@@ -1175,6 +1383,7 @@
     renderDag();
     renderIntern();
     renderSym();
+    renderScom();
   }
 
   // ================= 主循环 =================
@@ -1223,6 +1432,7 @@
     if (playing && dt > 0){ advance(dt); tickFlashes(dt); }
     if (internPlaying && dt > 0) internClock += dt;
     if (symPlaying && dt > 0) symClock += dt;
+    if (scomPlaying && dt > 0) scomClock += dt;
     render();
   }
 
@@ -1273,6 +1483,18 @@
     symPlaying = false; btnSym.textContent = "播放";
     symClock += 0.8;
     renderSym();
+  });
+
+  // SCom DAG 面板自己的播放控制
+  var btnScom = document.getElementById("btnScom");
+  btnScom.addEventListener("click", function(){
+    scomPlaying = !scomPlaying;
+    btnScom.textContent = scomPlaying ? "暂停" : "播放";
+  });
+  document.getElementById("btnScomStep").addEventListener("click", function(){
+    scomPlaying = false; btnScom.textContent = "播放";
+    scomClock += 0.9;
+    renderScom();
   });
 
   reset();
