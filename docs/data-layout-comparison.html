@@ -62,7 +62,7 @@
   .chip b{font-size:14px;color:var(--text);font-weight:600;margin-left:4px}
   .chip.hot{border-color:rgba(125,220,154,.5)} .chip.hot b{color:var(--ok)}
   .chip.cold{border-color:rgba(255,123,123,.45)} .chip.cold b{color:var(--bad)}
-  .event{margin-top:8px;font-size:12px;color:var(--muted);min-height:20px}
+  .event{margin-top:8px;font-size:12px;line-height:18px;color:var(--muted);height:38px;overflow:hidden}
   .event em{font-style:normal;color:var(--warn)}
   .flashkey{margin-top:8px;display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:#8fa4b4}
   .flashkey span{display:inline-flex;align-items:center;gap:5px}
@@ -1127,9 +1127,9 @@
     el3.sSvdag.textContent = "2";
     el3.sSsvdag.textContent = fold > 0.6 ? "1" : "2";
     el3.sSaved.textContent = fold > 0.6 ? "50%" : "0%";
-    if (fold > 0.6) el3.sEvent.textContent = "镜像哈希命中：A、B 合成 1 个分支节点，B 侧改成带 mirror-X 标志的引用";
-    else if (swap > 0.9) el3.sEvent.textContent = "重排后 a b c d e f g h 逐格对上：B 的 8 元组哈希与 A 相等";
-    else el3.sEvent.textContent = "A、B 是镜像关系但不是同一份内容：普通 SVDAG 只能各存一份";
+    if (fold > 0.6) el3.sEvent.textContent = "命中镜像哈希：A、B 合成 1 个分支节点，B 侧记 mirror-X";
+    else if (swap > 0.9) el3.sEvent.textContent = "重排后逐格对上（a…h）：B 的 8 元组哈希与 A 相等";
+    else el3.sEvent.textContent = "A、B 只是镜像关系，普通 SVDAG 只能各存一份";
   }
 
   // ================= 统计面板 =================
