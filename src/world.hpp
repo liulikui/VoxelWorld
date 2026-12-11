@@ -98,6 +98,7 @@ public:
     TerrainMemory terrainMemory() const;
     std::size_t meshBytes() const;
     const std::vector<ClipmapWindow>& clipmapWindows() const { return publishedWindows_; }
+    const TerrainDag* terrainDag() const { return dag_.get(); }
 
     Chunks chunks;
     Physics physics;

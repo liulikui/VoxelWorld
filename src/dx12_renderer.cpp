@@ -455,7 +455,7 @@ struct Dx12Renderer::Impl {
     void setShadowResolution(int resolution) {
         if (!validShadowResolution(resolution)) throw std::invalid_argument("Shadow resolution must be 1024, 2048 or 4096");
         if (shadowResolution == UINT(resolution)) return;
-        wait();
+        completeFrame();
         D3D12_CLEAR_VALUE clear{};
         clear.Format = depthFormat;
         clear.DepthStencil.Depth = 1;
@@ -867,11 +867,70 @@ struct Dx12Renderer::Impl {
         require(queue->GetTimestampFrequency(&timestampFrequency), "Get direct-queue timestamp frequency");
     }
 
+    struct PendingFrame {
+        double presentMs;
+        bool copiedTerrain, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
+    };
+
+    void completeFrame() {
+        if (!pendingFrame) return;
+        const auto waitStart = Clock::now();
+        wait();
+        const PendingFrame frame = *pendingFrame;
+        pendingFrame.reset();
+        lastMaterialTiming.presentMs = frame.presentMs;
+        lastMaterialTiming.fenceWaitMs = milliseconds(waitStart);
+        lastMaterialTiming.vsyncEnabled=frame.vsyncEnabled;
+        lastMaterialTiming.tearingEnabled=frame.tearingEnabled;
+        if (frame.copiedTerrain) {
+            // The fence has completed every copy. Keep the draw buffer, release
+            // the upload heap instead of retaining a second copy of all terrain.
+            for (auto* pages : {&terrainPages, &stagedTerrainPages}) for (auto& [key, page] : *pages) {
+                page.staging.resource.Reset();
+                page.staging.capacity = 0;
+            }
+        }
+        lastCloudTiming = {};
+        if (frame.atlasEnabled) {
+            void* data=nullptr;const D3D12_RANGE read{0,256},noWrites{0,0};
+            require(atlasReadback->Map(0,&read,&data),"Read atlas statistics");const auto* words=static_cast<const UINT*>(data);
+            lastMaterialTiming.charts=words[1];float scale;std::memcpy(&scale,words+5,sizeof(scale));
+            lastMaterialTiming.atlasScale=scale;lastMaterialTiming.graphErrors=words[2];lastMaterialTiming.packFailures=words[3];
+            lastMaterialTiming.packingFeatures=words[9];atlasReadback->Unmap(0,&noWrites);
+        }else{lastMaterialTiming.charts=lastMaterialTiming.graphErrors=lastMaterialTiming.packFailures=lastMaterialTiming.packingFeatures=0;lastMaterialTiming.atlasScale=1;}
+        lastMaterialTiming.atlasBytes=atlasCapacity+UINT64(atlasResolution)*atlasResolution*20;
+        lastMaterialTiming.materialBytes=terrainMaterialBytes+surfaceEditCapacity;
+        {
+            void* data=nullptr;const D3D12_RANGE read{0,gpuTimingQueryCount*sizeof(UINT64)},noWrites{0,0};
+            require(materialTimestampReadback->Map(0,&read,&data),"Read material timestamps");
+            const auto* ticks=static_cast<const UINT64*>(data);const double ms=1000.0/double(timestampFrequency);
+            lastMaterialTiming.geometryMs=(ticks[1]-ticks[0])*ms;lastMaterialTiming.atlasMs=(ticks[2]-ticks[1])*ms;
+            lastMaterialTiming.materialMs=(ticks[3]-ticks[2])*ms;lastMaterialTiming.lightingMs=(ticks[4]-ticks[3])*ms;
+            lastMaterialTiming.frameMs=(ticks[5]-ticks[0])*ms;
+            lastMaterialTiming.totalMs=(ticks[7]-ticks[6])*ms;
+            lastMaterialTiming.uploadMs=(ticks[8]-ticks[6])*ms;
+            lastMaterialTiming.shadowMs=(ticks[0]-ticks[8])*ms;
+            materialTimestampReadback->Unmap(0,&noWrites);
+        }
+        if (frame.cloudTiming) {
+            const D3D12_RANGE read{0, 3 * sizeof(UINT64)}, noWrites{0, 0};
+            void* timestampData{};
+            require(cloudTimestampReadback->Map(0, &read, &timestampData), "Read cloud GPU timestamps");
+            const auto* ticks = static_cast<const UINT64*>(timestampData);
+            const double toMilliseconds = 1000.0 / double(timestampFrequency);
+            lastCloudTiming.integrationMs = double(ticks[1] - ticks[0]) * toMilliseconds;
+            if (frame.cloudAccumulation) lastCloudTiming.reconstructionMs = double(ticks[2] - ticks[1]) * toMilliseconds;
+            cloudTimestampReadback->Unmap(0, &noWrites);
+        }
+    }
+
     void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline) {
+        // One submitted frame may overlap the next CPU simulation. Finish it
+        // before reusing the allocator, upload buffers, descriptors or queries.
+        completeFrame();
         RECT rect{}; GetClientRect(window, &rect);
         if (rect.right <= 0 || rect.bottom <= 0) return;
         if (width != UINT(rect.right) || height != UINT(rect.bottom)) {
-            wait();
             for (auto& resource : back) resource.Reset();
             width = UINT(rect.right); height = UINT(rect.bottom);
             require(swap->ResizeBuffers(buffers, width, height, pixelFormat, swapFlags), "Resize swap chain");
@@ -1191,49 +1250,13 @@ struct Dx12Renderer::Impl {
         require(closeResult, "Close draw command list");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
-        const HRESULT presented = swap->Present(settings.vsyncEnabled?1:0,presentFlags); wait(); require(presented, "Present frame");
-        lastMaterialTiming.vsyncEnabled=settings.vsyncEnabled;
-        lastMaterialTiming.tearingEnabled=presentFlags!=0;
-        if (copiedTerrain) {
-            // The fence has completed every copy. Keep the draw buffer, release
-            // the upload heap instead of retaining a second copy of all terrain.
-            for (auto* pages : {&terrainPages, &stagedTerrainPages}) for (auto& [key, page] : *pages) {
-                page.staging.resource.Reset();
-                page.staging.capacity = 0;
-            }
-        }
-        lastCloudTiming = {};
-        if(settings.materialAtlas!=MaterialAtlas::Off) {
-            void* data=nullptr;const D3D12_RANGE read{0,256},noWrites{0,0};
-            require(atlasReadback->Map(0,&read,&data),"Read atlas statistics");const auto* words=static_cast<const UINT*>(data);
-            lastMaterialTiming.charts=words[1];float scale;std::memcpy(&scale,words+5,sizeof(scale));
-            lastMaterialTiming.atlasScale=scale;lastMaterialTiming.graphErrors=words[2];lastMaterialTiming.packFailures=words[3];
-            lastMaterialTiming.packingFeatures=words[9];atlasReadback->Unmap(0,&noWrites);
-        }else{lastMaterialTiming.charts=lastMaterialTiming.graphErrors=lastMaterialTiming.packFailures=lastMaterialTiming.packingFeatures=0;lastMaterialTiming.atlasScale=1;}
-        lastMaterialTiming.atlasBytes=atlasCapacity+UINT64(atlasResolution)*atlasResolution*20;
-        lastMaterialTiming.materialBytes=terrainMaterialBytes+surfaceEditCapacity;
-        {
-            void* data=nullptr;const D3D12_RANGE read{0,gpuTimingQueryCount*sizeof(UINT64)},noWrites{0,0};
-            require(materialTimestampReadback->Map(0,&read,&data),"Read material timestamps");
-            const auto* ticks=static_cast<const UINT64*>(data);const double ms=1000.0/double(timestampFrequency);
-            lastMaterialTiming.geometryMs=(ticks[1]-ticks[0])*ms;lastMaterialTiming.atlasMs=(ticks[2]-ticks[1])*ms;
-            lastMaterialTiming.materialMs=(ticks[3]-ticks[2])*ms;lastMaterialTiming.lightingMs=(ticks[4]-ticks[3])*ms;
-            lastMaterialTiming.frameMs=(ticks[5]-ticks[0])*ms;
-            lastMaterialTiming.totalMs=(ticks[7]-ticks[6])*ms;
-            lastMaterialTiming.uploadMs=(ticks[8]-ticks[6])*ms;
-            lastMaterialTiming.shadowMs=(ticks[0]-ticks[8])*ms;
-            materialTimestampReadback->Unmap(0,&noWrites);
-        }
-        if (cloudTimestamps && settings.cloudsEnabled) {
-            const D3D12_RANGE read{0, 3 * sizeof(UINT64)}, noWrites{0, 0};
-            void* timestampData{};
-            require(cloudTimestampReadback->Map(0, &read, &timestampData), "Read cloud GPU timestamps");
-            const auto* ticks = static_cast<const UINT64*>(timestampData);
-            const double toMilliseconds = 1000.0 / double(timestampFrequency);
-            lastCloudTiming.integrationMs = double(ticks[1] - ticks[0]) * toMilliseconds;
-            if (cloudAccumulation) lastCloudTiming.reconstructionMs = double(ticks[2] - ticks[1]) * toMilliseconds;
-            cloudTimestampReadback->Unmap(0, &noWrites);
-        }
+        const auto presentStart = Clock::now();
+        const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
+        pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, settings.vsyncEnabled, presentFlags != 0,
+                                    settings.materialAtlas != MaterialAtlas::Off,
+                                    cloudTimestamps && settings.cloudsEnabled, cloudAccumulation};
+        require(presented, "Present frame");
+        if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
         historyValid = settings.taaEnabled; ++temporalFrame;
         if (screenshot.resource) {
@@ -1258,7 +1281,8 @@ struct Dx12Renderer::Impl {
     }
 
     HWND window;
-    bool warp{}, submitted{}, debugLayer{};
+    bool warp{}, submitted{}, debugLayer{}, pipelineFrames{};
+    std::optional<PendingFrame> pendingFrame;
     UINT swapFlags{};
     ComPtr<IDXGIAdapter3> memoryAdapter;
     RenderDiagnostics lastDiagnostics;
@@ -1321,6 +1345,7 @@ void Dx12Renderer::setTerrain(const std::vector<Vertex>& terrain) {
 }
 bool Dx12Renderer::usingTerrainPages() const { return impl_->pagedTerrain; }
 void Dx12Renderer::clearTerrain() {
+    impl_->completeFrame();
     impl_->resetHistory();
     impl_->terrainPages.clear();
     impl_->stagedTerrainPages.clear();
@@ -1329,6 +1354,7 @@ void Dx12Renderer::clearTerrain() {
     impl_->terrain = {};
 }
 void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+    impl_->completeFrame();
     impl_->pagedTerrain = true;
     auto& entry = impl_->stagedTerrainPages[page];
     impl_->upload(entry.staging, vertices);
@@ -1336,8 +1362,11 @@ void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuV
     entry.dirty = !vertices.empty();
     impl_->terrainCopiesPending |= entry.dirty;
 }
-bool Dx12Renderer::terrainUploadsReady() const { return !impl_->terrainCopiesPending; }
+bool Dx12Renderer::terrainUploadsReady() const {
+    return !impl_->terrainCopiesPending && !(impl_->pendingFrame && impl_->pendingFrame->copiedTerrain);
+}
 void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+    impl_->completeFrame();
     impl_->terrainPages.erase(page);
     if (vertices.empty()) return;
     auto& entry = impl_->terrainPages[page];
@@ -1348,21 +1377,32 @@ void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vecto
 }
 void Dx12Renderer::publishTerrainPages() {
     auto& staged = impl_->stagedTerrainPages;
+    if (!staged.empty()) impl_->completeFrame();
     while (!staged.empty()) {
         auto page = staged.extract(staged.begin());
         impl_->terrainPages.erase(page.key());
         if (page.mapped().staging.count) impl_->terrainPages.insert(std::move(page));
     }
 }
-void Dx12Renderer::setClipmapLines(const std::vector<Vertex>& lines) { impl_->upload(impl_->clipmapLines, lines); }
+void Dx12Renderer::setClipmapLines(const std::vector<Vertex>& lines) {
+    impl_->completeFrame();
+    impl_->upload(impl_->clipmapLines, lines);
+}
 void Dx12Renderer::setShadowResolution(int resolution) { impl_->setShadowResolution(resolution); }
 void Dx12Renderer::resetTemporalHistory() { impl_->resetHistory(); }
-void Dx12Renderer::enableCloudGpuTiming() { impl_->enableCloudGpuTiming(); }
+void Dx12Renderer::enableCloudGpuTiming() {
+    impl_->completeFrame();
+    impl_->enableCloudGpuTiming();
+}
 void Dx12Renderer::setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits) {
     for(const auto& edit:edits)if(!std::isfinite(edit.center.x) || !std::isfinite(edit.center.y) || !std::isfinite(edit.center.z) ||
         !std::isfinite(edit.radius) || edit.radius<=0 || edit.layer>=surfaceLayerCount || !std::isfinite(edit.strength) || edit.strength<0 || edit.strength>1)
         throw std::invalid_argument("Invalid volumetric material paint");
     impl_->surfaceEdits=edits;impl_->resetHistory();
+}
+void Dx12Renderer::setFramePipelining(bool enabled) {
+    if (!enabled) impl_->completeFrame();
+    impl_->pipelineFrames = enabled;
 }
 void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture, bool inspectPipeline) {
     impl_->draw(camera, objects, capture, inspectPipeline);

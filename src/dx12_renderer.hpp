@@ -44,6 +44,7 @@ struct MaterialGpuTiming {
     double geometryMs{}, atlasMs{}, materialMs{}, lightingMs{}, frameMs{};
     // Full rendering scope includes GPU uploads and CSM, excludes capture copies and Present.
     double totalMs{}, uploadMs{}, shadowMs{};
+    double presentMs{}, fenceWaitMs{};
     bool vsyncEnabled{true}, tearingEnabled{};
     unsigned charts{}, graphErrors{}, packFailures{}, packingFeatures{};
     double atlasScale{1};
@@ -74,6 +75,7 @@ public:
     void resetTemporalHistory();
     void enableCloudGpuTiming();
     void setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits);
+    void setFramePipelining(bool enabled);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;

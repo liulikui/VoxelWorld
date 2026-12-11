@@ -484,6 +484,7 @@ public:
         if (opts_.temporalCaptures) return captureTemporal();
         if (opts_.cloudCaptures) return captureClouds();
         if (!opts_.captures.empty()) return captureAll();
+        renderer_->setFramePipelining(true);
         std::ofstream profile;
         int profileFrame = 0;
         double profileSeconds = 0;
@@ -648,6 +649,10 @@ private:
         SendMessageW(combo(CameraTarget), CB_SETCURSEL, controlling_ ? WPARAM(selected_ + 1) : 0, 0);
     }
 
+    bool groundOnTerrain(Vec& position, InvokerGround& ground) const {
+        return groundInvoker(position, world_->chunks, planet_.elevationRange(), ground, world_->terrainDag());
+    }
+
     void detachInvoker() {
         if (controlling_ && manualControl_) returning_[selected_] = true;
         controlling_ = false;
@@ -692,7 +697,7 @@ private:
             invokerGround_[i] = {};
             invokerRoutes_[i].reset(invokers_[i], int(i));
             returning_[i] = false;
-            if (world_) groundInvoker(invokers_[i], world_->chunks, planet_.elevationRange(), invokerGround_[i]);
+            if (world_) groundOnTerrain(invokers_[i], invokerGround_[i]);
         }
         refreshCameraTargets();
     }
@@ -767,8 +772,10 @@ private:
         }
     }
 
-    void tick() {
+    void tick(double* physicsMs = nullptr) {
+        const auto physicsStart = physicsMs ? Clock::now() : Clock::time_point{};
         world_->physics.step(dt, true);
+        if (physicsMs) *physicsMs += milliseconds(physicsStart);
         simulationTime_ += dt;
         movingInvokerCount_ = 0;
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
@@ -785,7 +792,7 @@ private:
             invokerRoutes_[i] = nextRoute;
             invokers_[i] = step.position;
             invokerLodSources_[i] = step.position;
-            groundInvoker(invokers_[i], world_->chunks, planet_.elevationRange(), invokerGround_[i]);
+            groundOnTerrain(invokers_[i], invokerGround_[i]);
             if (step.arrived) returning_[i] = false;
         }
     }
@@ -818,7 +825,7 @@ private:
         const Vec direction = unit(forward * ahead + right * sideways);
         position = moveOnPlanet(planet_, position, direction, opts_.invoker.controlSpeed * elapsed * (faster ? 3 : 1));
         invokerLodSources_[selected_] = position;
-        groundInvoker(position, world_->chunks, planet_.elevationRange(), invokerGround_[selected_]);
+        groundOnTerrain(position, invokerGround_[selected_]);
     }
 
     void trackClipmapMotion(Vec cameraEye, double elapsed) {
@@ -1066,7 +1073,7 @@ private:
             streamBuilt_ = stats.build.built;
         }
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
-            groundInvoker(invokers_[i], world_->chunks, planet_.elevationRange(), invokerGround_[i]);
+            groundOnTerrain(invokers_[i], invokerGround_[i]);
         }
         constrainFreeCamera();
         if (showRanges_ && (force || stats.windowsChanged)) refreshRanges();
@@ -1144,7 +1151,7 @@ private:
             center = target + radial;
             eye = center + offset * distance;
             Vec ground = eye;
-            const bool visibleGround = world_ && groundInvoker(ground, world_->chunks, planet_.elevationRange(), cameraGround_);
+            const bool visibleGround = world_ && groundOnTerrain(ground, cameraGround_);
             const double clearance = visibleGround ? length(ground) + 0.3 - invokerGroundClearance - length(eye)
                                                   : length(planet_.surface(unit(eye))) + 0.3 - length(eye);
             if (clearance > 0) eye = eye + unit(eye) * clearance;
@@ -1916,8 +1923,8 @@ private:
                 std::any_of(forecast.minimumLod.begin(), forecast.minimumLod.end(), [](int lod) { return lod != 0; }))
                 throw std::runtime_error("An unattached Invoker did not request the complete LOD hierarchy");
         };
-        const auto advance = [&] {
-            tick();
+        const auto advance = [&](double* physicsMs = nullptr) {
+            tick(physicsMs);
             if (controlling_ || manualControl_ || movingInvokerCount_ != expectedMoving)
                 throw std::runtime_error("The configured population did not advance together without attach");
         };
@@ -2012,15 +2019,20 @@ private:
         const double warmupMs = waitForTerrain("warmup");
         const double warmupSimulationSeconds = simulationTime_ - warmupSimulationStart;
         if (fineCount() != invokers_.size()) throw std::runtime_error("Warm-up did not load every requested Invoker LOD0");
+        const auto warmupFullRanges = world_->streamingStatus().fullRanges;
+        if (!opts_.invokerLod0Captures && warmupFullRanges != invokers_.size())
+            throw std::runtime_error("Warm-up did not load every requested Invoker range");
         const auto motionStart = invokerLodSources_;
         std::ofstream frames(opts_.captures / "stress-frames.csv");
         frames << "frame,simulation_s,frame_ms,tick_ms,simulation_ticks,moving,invokers,lod0_ready,requested_lod0,update_pending,"
-                  "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,moved_sources,pending_sources\n";
+                  "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,moved_sources,pending_sources,"
+                  "physics_ms,navigation_ms,publication_ms,draw_ms,gpu_ms,present_ms,fence_wait_ms\n";
         std::vector<double> frameTimes, tickTimes, updateTimes;
         std::size_t minReady = invokers_.size(), publications = 0, built = 0;
         constexpr int targetTicks = 600;
         int ticks = 0, frame = 0;
         double accumulator = dt;
+        renderer_->setFramePipelining(true);
         auto previous = Clock::now();
         const auto steadyStart = previous;
         while (ticks < targetTicks) {
@@ -2030,11 +2042,13 @@ private:
             accumulator += elapsed;
             const auto tickStart = Clock::now();
             int frameTicks = 0;
+            double physicsMs = 0;
             while (accumulator >= dt && ticks < targetTicks) {
-                advance(); accumulator -= dt; ++ticks; ++frameTicks;
+                advance(&physicsMs); accumulator -= dt; ++ticks; ++frameTicks;
             }
             const double tickMs = milliseconds(tickStart);
             if (frameTicks) tickTimes.push_back(tickMs / frameTicks);
+            const auto publicationStart = Clock::now();
             const auto published = world_->pollUpdate([&] { return stagePreparedTerrain(false); });
             if (published) {
                 applyTerrain(*published, false);
@@ -2042,11 +2056,15 @@ private:
                     ++publications; built += published->build.built; updateTimes.push_back(published->updateMs);
                 }
             }
+            const double publicationMs = milliseconds(publicationStart);
             const auto view = camera();
             trackClipmapMotion(view.eye, elapsed);
             checkRequest();
             requestTerrainUpdate(view.eye);
+            const auto drawStart = Clock::now();
             drawTerrain(view, {});
+            const double drawMs = milliseconds(drawStart);
+            const auto renderTiming = renderer_->materialGpuTiming();
             const double frameMs = milliseconds(frameStart);
             frameTimes.push_back(frameMs);
             const auto ready = fineCount();
@@ -2056,11 +2074,14 @@ private:
                    << world_->updatePending() << ',' << (published ? published->build.built : 0) << ','
                    << (published ? published->updateMs : 0) << ',' << (published ? published->selectMs : 0) << ','
                    << (published ? published->build.sampleMs : 0) << ',' << (published ? published->build.meshMs : 0)
-                   << ',' << (published ? published->movedSources : 0) << ',' << (published ? published->pendingSources : 0) << '\n';
+                   << ',' << (published ? published->movedSources : 0) << ',' << (published ? published->pendingSources : 0)
+                   << ',' << physicsMs << ',' << tickMs - physicsMs << ',' << publicationMs << ',' << drawMs
+                   << ',' << renderTiming.totalMs << ',' << renderTiming.presentMs << ',' << renderTiming.fenceWaitMs << '\n';
             if (frame % 60 == 0) { frames.flush(); checkpoint("moving", milliseconds(steadyStart)); }
         }
         frames.close();
         const double steadyMs = milliseconds(steadyStart);
+        renderer_->setFramePipelining(false);
         const auto readyBeforeDrain = fineCount();
         double drainMs = 0;
         clipmapForecast_.displacement.clear();
@@ -2097,6 +2118,7 @@ private:
                << "\ncruise_speed_mps=" << settings.cruiseSpeed << "\nprewarmup_all_advance=passed"
                << "\nwarmup_simulation_paused=" << !opts_.invokerMovingLoadCaptures << "\ndrain_simulation_paused=1"
                << "\nwarmup_ms=" << warmupMs << "\nwarmup_lod0_ready=" << invokers_.size()
+               << "\nwarmup_full_ranges=" << warmupFullRanges
                << "\nsteady_simulation_s=" << ticks * dt << "\nsteady_wall_ms=" << steadyMs
                << "\nsteady_ticks=" << ticks << "\nall_ticks_moving=" << expectedMoving
                << "\nmin_surface_displacement_m=" << minDistance << "\nmin_lod0_ready_while_moving=" << minReady
@@ -2112,6 +2134,7 @@ private:
                << "\nprivate_commit_mib=" << memory.PrivateUsage / (1024.0 * 1024.0)
                << "\nclouds=" << opts_.render.cloudsEnabled << "\natmosphere=" << opts_.render.atmosphereEnabled
                << "\nshadows=" << opts_.render.shadowsEnabled << "\ntaa=" << opts_.render.taaEnabled
+               << "\nvsync=" << opts_.render.vsyncEnabled
                << "\nscenarios=passed\n";
         return 0;
     }
@@ -2447,7 +2470,7 @@ private:
             throw std::runtime_error("Detaching did not start the Invoker's return from its current position");
         Vec route = planet_.surface(invokerRoutes_[1].direction(opts_.invoker));
         InvokerGround routeGround;
-        groundInvoker(route, world_->chunks, planet_.elevationRange(), routeGround);
+        groundOnTerrain(route, routeGround);
         if (opts_.invoker.returnSpeed == 0) {
             tick();
             if (length(invokers_[1] - driven) != 0) throw std::runtime_error("Zero return speed did not pause returning");
@@ -2974,7 +2997,7 @@ private:
         if(!cameraTerrain_.valid || length(eye-cameraTerrain_.eye)>1e-8 || cameraTerrain_.revision!=cameraTerrainRevision_) {
             Vec meshPoint=eye;
             const bool nearSurface=length(eye)<planetRadius+planet_.elevationRange().upper+10000;
-            const bool mesh=nearSurface && world_ && groundInvoker(meshPoint,world_->chunks,planet_.elevationRange(),cameraTerrain_.support);
+            const bool mesh=nearSurface && world_ && groundOnTerrain(meshPoint,cameraTerrain_.support);
             cameraTerrain_.radius=std::max(cameraTerrain_.analyticRadius,mesh?length(meshPoint)-invokerGroundClearance:0.0);
             cameraTerrain_.eye=eye;cameraTerrain_.revision=cameraTerrainRevision_;cameraTerrain_.valid=true;
         }

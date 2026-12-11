@@ -642,10 +642,10 @@ Hit triangleRay(const Triangle& triangle, Vec from, Vec to) {
     return hit;
 }
 
-Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owner) {
+Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owner, const TerrainDag* dag) {
     Hit hit;
     const Vec delta = to - from;
-    forChunks(chunks, from, to, {}, [&](const Chunk& chunk) {
+    const auto visit = [&](const Chunk& chunk) {
         const auto test = [&](const Triangle& triangle) {
             const auto candidate = triangleRay(triangle, from, to);
             if (candidate.state != Hit::State::Contact ||
@@ -669,7 +669,12 @@ Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owne
             for (std::size_t i = begin; i < std::min(begin + stride, chunk.triangleCount()); ++i)
                 test(chunk.triangleAt(i));
         }
-    }, &hit.fraction);
+    };
+    if (dag) {
+        dag->trace(from, to, splat(epsilon), [&](Key key, const Storage&) { visit(*chunks.at(key)); }, &hit.fraction);
+    } else {
+        forChunks(chunks, from, to, {}, visit, &hit.fraction);
+    }
     return hit;
 }
 
@@ -872,7 +877,12 @@ public:
         const Box overlap = Box{center, center}.expanded(shape.extents() + splat(contactMargin));
         // Recover contacts with features between the shape probes by projecting onto the field.
         // Only cells touching the surface can pass the signed-distance test.
+        const double cellReach = length(splat(chunk.spacing * 0.5)) + contactMargin + epsilon;
         forIndexedCells(chunk, overlap, false, [&](Key index) {
+            const Vec cellCenter = chunk.box.lo + (asVec(index) + splat(0.5)) * chunk.spacing;
+            // Shape distance is 1-Lipschitz. Skip cells that cannot contain
+            // any point within the contact margin, before loading the field.
+            if (shape.distance(cellCenter - center) > cellReach) return;
             const auto cell = chunk.cell(index);
             if (cell.minimum() > 0 || cell.maximum() < 0) return;
             const Box box{cell.origin, cell.origin + splat(cell.spacing)};
@@ -881,7 +891,9 @@ public:
                 const Vec g = cell.gradient(p);
                 const double square = dot(g, g);
                 if (square < 1e-9) return;
-                p = box.clamp(p - g * (cell.value(p) / square));
+                const Vec next = box.clamp(p - g * (cell.value(p) / square));
+                if (next.x == p.x && next.y == p.y && next.z == p.z) break;
+                p = next;
             }
             if (std::abs(cell.value(p)) < 0.01) add(p, normalAt(cell, p), shape.distance(p - center));
         });
@@ -934,6 +946,10 @@ struct Physics::Impl {
         : method(method), chunks(chunks), dispatcher(&configuration), world(&dispatcher, &broadphase, &solver, &configuration) {
         world.setGravity(btVector3(0, 0, 0));
         world.setForceUpdateAllAabbs(false);
+        // Bullet optimizes a percentage of the whole fixed tree each tick
+        // after bodies go to sleep. Zero percent keeps its minimum of one
+        // operation, independent of the number of resident terrain chunks.
+        broadphase.m_fupdates = 0;
         world.getSolverInfo().m_numIterations = 12;
         for (int type : {SPHERE_SHAPE_PROXYTYPE, CAPSULE_SHAPE_PROXYTYPE, BOX_SHAPE_PROXYTYPE}) {
             dispatcher.registerCollisionCreateFunc(type, CUSTOM_CONCAVE_SHAPE_TYPE, &forward);
@@ -942,7 +958,46 @@ struct Physics::Impl {
     }
     ~Impl() {
         for (auto& body : bodies) world.removeRigidBody(body.body.get());
-        for (auto& item : fixed) world.removeCollisionObject(item.second->object.get());
+        for (auto& item : fixed) removeTerrainProxy(*item.second->object);
+    }
+
+    // Immutable terrain participates in collision through the same DBVT and
+    // dispatcher as before. Keep it out of the dynamics world's object array,
+    // which Bullet walks several times per tick for AABBs and island bookkeeping.
+    void addTerrainProxy(btCollisionObject& object) {
+        btVector3 lo, hi;
+        const auto* shape = object.getCollisionShape();
+        shape->getAabb(object.getWorldTransform(), lo, hi);
+        object.setIslandTag(-1);
+        object.setCompanionId(-2);
+        // DBVT's general insertion assumes the proxy may move. Insert
+        // immutable terrain into the fixed tree immediately, avoiding a
+        // second insertion when the dynamic stage expires two ticks later.
+        auto* proxy = new (btAlignedAlloc(sizeof(btDbvtProxy), 16)) btDbvtProxy(lo, hi, &object, terrainGroup, bodyGroup);
+        proxy->stage = btDbvtBroadphase::STAGECOUNT;
+        proxy->m_uniqueId = ++broadphase.m_gid;
+        const auto volume = btDbvtVolume::FromMM(lo, hi);
+        proxy->leaf = broadphase.m_sets[btDbvtBroadphase::FIXED_SET].insert(volume, proxy);
+        auto*& fixedStage = broadphase.m_stageRoots[btDbvtBroadphase::STAGECOUNT];
+        proxy->links[1] = fixedStage;
+        if (fixedStage) fixedStage->links[0] = proxy;
+        fixedStage = proxy;
+        object.setBroadphaseHandle(proxy);
+
+        // Only rigid bodies can form a pair with terrain. Include sleeping
+        // bodies whose proxies have already moved into the fixed tree.
+        for (const auto& body : bodies) {
+            auto* other = static_cast<btDbvtProxy*>(body.body->getBroadphaseHandle());
+            if (!Intersect(volume, other->leaf->volume)) continue;
+            broadphase.getOverlappingPairCache()->addOverlappingPair(proxy, other);
+            ++broadphase.m_newpairs;
+        }
+    }
+
+    void removeTerrainProxy(btCollisionObject& object) {
+        auto* proxy = object.getBroadphaseHandle();
+        broadphase.destroyProxy(proxy, &dispatcher);
+        object.setBroadphaseHandle(nullptr);
     }
 
     void wakeBodies(Box box) {
@@ -1019,7 +1074,7 @@ void Physics::addTerrain(const Chunk& chunk, Terrain terrain) {
     if (!terrain) return;
     const auto [entry, inserted] = impl_->fixed.try_emplace(chunk.key, std::move(terrain));
     if (!inserted) throw std::logic_error("Terrain collider already registered for this chunk");
-    impl_->world.addCollisionObject(entry->second->object.get(), terrainGroup, bodyGroup);
+    impl_->addTerrainProxy(*entry->second->object);
     impl_->wakeBodies(chunk.box);
     impl_->terrainBytes += entry->second->bytes;
     impl_->meshAabbBytes += entry->second->aabbBytes;
@@ -1029,7 +1084,7 @@ Physics::Terrain Physics::removeTerrain(Key key) {
     auto found = impl_->fixed.find(key);
     if (found == impl_->fixed.end()) return {};
     impl_->wakeBodies(bounds(key));
-    impl_->world.removeCollisionObject(found->second->object.get());
+    impl_->removeTerrainProxy(*found->second->object);
     impl_->terrainBytes -= found->second->bytes;
     impl_->meshAabbBytes -= found->second->aabbBytes;
     auto retired = impl_->fixed.extract(found);

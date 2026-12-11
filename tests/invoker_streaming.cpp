@@ -119,6 +119,15 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("Invoker " + std::to_string(i + 1) + " has no actual fine ground mesh");
                     const auto field = world.physics.ray(point + up * 2, point - up * 2);
                     if (field.state != Hit::State::Contact) throw std::runtime_error("Fine mesh and collision were not published together");
+                    if (dag) {
+                        Vec reference = point, indexed = point;
+                        InvokerGround referenceSupport, indexedSupport;
+                        const auto range = planet.elevationRange();
+                        if (!groundInvoker(reference, world.chunks, range, referenceSupport) ||
+                            !groundInvoker(indexed, world.chunks, range, indexedSupport, world.terrainDag()) ||
+                            !(indexedSupport.owner == referenceSupport.owner) || length(indexed - reference) != 0)
+                            throw std::runtime_error("HashDAG mesh traversal changed the ground hit");
+                    }
                 }
                 if (centersOnly || !status.pending()) {
                     if (steady) std::cout << "settled_move=" << steady << " ms=" << milliseconds(motionStart) << std::endl;

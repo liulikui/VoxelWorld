@@ -83,6 +83,61 @@ DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 �
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-stress results-mars-dag-64-full-memory-verified --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128 --no-clouds --no-atmosphere --no-shadows --no-taa
 ```
 
+### 64 个 Invoker 同时移动时的查看器帧率
+
+2026-12-12，Windows x64 Release，Core i7-13700KF、RTX 4070 Ti SUPER。火星，种子 42，自适应 HashDAG，64 个 Invoker，采样间距 0.0625 m，LOD0 每边 128 个单元。默认云、大气、阴影、TAA 和 VSync 均开启。相机在近地固定位置，场景有 18 个动态刚体。LOD0 和完整范围均达 64/64 后，全员以 1.5 m/s 同时移动 600 个模拟步。平均 FPS 按计时段的总帧数和墙钟时间计算。
+
+原版有 71% 的帧内时间用于固定步模拟。地形构建已在后台运行，主线程上的 Bullet 仍会在每个 60 Hz 模拟步里扫描整套静态地形，做活动 AABB 检查和碰撞岛维护。遇到慢帧时，累积的模拟步会挤到随后一帧执行，形成更长的尾部帧时间。
+
+- 静态地形直接注册到 DBVT 碰撞宽相位，动态刚体保留在 Bullet 的模拟对象数组中。宽相位继续生成地形接触对，退役代理时移除对应的接触对和流形。流式替换仍会唤醒受影响的刚体。[物理注册](src/collision.cpp)
+- 贴地射线直接沿已发布的 HashDAG 查找候选叶节点，从近侧遍历，并用最近命中裁剪后续节点。在候选叶内继续对发布的网格三角形求交。回归测试对照了网格命中位置和所属块。[世界索引](src/terrain_dag.hpp) · [回归测试](tests/invoker_streaming.cpp)
+
+| 指标 | 原版 `f199f50` | 仅优化静态地形注册 | 两项优化后 |
+| --- | ---: | ---: | ---: |
+| 平均帧率（FPS） | 24.1 | 50.4 | 50.8 |
+| 帧时间 P50 / P95（ms） | 35.50 / 74.65 | 16.75 / 33.19 | 16.73 / 31.09 |
+| 每模拟步 P50 / P95（ms） | 11.00 / 16.06 | 8.09 / 13.18 | 7.61 / 12.28 |
+| 每步导航与贴地 P50 / P95（ms） | — | 3.28 / 4.38 | 2.57 / 3.46 |
+| GPU 帧时间 P95（ms） | — | 8.85 | 8.76 |
+| 有变更 LOD 更新的 P95（s） | 2.87 | 2.91 | 2.90 |
+| 移动中最低实际 LOD0 覆盖（个） | 30/64 | 31/64 | 31/64 |
+
+逐帧日志记录主线程物理、导航与贴地、发布、绘制和 GPU 计时。每模拟步耗时按该帧用于模拟的 CPU 时间除以实际执行的步数。绘制时间包含提交和等待，GPU 时间取硬件时间戳。移动结束后排空流式队列，三个版本均验证了 64 个点的细层网格、碰撞和完整范围。原版、仅优化静态地形注册、两项优化的本地逐帧结果分别保存在 `results-mars-dag-64-fps-before`、`results-mars-dag-64-fps-after` 和 `results-mars-dag-64-fps-final`。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-stress results-mars-dag-64-fps-final --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128
+```
+
+### 固定树注册与 DX12 帧间重叠
+
+沿用上节的火星配置、64 个 Invoker、0.0625 m 和每边 128 个 LOD0 单元，三个计时段开始时均为双 64/64。对照表的渲染视口为 1324×527，显示器为 60 Hz。关闭 VSync 的一轮保留相同的渲染和流式设置，统计查看器提交的帧率。
+
+- Bullet 会把新代理先放进动态树，两步后再把未移动的代理迁入固定树。发布大批地形后，这一步会造成物理长帧。地形代理现在直接插入固定树，地形与已注册刚体的重叠对在插入时建立，固定树每步维护预算随 Bullet 的最小值限制为一次。窄相位先用形状距离和单元半对角线筛掉不可能进入接触余量的格子；投影坐标完全收敛时退出迭代。[碰撞实现](src/collision.cpp)
+- DX12 允许一个已提交帧与下一帧的 CPU 模拟重叠。复用命令分配器、修改在用上传资源、发布上传过的地形页，以及读取截图前，都经过 GPU fence。逐帧日志额外记录 `Present` 和等待 fence 的耗时，GPU 时间对应最近完成的帧。[帧提交与回收](src/dx12_renderer.cpp)
+
+| 指标 | 上轮，VSync 开 | 本轮，VSync 开 | 本轮，VSync 关 |
+| --- | ---: | ---: | ---: |
+| 平均帧率（FPS） | 50.8 | 59.9 | 147.9 |
+| 帧时间 P50 / P95 / P99（ms） | 16.73 / 31.09 / 36.50 | 16.58 / 17.39 / 23.28 | 6.12 / 10.12 / 12.50 |
+| 物理每步 P50 / P95（ms） | 4.84 / 9.68 | 2.85 / 5.37 | 2.68 / 5.83 |
+| 物理每步的最大帧内均值（ms） | 90.44 | 17.02 | 45.76 |
+| GPU 帧时间 P95（ms） | 8.76 | 8.71 | 4.65 |
+| 等待 GPU fence P95（ms） | — | 11.83 | 4.32 |
+| 有变更 LOD 更新的 P95（s） | 2.90 | 2.91 | 2.90 |
+| 移动中最低实际 LOD0 覆盖（个） | 31/64 | 31/64 | 31/64 |
+
+更新前后开 VSync 的 GPU 执行时间接近，帧时间长尾的改善主要来自主线程的碰撞和同步路径。三次回放均在同样的轨迹上推进 600 个模拟步，收尾时验证 64/64 的实际细网格接地、碰撞和完整范围。关闭 VSync 时统计提交帧率，显示器刷新率仍为 60 Hz。
+
+同配置最大化窗口后，渲染视口为 1920×773。开启 VSync 实测平均 59.8 FPS，帧时间 P50 / P95 / P99 为 16.65 / 18.26 / 25.42 ms，GPU 帧时间 P95 为 11.75 ms。移动时最低 LOD0 覆盖为 31/64，收尾时恢复双 64/64。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+$scene = @('--clipmap','off','--terrain','mars','--invokers','64','--voxel-density','0.0625','--lod0-range','128')
+& $viewer @scene --capture-invoker-stress results-mars-dag-64-fps-overlap
+& $viewer @scene --capture-invoker-stress results-mars-dag-64-fps-overlap-uncapped --no-vsync
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-mars-dag-64-fps-overlap-maximized'))
+```
+
 ## 自适应 HashDAG 更新优化
 
 2026-12-11 在同一台 Windows x64 Release 工作站上顺序运行初版 `86c099c` 和优化版，使用下节相同的 Classic 回放参数。每档统计 15 次有块变更的同步更新。测量时原有查看器在后台运行，两个版本使用同一回放轨迹和查询输入。

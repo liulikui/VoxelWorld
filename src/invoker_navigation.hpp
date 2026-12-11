@@ -28,7 +28,8 @@ struct InvokerGround {
 // Query published render geometry, not just the analytic height or a different
 // zero-surface approximation. Reuse a supporting triangle until it is exited
 // or its chunk is replaced. Never read the worker's unpublished chunks.
-inline bool groundInvoker(Vec& position, const Chunks& chunks, TerrainElevationRange range, InvokerGround& ground) {
+inline bool groundInvoker(Vec& position, const Chunks& chunks, TerrainElevationRange range, InvokerGround& ground,
+                          const TerrainDag* dag = nullptr) {
     const Vec direction = unit(position);
     const Vec from = direction * (planetRadius + range.upper + 1024);
     const Vec to = direction * (planetRadius + range.lower - 65536);
@@ -37,7 +38,7 @@ inline bool groundInvoker(Vec& position, const Chunks& chunks, TerrainElevationR
     if (owner != chunks.end() && owner->second->revision == ground.revision)
         hit = triangleRay(ground.support, from, to);
     if (hit.state != Hit::State::Contact) {
-        hit = meshRay(chunks, from, to, &ground.support, &ground.owner);
+        hit = meshRay(chunks, from, to, &ground.support, &ground.owner, dag);
         if (hit.state == Hit::State::Contact) ground.revision = chunks.at(ground.owner)->revision;
     }
     ground.ready = hit.state == Hit::State::Contact;

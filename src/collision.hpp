@@ -33,7 +33,8 @@ struct BodyPose {
 using Chunks = std::map<Key, std::unique_ptr<Chunk>>;
 class TerrainDag;
 Hit triangleRay(const Triangle& triangle, Vec from, Vec to);
-Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support = nullptr, Key* owner = nullptr);
+Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support = nullptr, Key* owner = nullptr,
+            const TerrainDag* dag = nullptr);
 Hit fieldRay(const Chunks& chunks, Vec from, Vec to, const TerrainDag* dag = nullptr);
 Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const TerrainDag* dag = nullptr);
 

@@ -1440,6 +1440,11 @@ void selfTest() {
         for (int i = 0; i < 240; ++i) physics.step(1.0 / 60, false);
         check(std::abs(physics.bodyPosition(3).z - stackedHeight) < 0.15,
               "human-scale boxes stack; top z=" + std::to_string(physics.bodyPosition(3).z));
+        auto replacedTerrain = physics.removeTerrain(planeKey);
+        check(physics.terrainContacts() == 0, "removing a terrain proxy clears its manifolds");
+        physics.addTerrain(*chunks.at(planeKey), std::move(replacedTerrain));
+        for (int i = 0; i < 180; ++i) physics.step(1.0 / 60, false);
+        check(physics.terrainContacts() >= 3, "replacing terrain restores contact with already registered bodies");
         physics.removeTerrain(planeKey);
         chunks.clear();
         for (int i = 0; i < 40; ++i) physics.step(1.0 / 60, false);
