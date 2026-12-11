@@ -1,4 +1,5 @@
 #include "collision.hpp"
+#include "terrain_dag.hpp"
 
 #include <btBulletDynamicsCommon.h>
 static_assert(sizeof(btScalar) == sizeof(double), "Earth-scale physics requires double-precision Bullet");
@@ -275,13 +276,13 @@ double firstRoot(const Cell& cell, Vec from, Vec to) {
     return -1;
 }
 
-void rayChunk(const Chunk& chunk, Vec from, Vec delta, Hit& hit) {
+void rayChunk(const Chunk& chunk, const Storage& field, Vec from, Vec delta, Hit& hit) {
     if (chunk.box.contains(from)) {
         const Key start = chunk.cellIndex(from);
         const auto& row = chunk.row(start.y, start.z);
         const std::uint32_t bit = std::uint32_t(1) << start.x;
         if ((row.surface | row.solid) & bit) {
-            const auto cell = chunk.cell(start);
+            const auto cell = chunk.cell(start, field);
             if (cell.value(from) <= epsilon) {
                 hit = {Hit::State::Contact, 0, from, normalAt(cell, from), true};
                 return;
@@ -306,7 +307,7 @@ void rayChunk(const Chunk& chunk, Vec from, Vec delta, Hit& hit) {
     while (first <= last) {
         const double end = std::max(first, std::min({last, exits.x, exits.y, exits.z}));
         if (chunk.row(index.y, index.z).surface & (std::uint32_t(1) << index.x)) {
-            const auto cell = chunk.cell(index);
+            const auto cell = chunk.cell(index, field);
             const double fraction = firstRoot(cell, from + delta * first, from + delta * end);
             if (fraction >= 0) {
                 const double t = first + (end - first) * fraction;
@@ -660,24 +661,37 @@ Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owne
     return hit;
 }
 
-Hit fieldRay(const Chunks& chunks, Vec from, Vec to) {
+namespace {
+template<class Operation>
+void forFieldChunks(const Chunks& chunks, const TerrainDag* dag, Vec from, Vec to, Vec extents, Operation operation) {
+    if (dag) {
+        dag->trace(from, to, extents + splat(epsilon), [&](Key key, const Storage& field) {
+            operation(*chunks.at(key), field);
+        });
+    } else {
+        forChunks(chunks, from, to, extents, [&](const Chunk& chunk) { operation(chunk, *chunk.field); });
+    }
+}
+} // namespace
+
+Hit fieldRay(const Chunks& chunks, Vec from, Vec to, const TerrainDag* dag) {
     Hit hit;
     const Vec delta = to - from;
-    forChunks(chunks, from, to, {}, [&](const Chunk& chunk) {
-        if (!hit.initial) rayChunk(chunk, from, delta, hit);
+    forFieldChunks(chunks, dag, from, to, {}, [&](const Chunk& chunk, const Storage& field) {
+        if (!hit.initial) rayChunk(chunk, field, from, delta, hit);
     });
     return hit;
 }
 
-Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to) {
+Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const TerrainDag* dag) {
     SweepSearch search(shape, from, to);
     // A ray through any point fixed on the shape supplies a verified upper bound.
     // The interval search below still rules out earlier contacts elsewhere on the shape.
-    const Hit center = fieldRay(chunks, from, to);
+    const Hit center = fieldRay(chunks, from, to, dag);
     if (center.initial) return center;
     if (center.state == Hit::State::Contact) {
         const Vec offset = support(shape, center.normal * -1);
-        const Hit extreme = fieldRay(chunks, from + offset, to + offset);
+        const Hit extreme = fieldRay(chunks, from + offset, to + offset, dag);
         search.hit = extreme.fraction < center.fraction ? extreme : center;
         if (search.hit.initial) return search.hit;
     }
@@ -685,20 +699,20 @@ Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to) {
     std::vector<Candidate> candidates;
     const Box initial = Box{from, from}.expanded(search.extents);
     const Vec limit = from + search.delta * search.cutoff();
-    forChunks(chunks, from, limit, search.extents, [&](const Chunk& chunk) {
+    forFieldChunks(chunks, dag, from, limit, search.extents, [&](const Chunk& chunk, const Storage& field) {
         if (search.hit.initial) return;
         double first = 0, last = search.cutoff();
         if (chunk.box.expanded(search.extents).contains(from)) {
             forIndexedCells(chunk, initial, true, [&](Key key) {
                 if (search.hit.initial) return;
-                const auto cell = chunk.cell(key);
+                const auto cell = chunk.cell(key, field);
                 search.visit(cell, Trilinear(cell), {cell.origin, cell.origin + splat(cell.spacing)}, 0, 0);
             });
         }
         if (search.hit.initial || !chunk.surfaceBounds ||
             !clip(chunk.surfaceBounds->expanded(search.extents), from, search.delta, first, last)) return;
         forSweptCells(chunk, from, search.delta, search.extents, first, last, [&](Key key, double enter, double exit) {
-            const Cell cell = chunk.cell(key);
+            const Cell cell = chunk.cell(key, field);
             const Box box = zeroBounds(cell);
             if (clip(box.expanded(search.extents), from, search.delta, enter, exit)) {
                 candidates.push_back({cell, box, enter, exit});
@@ -925,6 +939,7 @@ struct Physics::Impl {
 
     Method method;
     const Chunks& chunks;
+    const TerrainDag* dag{};
     MakeFieldAlgorithm forward{false}, reverse{true};
     btDefaultCollisionConfiguration configuration;
     btCollisionDispatcher dispatcher;
@@ -938,6 +953,11 @@ struct Physics::Impl {
 
 Physics::Physics(Method method, const Chunks& chunks) : impl_(std::make_unique<Impl>(method, chunks)) {}
 Physics::~Physics() = default;
+
+void Physics::setTerrainSource(Method method, const TerrainDag* dag) {
+    impl_->method = method;
+    impl_->dag = dag;
+}
 
 Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
     if (method == Method::Mesh ? chunk.meshEmpty() : !chunk.surfaceBounds) return {};
@@ -1044,7 +1064,7 @@ void Physics::step(double dt, bool radialGravity, Vec gravity) {
 }
 
 Hit Physics::ray(Vec from, Vec to) const {
-    if (impl_->method != Method::Mesh) return fieldRay(impl_->chunks, from, to);
+    if (impl_->method != Method::Mesh) return fieldRay(impl_->chunks, from, to, impl_->dag);
     btCollisionWorld::ClosestRayResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;
@@ -1054,7 +1074,7 @@ Hit Physics::ray(Vec from, Vec to) const {
 }
 
 Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
-    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to);
+    if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to, impl_->dag);
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
     callback.m_collisionFilterMask = terrainGroup;

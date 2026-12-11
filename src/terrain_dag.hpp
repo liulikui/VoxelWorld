@@ -1,0 +1,45 @@
+#pragma once
+
+#include "collision.hpp"
+
+namespace voxel {
+
+// Spatial nodes address immutable sample DAGs. Coordinates and LOD come
+// from the traversal path, so identical subtrees can share an ID.
+class TerrainDag {
+public:
+    TerrainDag(const Layout& layout, const Chunks& live, Chunks& staged,
+               std::size_t& stagedFieldBytes);
+    std::size_t fieldBytes() const { return fieldBytes_; }
+    std::size_t indexBytes() const;
+
+    template<class Visit>
+    void trace(Vec from, Vec to, Vec pad, Visit visit) const {
+        const Vec delta = to - from;
+        const auto descend = [&](const auto& self, Key key, NodeId node) -> void {
+            double first = 0, last = 1;
+            if (!clip(bounds(key).expanded(pad), from, delta, first, last)) return;
+            if (node & leafTag) {
+                visit(key, *fields_[node & ~leafTag]);
+                return;
+            }
+            for (int i = 0; i < 8; ++i) self(self, childKey(key, i), branches_[node][i]);
+        };
+        for (int i = 0; i < 8; ++i) descend(descend, rootKey(i), roots_[i]);
+    }
+
+private:
+    using NodeId = std::uint32_t;
+    using Children = std::array<NodeId, 8>;
+    static constexpr NodeId leafTag = NodeId(1) << 31;
+    Key rootKey(int octant) const;
+    static Key childKey(Key parent, int octant);
+
+    int densityShift_;
+    Children roots_{};
+    std::vector<Children> branches_;
+    std::vector<std::shared_ptr<const Storage>> fields_;
+    std::size_t fieldBytes_{};
+};
+
+} // namespace voxel

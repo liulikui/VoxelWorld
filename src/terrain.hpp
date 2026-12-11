@@ -80,7 +80,7 @@ constexpr int fieldRootLevel() {
     return level;
 }
 constexpr int rootLevel = fieldRootLevel();
-constexpr int lodCount = rootLevel + 7; // Includes the 0.125m grid and full-field fallback windows.
+constexpr int lodCount = rootLevel + 8; // Includes the 0.0625m grid and full-field fallback windows.
 constexpr double fieldSideLength = chunkSize * (1u << (rootLevel + 1));
 static_assert(planetRadius + elevationRange(TerrainPreset::Volcanic).upper < fieldSideLength / 2);
 inline double gridChunkSize(int densityShift) { return std::ldexp(chunkSize, densityShift); }
@@ -174,6 +174,8 @@ public:
 };
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin);
+std::size_t dagFieldHash(const Storage& field);
+bool sameDagField(const Storage& a, const Storage& b);
 
 struct Cell {
     Vec origin;
@@ -195,7 +197,7 @@ struct Chunk {
     Box box;
     double spacing;
     std::array<int, 27> neighborhood;
-    std::unique_ptr<Storage> field;
+    std::shared_ptr<const Storage> field;
     // Mutable construction buffer; published geometry is read through
     // triangles()/triangleAt(), which also support lossless indexed storage.
     std::vector<Triangle> mesh;
@@ -234,6 +236,7 @@ struct Chunk {
     void indexMesh();
     const CellRow& row(int y, int z) const { return rows[rows.size() == 1 ? 0 : std::size_t(z) * cells + y]; }
     Cell cell(Key index) const;
+    Cell cell(Key index, const Storage& storage) const;
     Cell cellAt(Vec p) const;
     Key cellIndex(Vec p) const;
 };
@@ -252,12 +255,23 @@ struct ClipmapWindow {
     bool enabled{true};
 };
 struct ClipmapSlab { Box box; int lod; };
+struct LodSource {
+    Vec center;
+    int minimumLod;
+    bool centerOnly;
+    bool operator==(const LodSource& other) const {
+        return center.x == other.center.x && center.y == other.center.y && center.z == other.center.z &&
+            minimumLod == other.minimumLod && centerOnly == other.centerOnly;
+    }
+};
 inline int layoutDensityShift(const Layout& layout) { return layout.empty() ? 0 : layout.begin()->first.densityShift; }
 Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits = nullptr, int densityShift = 0,
                     std::uint32_t lod0Cells = defaultLod0Cells);
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
                                  TerrainElevationRange range = elevationRange(TerrainPreset::Classic), const Planet* planet = nullptr);
+Layout adaptivePlanetLayout(const Planet& planet, const std::vector<LodSource>& sources,
+                            int densityShift, std::uint32_t lod0Cells, std::size_t& visits);
 std::optional<Key> leafAt(const Layout& layout, Vec point);
 std::vector<Key> intersectingLeaves(const Layout& layout, Box box);
 Layout selectChunks(const std::vector<Vec>& invokers, bool global, int densityShift = 0);

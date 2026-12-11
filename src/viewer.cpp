@@ -55,21 +55,22 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, InvokerOptions> toolbarButtons{{
+constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
-    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}
+    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108}
 }};
 
 struct Options {
     int method{1};
     std::uint64_t seed{42};
     InvokerSettings invoker;
+    bool clipmap{true}, showRanges{};
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     int clipmapCaptureCount{};
@@ -216,6 +217,12 @@ Options readOptions() {
         else if (option == L"--capture-clipmap-loading") {
             result.captures = next(); result.clipmapCaptures = result.clipmapLoadingCaptures = true;
         }
+        else if (option == L"--clipmap") {
+            const auto mode = next();
+            if (mode != L"on" && mode != L"off") throw std::invalid_argument("--clipmap requires on or off");
+            result.clipmap = mode == L"on";
+        }
+        else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
         else if (option == L"--voxel-density" || option == L"--density") result.voxelDensity = parseVoxelDensity(next());
         else if (option == L"--lod0-range") result.lod0Cells = parseLod0Cells(next());
@@ -277,6 +284,7 @@ Options readOptions() {
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
     if(result.render.surfaceLodEnd<=result.render.surfaceLodStart)throw std::invalid_argument("Surface LOD fade end must be greater than start");
     if (result.clipmapCaptures) {
+        if (!result.clipmap) throw std::invalid_argument("Clipmap-specific captures require --clipmap on");
         result.clipmapCaptureCount = result.invoker.count;
         result.invoker.count = std::min(2, result.invoker.count);
     }
@@ -437,6 +445,7 @@ public:
         UpdateWindow(window_);
         renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, !opts_.captures.empty());
         renderer_->setShadowResolution(opts_.render.shadowResolution);
+        showRanges_ = opts_.showRanges;
         rebuild();
     }
 
@@ -729,6 +738,7 @@ private:
             [this](const Chunks& live, const Chunks& staged, const std::vector<Key>& removed) {
                 prepareTerrainPages(live, staged, removed);
             });
+        world_->setClipmapEnabled(opts_.clipmap);
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
         updateTerrain(true);
@@ -1038,17 +1048,29 @@ private:
     void refreshRanges() {
         std::vector<Vertex> lines;
         if (showRanges_) {
-            for (const auto& w : world_->clipmapWindows()) {
-                const auto tint = color(lodColor(w.lod), 255);
+            const double intensity = world_->clipmapEnabled() ? 1.0 : 0.22;
+            const auto appendBox = [&](Box box, int lod) {
+                const auto tint = color(lodColor(lod) * intensity, 255);
                 for (int i = 0; i < 8; ++i) for (int axis = 0; axis < 3; ++axis) {
                     if (i & (1 << axis)) continue;
-                    const Vec a{(i & 1) ? w.box.hi.x : w.box.lo.x, (i & 2) ? w.box.hi.y : w.box.lo.y,
-                                (i & 4) ? w.box.hi.z : w.box.lo.z};
+                    const Vec a{(i & 1) ? box.hi.x : box.lo.x, (i & 2) ? box.hi.y : box.lo.y,
+                                (i & 4) ? box.hi.z : box.lo.z};
                     Vec b = a;
-                    b[axis] = w.box.hi[axis];
+                    b[axis] = box.hi[axis];
                     lines.push_back(vertex(a, {0, 0, 1}, tint));
                     lines.push_back(vertex(b, {0, 0, 1}, tint));
                 }
+            };
+            if (world_->clipmapEnabled()) {
+                for (const auto& w : world_->clipmapWindows()) appendBox(w.box, w.lod);
+            } else {
+                const auto counts = world_->lodCounts();
+                if (counts[rangeDebugLod_] == 0) {
+                    const auto first = std::find_if(counts.begin(), counts.end(), [](int count) { return count > 0; });
+                    rangeDebugLod_ = first == counts.end() ? 0 : int(first - counts.begin());
+                }
+                for (const auto& [key, chunk] : world_->chunks)
+                    if (chunk->lod == rangeDebugLod_) appendBox(chunk->box, chunk->lod);
             }
         }
         renderer_->setClipmapLines(lines);
@@ -1234,17 +1256,34 @@ private:
         opts_.render.taaEnabled = false;
         const auto baseCells = world_->lod0Cells(), expandedCells = baseCells * 2;
         if (!validLod0Cells(expandedCells)) throw std::runtime_error("Capture range is too large to double");
+        const auto rangeView = [&] {
+            auto view = camera();
+            if (world_->clipmapEnabled()) return view;
+            const Vec target = invokerLodSources_.front(), up = unit(target);
+            const auto axes = frameAt(up);
+            view.eye = target + (up + axes[0] * 0.25 + axes[1] * 0.16) * (baseCells * world_->voxelDensity() * 3.5);
+            view.forward = unit(target - view.eye);
+            view.right = unit(cross(view.forward, up));
+            view.up = cross(view.right, view.forward);
+            view.sunDirection = unit(up + view.right * 0.4);
+            view.nearPlane = 0.1;
+            return view;
+        };
         buildObjects();
-        drawTerrain(camera(), objects_, opts_.captures / "lod-range-before.bmp", true);
+        drawTerrain(rangeView(), objects_, opts_.captures / "lod-range-before.bmp", true);
         const auto before = world_->lodCounts();
         std::ofstream report(opts_.captures / "lod-range-validation.txt");
+        report << "clipmap=" << world_->clipmapEnabled() << '\n';
         const auto record = [&](const char* stage) {
             updateFooter();
             report << stage << "_cells_per_edge=" << world_->lod0Cells() << '\n'
                    << stage << "_spacing_m=" << world_->voxelDensity() << '\n'
-                   << stage << "_nominal_side_m=" << world_->lod0Cells() * world_->voxelDensity() << '\n'
-                   << stage << "_window_side_m=" << world_->clipmapWindows().front().box.hi.x - world_->clipmapWindows().front().box.lo.x << '\n'
-                   << stage << "_counts=";
+                   << stage << "_nominal_side_m=" << world_->lod0Cells() * world_->voxelDensity() << '\n';
+            if (world_->clipmapEnabled()) {
+                const auto& box = world_->clipmapWindows().front().box;
+                report << stage << "_window_side_m=" << box.hi.x - box.lo.x << '\n';
+            }
+            report << stage << "_counts=";
             for (const auto count : world_->lodCounts()) report << count << ',';
             const int bytes = WideCharToMultiByte(CP_UTF8, 0, status_.data(), int(status_.size()), nullptr, 0, nullptr, nullptr);
             std::string text(std::size_t(bytes), '\0');
@@ -1260,7 +1299,7 @@ private:
                 if (world_->lodCounts() != before || world_->lod0Cells() != baseCells)
                     throw std::runtime_error("Pending LOD range was published before GPU upload");
                 record("pending");
-                drawTerrain(camera(), objects_, opts_.captures / "lod-range-pending.bmp", true);
+                drawTerrain(rangeView(), objects_, opts_.captures / "lod-range-pending.bmp", true);
             }
             const auto start = Clock::now();
             for (;;) {
@@ -1278,11 +1317,11 @@ private:
         replace(expandedCells);
         if (world_->lodCounts()[0] <= before[0]) throw std::runtime_error("Expanded cell range did not expand resident LOD0 blocks");
         record("expanded");
-        drawTerrain(camera(), objects_, opts_.captures / "lod-range-expanded.bmp", true);
+        drawTerrain(rangeView(), objects_, opts_.captures / "lod-range-expanded.bmp", true);
         replace(baseCells);
         if (world_->lodCounts() != before) throw std::runtime_error("Original cell range did not restore resident block counts");
         record("restored");
-        drawTerrain(camera(), objects_, opts_.captures / "lod-range-restored.bmp", true);
+        drawTerrain(rangeView(), objects_, opts_.captures / "lod-range-restored.bmp", true);
         report << "scenarios=passed\n";
         return 0;
     }
@@ -2404,10 +2443,15 @@ private:
 
     void action(int command) {
         if (command >= Mesh && command <= Vdb) {
+            if (!opts_.clipmap && command == Dag) return;
+            opts_.clipmap = true;
             if (method_ != command - Mesh) {
                 method_ = command - Mesh;
                 rebuild();
-            }
+            } else world_->setClipmapEnabled(true);
+        } else if (command == UseClipmap) {
+            opts_.clipmap = !opts_.clipmap;
+            world_->setClipmapEnabled(opts_.clipmap);
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < LRESULT(voxelDensities.size())) {
@@ -2521,7 +2565,19 @@ private:
         if (code >= '1' && code <= '4') action(int(code - '1' + Mesh));
         else if (code == 'F') action(View);
         else if (code == 'L') action(Tint);
-        else if (code == 'K') action(Ranges);
+        else if (code == 'K') {
+            if (!world_->clipmapEnabled() && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                const auto counts = world_->lodCounts();
+                for (int i = 1; i <= lodCount; ++i) {
+                    const int next = (rangeDebugLod_ + i) % lodCount;
+                    if (counts[next]) { rangeDebugLod_ = next; break; }
+                }
+                showRanges_ = true;
+                refreshRanges();
+                repaintButtons();
+                updateFooter();
+            } else action(Ranges);
+        }
         else if (code == VK_F2) action(Wireframe);
         else if (code == VK_F3) { opts_.render.vsyncEnabled = !opts_.render.vsyncEnabled; updateFooter(); }
         else if (code == VK_F4) {opts_.render.freeCameraGroundGuard=!opts_.render.freeCameraGroundGuard;constrainFreeCamera();updateFooter();}
@@ -2682,7 +2738,7 @@ private:
              << world_->lod0Cells() * world_->voxelDensity() << L" m side)";
         if (world_->lod0Cells() != lod0Cells_ || world_->voxelDensity() != opts_.voxelDensity)
             info << L" -> " << lod0Cells_ << L" cells, " << lod0Cells_ * opts_.voxelDensity << L" m (building)";
-        info << L"   |   " << methodLabels[method_] << L"   |   " << terrainLabels[std::size_t(opts_.terrain)];
+        info << L"   |   " << terrainModeLabel() << L"   |   " << terrainLabels[std::size_t(opts_.terrain)];
         info << L"   |   Step " << world_->voxelDensity() << L"x ("
              << chunkSize / fineCells * world_->voxelDensity() << L" m)";
         if (world_->voxelDensity() != opts_.voxelDensity) info << L" -> " << opts_.voxelDensity << L"x building";
@@ -2748,7 +2804,9 @@ private:
         footerFps_ = fpsInfo.str();
 
         std::wostringstream overview;
-        overview << methodLabels[method_] << L" | " << terrainLabels[std::size_t(opts_.terrain)]
+        overview << terrainModeLabel();
+        if (world_->clipmapEnabled() != opts_.clipmap) overview << L" (switching)";
+        overview << L" | " << terrainLabels[std::size_t(opts_.terrain)]
                  << (paused_ ? L" | Paused" : L" | Running") << (renderer_->isWarp() ? L" | WARP" : L"") << L"\r\n"
                  << L"Invoker " << selected_ + 1 << L"/" << opts_.invoker.count;
         if (freeView_) overview << L" | Free camera " << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
@@ -2777,6 +2835,8 @@ private:
                 << L" m step | " << lod0Cells_ * opts_.voxelDensity << L" m side";
         lodInfo << L"\r\nFull ranges published " << streaming.fullRanges << L"/" << invokers_.size();
         if (streaming.pending() || streaming.invokers != invokers_.size()) lodInfo << L" | Fine centers first, outer rings expanding";
+        if (!world_->clipmapEnabled() && showRanges_)
+            lodInfo << L"\r\nLeaf boundaries at LOD " << rangeDebugLod_ << L" [Shift+K]";
         footerPages_[FooterLod] = lodInfo.str();
 
         std::wostringstream memoryInfo;
@@ -2926,10 +2986,16 @@ private:
         EndPaint(window_, &paintInfo);
     }
 
+    std::wstring terrainModeLabel() const {
+        if (!world_->clipmapEnabled()) return L"Adaptive HashDAG";
+        return std::wstring(methodLabels[method_]) + L" + 3D Clipmap";
+    }
+
     void paintButton(const DRAWITEMSTRUCT& item) const {
         const int button = int(item.CtlID);
         const bool active = (button >= footerCommandFirst && button < footerCommandFirst + FooterPageCount &&
-                             button - footerCommandFirst == footerPage_) || button == method_ + Mesh || (button == View && surface_) ||
+                             button - footerCommandFirst == footerPage_) || button == (opts_.clipmap ? method_ + Mesh : Dag) ||
+                            (button == UseClipmap && opts_.clipmap) || (button == View && surface_) ||
                             (button == Tint && lodTint_) || (button == Ranges && showRanges_) ||
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
@@ -2979,7 +3045,7 @@ private:
                 } else if (command >= Density && command <= TerrainStyle) {
                     if (notification == CBN_SELENDOK || (notification == CBN_SELCHANGE &&
                         !SendMessageW(app->combo(command), CB_GETDROPPEDSTATE, 0, 0))) app->pending_ = command;
-                } else if (command >= Mesh && command <= InvokerOptions && notification == BN_CLICKED) app->pending_ = command;
+                } else if (command >= Mesh && command <= UseClipmap && notification == BN_CLICKED) app->pending_ = command;
                 return 0;
             }
             case WM_CTLCOLOREDIT:
@@ -3055,7 +3121,7 @@ private:
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};
     Planet planet_;
-    int method_, pending_{};
+    int method_, pending_{}, rangeDebugLod_{};
     HWND window_{}, viewport_{};
     std::array<HWND, toolbarButtons.size()> buttons_{};
     std::array<ToolbarCombo, TerrainStyle - Density + 1> combos_{};

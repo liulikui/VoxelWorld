@@ -62,67 +62,13 @@ std::vector<Key> intersectingLeaves(const Layout& layout, Box box) {
     return result;
 }
 
-std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
-                                 const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
-                                 TerrainElevationRange range, const Planet* planet) {
-    visits = 0;
-    if (!rebuild && dirty.empty()) return {};
-    std::array<std::vector<Box>, lodCount - 1> levels;
-    int fallbackLod = 0;
-    for (const auto& window : windows) if (window.enabled && window.lod < int(levels.size())) {
-        levels[window.lod].push_back(window.box);
-        fallbackLod = std::max(fallbackLod, window.lod + 1);
-    }
-    if (!fallbackLod) fallbackLod = gridRootLevel(densityShift);
-    const auto requestedLod = [&](Box box, bool surface) {
-        // Subdividing a uniformly solid or empty node adds no SDF information.
-        if (!surface) return lodCount - 1;
-        for (int lod = 0; lod < int(levels.size()); ++lod) {
-            for (Box window : levels[lod]) if (overlaps(box, window)) return lod;
-        }
-        return fallbackLod;
-    };
-
-    std::set<Key> idealChanges;
-    if (rebuild) ideal.clear();
-    const auto eraseSubtree = [&](const auto& self, Key key) -> void {
-        if (ideal.erase(key)) idealChanges.insert(key);
-        else if (key.level) children(key, [&](Key child) { self(self, child); });
-    };
-    const auto select = [&](const auto& self, Key key, bool force) -> void {
-        const auto box = bounds(key);
-        // A change at this node's own resolution or coarser cannot split it
-        // or undo an existing split: either decision depends on finer levels.
-        if (!force && std::none_of(dirty.begin(), dirty.end(), [&](const ClipmapSlab& slab) {
-                return slab.lod <= key.level && overlaps(box, slab.box);
-            })) return;
-        ++visits;
-        const bool surface = intersectsPlanetShell(key, range) && (!planet || planet->mayContainSurface(box));
-        const int requested = requestedLod(box, surface);
-        const auto previous = ideal.find(key);
-        if (key.level && key.level > requested) {
-            const bool wasLeaf = previous != ideal.end();
-            if (wasLeaf) {
-                ideal.erase(previous);
-                idealChanges.insert(key);
-            }
-            children(key, [&](Key child) { self(self, child, force || wasLeaf); });
-            return;
-        }
-        const int lod = key.level;
-        if (previous != ideal.end() && previous->second == lod) return;
-        if (previous == ideal.end() && key.level && !force) {
-            children(key, [&](Key child) { eraseSubtree(eraseSubtree, child); });
-        }
-        ideal.insert_or_assign(key, lod);
-        idealChanges.insert(key);
-    };
-    roots([&](Key key) { select(select, key, rebuild); }, densityShift);
-    if (!rebuild && idealChanges.empty()) return {};
-
+namespace {
+std::set<Key> balanceLayout(const Layout& ideal, Layout& balanced, const std::set<Key>& idealChanges,
+                            bool rebuild, std::size_t& visits, bool collectChanges = true) {
     // Save only the published leaves touched by the patch or its balance closure.
     std::map<Key, std::optional<int>> previous;
     const auto remember = [&](Key key) {
+        if (!collectChanges) return;
         const auto it = balanced.find(key);
         previous.try_emplace(key, it == balanced.end() ? std::nullopt : std::optional<int>(it->second));
     };
@@ -135,7 +81,7 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         for (const auto& leaf : balanced) previous.emplace(leaf.first, leaf.second);
         balanced = ideal;
         for (const auto& leaf : ideal) {
-            previous.try_emplace(leaf.first, std::nullopt);
+            if (collectChanges) previous.try_emplace(leaf.first, std::nullopt);
             queue.insert(leaf.first);
         }
     } else {
@@ -235,6 +181,108 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         if (next == balanced.end() ? item.second.has_value() : item.second != next->second) changed.insert(item.first);
     }
     return changed;
+}
+} // namespace
+
+std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
+                                 const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
+                                 TerrainElevationRange range, const Planet* planet) {
+    visits = 0;
+    if (!rebuild && dirty.empty()) return {};
+    std::array<std::vector<Box>, lodCount - 1> levels;
+    int fallbackLod = 0;
+    for (const auto& window : windows) if (window.enabled && window.lod < int(levels.size())) {
+        levels[window.lod].push_back(window.box);
+        fallbackLod = std::max(fallbackLod, window.lod + 1);
+    }
+    if (!fallbackLod) fallbackLod = gridRootLevel(densityShift);
+    const auto requestedLod = [&](Box box, bool surface) {
+        // Subdividing a uniformly solid or empty node adds no SDF information.
+        if (!surface) return lodCount - 1;
+        for (int lod = 0; lod < int(levels.size()); ++lod) {
+            for (Box window : levels[lod]) if (overlaps(box, window)) return lod;
+        }
+        return fallbackLod;
+    };
+
+    std::set<Key> idealChanges;
+    if (rebuild) ideal.clear();
+    const auto eraseSubtree = [&](const auto& self, Key key) -> void {
+        if (ideal.erase(key)) idealChanges.insert(key);
+        else if (key.level) children(key, [&](Key child) { self(self, child); });
+    };
+    const auto select = [&](const auto& self, Key key, bool force) -> void {
+        const auto box = bounds(key);
+        // A change at this node's own resolution or coarser cannot split it
+        // or undo an existing split: either decision depends on finer levels.
+        if (!force && std::none_of(dirty.begin(), dirty.end(), [&](const ClipmapSlab& slab) {
+                return slab.lod <= key.level && overlaps(box, slab.box);
+            })) return;
+        ++visits;
+        const bool surface = intersectsPlanetShell(key, range) && (!planet || planet->mayContainSurface(box));
+        const int requested = requestedLod(box, surface);
+        const auto previous = ideal.find(key);
+        if (key.level && key.level > requested) {
+            const bool wasLeaf = previous != ideal.end();
+            if (wasLeaf) {
+                ideal.erase(previous);
+                idealChanges.insert(key);
+            }
+            children(key, [&](Key child) { self(self, child, force || wasLeaf); });
+            return;
+        }
+        const int lod = key.level;
+        if (previous != ideal.end() && previous->second == lod) return;
+        if (previous == ideal.end() && key.level && !force) {
+            children(key, [&](Key child) { eraseSubtree(eraseSubtree, child); });
+        }
+        ideal.insert_or_assign(key, lod);
+        idealChanges.insert(key);
+    };
+    roots([&](Key key) { select(select, key, rebuild); }, densityShift);
+    if (!rebuild && idealChanges.empty()) return {};
+
+    return balanceLayout(ideal, balanced, idealChanges, rebuild, visits);
+}
+
+Layout adaptivePlanetLayout(const Planet& planet, const std::vector<LodSource>& sources,
+                            int densityShift, std::uint32_t lod0Cells, std::size_t& visits) {
+    const int top = gridRootLevel(densityShift);
+    const int levels = lodWindowCount(lod0Cells, densityShift);
+    const double radius = lodSideLength(lod0Cells, densityShift) / 2;
+    const double padding = std::min(radius / 2, gridChunkSize(densityShift)) * 0.625;
+    std::array<std::vector<std::size_t>, lodCount> candidates;
+    for (std::size_t i = 0; i < sources.size(); ++i)
+        if (sources[i].minimumLod < levels) candidates[top].push_back(i);
+    const int fallback = candidates[top].empty() ? top : levels;
+    const auto elevation = planet.elevationRange();
+    Layout ideal, layout;
+    visits = 0;
+    const auto select = [&](const auto& self, Key key) -> void {
+        ++visits;
+        const Box box = bounds(key);
+        if (key.level && intersectsPlanetShell(key, elevation) && planet.mayContainSurface(box)) {
+            auto& nearer = candidates[key.level - 1];
+            nearer.clear();
+            const int finer = key.level - 1;
+            for (std::size_t i : candidates[key.level]) {
+                const auto& source = sources[i];
+                if (source.minimumLod > finer) continue;
+                const int target = source.centerOnly && finer < levels - 1 ? 0 : finer;
+                if (target < source.minimumLod) continue;
+                const double reach = std::ldexp(radius + padding, target);
+                if (box.expanded(splat(reach)).contains(source.center)) nearer.push_back(i);
+            }
+            if (!nearer.empty() || key.level > fallback) {
+                children(key, [&](Key child) { self(self, child); });
+                return;
+            }
+        }
+        ideal.emplace(key, key.level);
+    };
+    roots([&](Key key) { select(select, key); }, densityShift);
+    balanceLayout(ideal, layout, {}, true, visits, false);
+    return layout;
 }
 
 Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits, int densityShift, std::uint32_t lod0Cells) {

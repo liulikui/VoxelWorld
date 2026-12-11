@@ -1,6 +1,6 @@
 #pragma once
 
-#include "collision.hpp"
+#include "terrain_dag.hpp"
 
 #include <functional>
 #include <future>
@@ -11,7 +11,7 @@ namespace voxel {
 struct WorldStats {
     BuildStats build;
     double selectMs{}, updateMs{}, physicsLoadMs{};
-    double retireMs{}, buildMs{}, prepareMs{};
+    double retireMs{}, buildMs{}, prepareMs{}, dagIndexMs{};
     std::size_t windowVisits{}, changedOwners{}, stagingBytes{};
     bool windowsChanged{};
 };
@@ -71,6 +71,8 @@ class World {
 public:
     using TerrainPreparation = std::function<void(const Chunks& live, const Chunks& staged, const std::vector<Key>& removed)>;
     World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {});
+    void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
+    bool clipmapEnabled() const { return publishedClipmapEnabled_; }
     void setVoxelDensity(double density) { densityShift_ = voxelDensityShift(density); }
     double voxelDensity() const { return std::ldexp(1.0, publishedDensityShift_); }
     void setLod0Cells(std::uint32_t cells);
@@ -101,18 +103,22 @@ private:
     struct Batch {
         Clock::time_point start;
         WorldStats stats;
+        bool clipmapEnabled;
+        int densityShift;
+        std::uint32_t lod0Cells;
+        Method method;
         std::vector<Key> build, remove;
         Chunks staged;
+        std::unique_ptr<TerrainDag> dag;
         std::map<Key, Physics::Terrain> colliders;
         StreamingState streaming;
     };
     Batch prepareUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
                         std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast,
-                        std::size_t invokerCount);
+                        std::size_t invokerCount, bool clipmapEnabled);
     StreamingState streamingPlan(ClipmapForecast& forecast, std::size_t invokerCount,
                                  bool global, int densityShift, std::uint32_t cells) const;
-    Batch planUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
-                     std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast);
+    void planUpdate(Batch& batch, const Layout& layout, std::set<Key> changed, bool global, bool replace);
     void build(Batch& batch, const Layout& layout);
     WorldStats publish(Batch batch);
     const Planet& planet_;
@@ -122,7 +128,7 @@ private:
     std::uint32_t lod0Cells_{defaultLod0Cells};
     int publishedDensityShift_{};
     std::uint32_t publishedLod0Cells_{defaultLod0Cells};
-    std::size_t publishedClipmapBytes_{};
+    std::size_t publishedPlannerBytes_{};
     std::array<int, lodCount> lodCounts_{};
     std::size_t fieldBytes_{}, meshBytes_{};
     std::uint64_t terrainRevision_{};
@@ -130,7 +136,10 @@ private:
     bool progressiveStreaming_{};
     double lastUpdateMs_{};
     StreamingState streaming_;
-    Clipmap clipmap_;
+    bool clipmapEnabled_{true}, publishedClipmapEnabled_{true};
+    std::optional<Clipmap> clipmap_;
+    std::vector<LodSource> dagSources_;
+    std::unique_ptr<TerrainDag> dag_;
     std::vector<ClipmapWindow> publishedWindows_;
     TerrainPreparation prepareTerrain_;
     Chunks retiredChunks_;

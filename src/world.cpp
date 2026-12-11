@@ -81,8 +81,8 @@ void visitDifference(KeyBox box, KeyBox other, Visit visit) {
     }
 }
 
-std::size_t fieldSize(const Chunk& chunk) {
-    return (chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow)
+std::size_t fieldSize(const Chunk& chunk, bool includeStorage) {
+    return (includeStorage && chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow)
         + chunk.interiorMesh.capacity() * sizeof(InteriorMeshSpan);
 }
 
@@ -334,9 +334,7 @@ std::size_t Clipmap::bytes() const {
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain)
     : physics(method, chunks), planet_(planet), method_(method), morton_(morton),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
-      clipmap_(densityShift_, planet.elevationRange(), &planet), prepareTerrain_(std::move(prepareTerrain)) {
-    publishedClipmapBytes_ = clipmap_.bytes();
-}
+      prepareTerrain_(std::move(prepareTerrain)) {}
 
 void World::setLod0Cells(std::uint32_t cells) {
     if (!validLod0Cells(cells)) throw std::invalid_argument("LOD0 range must be a power-of-two cell count, at least 32");
@@ -345,7 +343,7 @@ void World::setLod0Cells(std::uint32_t cells) {
 
 World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
                                   std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast,
-                                  std::size_t invokerCount) {
+                                  std::size_t invokerCount, bool clipmapEnabled) {
     try {
         const auto retirement = Clock::now();
         // Destruction of VDB trees and mesh BVHs can be expensive. Detach them
@@ -353,21 +351,73 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         retiredColliders_.clear();
         retiredChunks_.clear();
         const double retireMs = milliseconds(retirement);
-        auto plannedForecast = forecast;
-        auto streaming = streamingPlan(plannedForecast, invokerCount, global, densityShift, lod0Cells);
-        auto batch = planUpdate(sources, global, densityShift, lod0Cells, start, rolling, plannedForecast);
-        batch.streaming = std::move(streaming);
+        Batch batch{};
+        batch.start = start;
+        batch.clipmapEnabled = clipmapEnabled;
+        batch.densityShift = densityShift;
+        batch.lod0Cells = lod0Cells;
+        batch.method = clipmapEnabled ? method_ : Method::Dag;
         batch.stats.retireMs = retireMs;
+        auto plannedForecast = forecast;
+        batch.streaming = streamingPlan(plannedForecast, invokerCount, global || !clipmapEnabled, densityShift, lod0Cells);
+        const bool replace = clipmapEnabled != publishedClipmapEnabled_ && !chunks.empty();
+        Layout adaptive;
+        const Layout* layout = &adaptive;
+        std::set<Key> changed;
+        std::vector<LodSource> nextSources;
+        if (clipmapEnabled) {
+            if (!clipmap_) clipmap_.emplace(densityShift, planet_.elevationRange(), &planet_);
+            clipmap_->setDensityShift(densityShift);
+            const auto revision = clipmap_->windowRevision();
+            changed = clipmap_->update(sources, global, batch.stats.windowVisits, lod0Cells, rolling, plannedForecast);
+            batch.stats.windowsChanged = clipmap_->windowRevision() != revision || recoverPlan_ || replace;
+            layout = &clipmap_->layout();
+        } else {
+            const double radius = lodSideLength(lod0Cells, densityShift) / 2;
+            const double step = std::min(radius / 2, gridChunkSize(densityShift));
+            nextSources.reserve(sources.size());
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                Vec center = sources[i];
+                for (int axis = 0; axis < 3; ++axis)
+                    center[axis] = (std::floor(center[axis] / step) + 0.5) * step;
+                nextSources.push_back({center, i < plannedForecast.minimumLod.size() ? plannedForecast.minimumLod[i] : 0,
+                                      i < plannedForecast.centerOnly.size() && plannedForecast.centerOnly[i]});
+            }
+            if (dag_ && !recoverPlan_ && densityShift == publishedDensityShift_ && lod0Cells == publishedLod0Cells_ &&
+                dagSources_ == nextSources) {
+                const auto preparation = Clock::now();
+                batch.stats.selectMs = milliseconds(batch.start);
+                if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
+                batch.stats.prepareMs = milliseconds(preparation);
+                return batch;
+            }
+            adaptive = adaptivePlanetLayout(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits);
+            for (const auto& [key, chunk] : chunks) if (adaptive.find(key) == adaptive.end()) changed.insert(key);
+            for (const auto& [key, lod] : adaptive) if (chunks.find(key) == chunks.end()) changed.insert(key);
+            batch.stats.windowsChanged = !changed.empty() || !dag_;
+        }
+        planUpdate(batch, *layout, std::move(changed), global || !clipmapEnabled, replace);
         const auto construction = Clock::now();
-        build(batch, clipmap_.layout());
+        build(batch, *layout);
         batch.stats.buildMs = milliseconds(construction);
+        if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
+            const auto indexing = Clock::now();
+            std::size_t addedFieldBytes = 0;
+            batch.dag = std::make_unique<TerrainDag>(*layout, chunks, batch.staged, addedFieldBytes);
+            batch.stats.dagIndexMs = milliseconds(indexing);
+            batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
+        }
         const auto preparation = Clock::now();
         if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
         batch.stats.prepareMs = milliseconds(preparation);
+        if (!clipmapEnabled) {
+            dagSources_ = std::move(nextSources);
+            clipmap_.reset();
+        } else dagSources_ = std::vector<LodSource>{};
         recoverPlan_ = false;
         return batch;
     } catch (...) {
-        clipmap_ = Clipmap(densityShift, planet_.elevationRange(), &planet_);
+        clipmap_.reset();
         recoverPlan_ = true;
         throw;
     }
@@ -418,23 +468,16 @@ TerrainStreamingStatus World::streamingStatus() const {
     return status;
 }
 
-World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int densityShift,
-                              std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast) {
-    Batch batch{};
-    batch.start = start;
-    clipmap_.setDensityShift(densityShift);
-    const auto windowRevision = clipmap_.windowRevision();
-    const auto changed = clipmap_.update(sources, global, batch.stats.windowVisits, lod0Cells, rolling, forecast);
-    batch.stats.windowsChanged = clipmap_.windowRevision() != windowRevision || recoverPlan_;
-    const auto& layout = clipmap_.layout();
+void World::planUpdate(Batch& batch, const Layout& layout, std::set<Key> changed, bool global, bool replace) {
     const auto& published = chunks;
     batch.stats.changedOwners = changed.size();
     auto dirty = changed;
-    if (recoverPlan_) for (const auto& entry : published) dirty.insert(entry.first);
+    if (recoverPlan_ || replace) for (const auto& entry : published) dirty.insert(entry.first);
+    if (replace) for (const auto& entry : layout) dirty.insert(entry.first);
     std::set<Key> neighborProbes;
-    if (!published.empty()) for (const Key key : changed) {
+    if (!replace && !published.empty()) for (const Key key : changed) {
         if (global) {
-            if (!key.level && key.densityShift == densityShift) {
+            if (!key.level && key.densityShift == batch.densityShift) {
                 // Every leaf touching a base chunk owns one of these sectors.
                 // Neighboring changed chunks share probes, so resolve each once.
                 visitBox(window(key, 0), [&](Key probe) { neighborProbes.insert(probe); });
@@ -454,7 +497,7 @@ World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int
         const auto desired = layout.find(key);
         const auto previous = published.find(key);
         if (desired != layout.end()) {
-            if (previous != published.end() && previous->second->lod == desired->second &&
+            if (!replace && previous != published.end() && previous->second->lod == desired->second &&
                 (!intersectsPlanetShell(key, planet_.elevationRange()) ||
                  previous->second->neighborhood == neighborhood(layout, key))) continue;
             batch.build.push_back(key);
@@ -462,7 +505,6 @@ World::Batch World::planUpdate(const std::vector<Vec>& sources, bool global, int
         if (previous != published.end()) batch.remove.push_back(key);
     }
     batch.stats.selectMs = milliseconds(batch.start);
-    return batch;
 }
 
 void World::build(Batch& batch, const Layout& layout) {
@@ -473,6 +515,7 @@ void World::build(Batch& batch, const Layout& layout) {
     // Workers may reuse boundary values across adjacent bricks, but never
     // across a different layout, density or planet generation.
     const auto samplingEpoch = newTerrainSamplingEpoch();
+    const Method previousMethod = publishedClipmapEnabled_ ? method_ : Method::Dag;
     const int workers = std::clamp(tbb::info::default_concurrency() * 3 / 4, 1, 16);
     tbb::task_arena arena(workers);
     arena.execute([&] {
@@ -480,10 +523,10 @@ void World::build(Batch& batch, const Layout& layout) {
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
-                built[i].chunk = buildChunk(planet_, layout, key, method_, morton_, built[i].stats,
-                                            previous == chunks.end() ? nullptr : previous->second.get(), samplingEpoch);
+                built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
+                                            previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(), samplingEpoch);
                 built[i].chunk->indexMesh();
-                built[i].collider = Physics::prepareTerrain(*built[i].chunk, method_);
+                built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
         });
     });
@@ -494,7 +537,7 @@ void World::build(Batch& batch, const Layout& layout) {
         batch.stats.build.meshMs += item.stats.meshMs;
         batch.stats.build.built += item.stats.built;
         batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
-        chunk->fieldBytes = fieldSize(*chunk);
+        chunk->fieldBytes = fieldSize(*chunk, batch.clipmapEnabled);
         batch.stats.stagingBytes += chunkMetadata + chunk->fieldBytes + chunk->meshMemoryBytes()
                                  + Physics::preparedTerrainBytes(item.collider);
         if (item.collider) batch.colliders.emplace(chunk->key, std::move(item.collider));
@@ -525,10 +568,18 @@ WorldStats World::publish(Batch batch) {
         if (collider != batch.colliders.end()) physics.addTerrain(chunk, std::move(collider->second));
     }
     batch.stats.physicsLoadMs = milliseconds(activation);
-    publishedDensityShift_ = clipmap_.densityShift();
-    publishedLod0Cells_ = clipmap_.lod0Cells();
-    publishedClipmapBytes_ = clipmap_.bytes();
-    if (batch.stats.windowsChanged) publishedWindows_ = clipmap_.windows();
+    publishedDensityShift_ = batch.densityShift;
+    publishedLod0Cells_ = batch.lod0Cells;
+    publishedClipmapEnabled_ = batch.clipmapEnabled;
+    publishedPlannerBytes_ = clipmap_ ? clipmap_->bytes() : dagSources_.capacity() * sizeof(LodSource);
+    if (batch.clipmapEnabled) {
+        dag_.reset();
+        if (batch.stats.windowsChanged) publishedWindows_ = clipmap_->windows();
+    } else {
+        if (batch.dag) dag_ = std::move(batch.dag);
+        publishedWindows_ = std::vector<ClipmapWindow>{};
+    }
+    physics.setTerrainSource(batch.method, dag_.get());
     streaming_ = std::move(batch.streaming);
     batch.stats.updateMs = milliseconds(batch.start);
     lastUpdateMs_ = batch.stats.updateMs;
@@ -536,11 +587,11 @@ WorldStats World::publish(Batch batch) {
 }
 
 WorldStats World::update(const std::vector<Vec>& invokers, bool global, std::optional<Vec> camera, ClipmapForecast forecast) {
-    if (building_.valid() || ready_) throw std::logic_error("An asynchronous Clipmap update is pending");
+    if (building_.valid() || ready_) throw std::logic_error("An asynchronous terrain update is pending");
     const auto start = Clock::now();
     auto sources = invokers;
     if (camera) sources.push_back(*camera);
-    return publish(prepareUpdate(sources, global, densityShift_, lod0Cells_, start, false, forecast, invokers.size()));
+    return publish(prepareUpdate(sources, global, densityShift_, lod0Cells_, start, false, forecast, invokers.size(), clipmapEnabled_));
 }
 
 bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling, ClipmapForecast forecast) {
@@ -551,8 +602,8 @@ bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec cam
     // Published chunks are read-only until this worker finishes. Only the worker
     // touches the planner; queries and physics continue using the published chunks.
     building_ = std::async(std::launch::async, [this, densityShift = densityShift_, lod0Cells = lod0Cells_,
-            global, start, rolling, invokerCount = invokers.size(), sources = std::move(sources), forecast = std::move(forecast)] {
-        return prepareUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast, invokerCount);
+            global, start, rolling, clipmapEnabled = clipmapEnabled_, invokerCount = invokers.size(), sources = std::move(sources), forecast = std::move(forecast)] {
+        return prepareUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast, invokerCount, clipmapEnabled);
     });
     return true;
 }
@@ -579,8 +630,9 @@ std::array<int, lodCount> World::lodCounts() const {
 }
 
 TerrainMemory World::terrainMemory() const {
-    return {fieldBytes_, physics.terrainBytes(), meshBytes_, publishedClipmapBytes_ + chunks.size() * chunkMetadata +
-            publishedWindows_.capacity() * sizeof(ClipmapWindow)};
+    return {fieldBytes_ + (dag_ ? dag_->fieldBytes() : 0), physics.terrainBytes(), meshBytes_,
+            publishedPlannerBytes_ + chunks.size() * chunkMetadata + (dag_ ? dag_->indexBytes() : 0) +
+                publishedWindows_.capacity() * sizeof(ClipmapWindow)};
 }
 
 std::size_t World::meshBytes() const {

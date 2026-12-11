@@ -251,7 +251,11 @@ Vec Cell::gradient(Vec p) const {
 }
 
 Cell Chunk::cell(Key index) const {
-    return {box.lo + asVec(index) * spacing, spacing, field->corners(index)};
+    return cell(index, *field);
+}
+
+Cell Chunk::cell(Key index, const Storage& storage) const {
+    return {box.lo + asVec(index) * spacing, spacing, storage.corners(index)};
 }
 
 Key Chunk::cellIndex(Vec p) const {

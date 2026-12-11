@@ -14,7 +14,7 @@ CPU 的 `Vec`、相机、网格顶点、变换、LOD 和碰撞查询均使用 do
 
 `src/shaders/atmosphere.hlsl` 用 df64 求大气射线区间和起点高度，然后沿局部射线求半径平方差，由 `(r² - R²) / (r + R)` 求各积分点的高度。大气默认厚度为 100 公里，采用 Rayleigh/Mie 单次散射、太阳遮挡、视线消光和地形空气透视。每条视线使用 16 个积分样本，每个样本使用 6 个太阳光路径样本。相机与星心先在 CPU double 中相减再拆分，支持带巨大公共平移的行星场景。 [大气散射的相函数和积分关系](https://ebruneton.github.io/precomputed_atmospheric_scattering/atmosphere/functions.glsl)
 
-体素场使用八叉树叶节点覆盖整个星球的包围立方体，当前边界为 ±8,388,608 米，边长 16,777,216 米。每个 Invoker 和摄像机细分同一棵树，重叠区域保留最细层。默认 LOD0 采样间距为 **1 米**，可选 0.125 / 0.25 / 0.5 / 1 / 2 米。全局模式每个采样块固定每边 32 个单元，LOD 每增一级，采样间隔和块边长同时翻倍；相邻块保持 2:1 接缝。纯空气或实心区域通过保守的地形梯度界限认证后保留粗节点，块内常量场和单元行掩码也使用常量存储。
+体素场使用八叉树叶节点覆盖整个星球的包围立方体，当前边界为 ±8,388,608 米，边长 16,777,216 米。每个 Invoker 和摄像机细分同一棵树，重叠区域保留最细层。默认 LOD0 采样间距为 **1 米**，可选 0.0625 / 0.125 / 0.25 / 0.5 / 1 / 2 米。全局模式每个采样块固定每边 32 个单元，LOD 每增一级，采样间隔和块边长同时翻倍；相邻块保持 2:1 接缝。纯空气或实心区域通过保守的地形梯度界限认证后保留粗节点，块内常量场和单元行掩码也使用常量存储。
 
 相邻叶节点在面、边、角保持 2:1 采样间距平衡，边界场值从粗层一致插值，细网格边界贴合对应粗 Marching Cubes 单元的轮廓。四种后端都从这些叶节点生成网格，粗层同样参与地形查询与碰撞。原生查看器默认启用此全局分层覆盖；CLI 使用 `--global` 启用，未指定时保留局部窗口基准模式。`--global --obj` 导出的全部三角形均来自体素场，不再附加远景球网格。天空着色器只负责大气，不再绘制或写入替代地面的解析球面；线框模式先写实体网格深度，避免背面线条穿透。地形起伏、撞击坑和 Invoker 移动仍保持原来的米级空间尺度。
 
@@ -309,6 +309,7 @@ python scripts/validate-material-captures.py results-materials
 
 | 设置 | LOD0 采样间距 | 全场逻辑网格每边单元数 | 默认 range=128 的名义边长 |
 | --- | --- | --- | --- |
+| `0.0625` | 0.0625 米 | 2²⁸ | 8 米 |
 | `0.125` | 0.125 米 | 2²⁷ | 16 米 |
 | `0.25` | 0.25 米 | 2²⁶ | 32 米 |
 | `0.5` | 0.5 米 | 2²⁵ | 64 米 |
@@ -317,7 +318,7 @@ python scripts/validate-material-captures.py results-materials
 
 切换后在后台重建体素场、网格和碰撞，完成后统一替换；摄像机、刚体位置及速度继续保留。range 的单元数量保持不变，实际覆盖米数随间隔同步变化，星球尺寸和全场边界不变。状态栏显示已发布的间隔、单元数和实际边长，重建期间另显示目标值。切换后端和 Reset 会保留选择。
 
-原生查看器和命令行基准都支持 `--voxel-density`（也接受 `--density`），其值现在是 LOD0 的米制采样间隔；`--lod0-range` 是全局 clipmap 的每边单元数。
+原生查看器和命令行基准都支持 `--voxel-density`（也接受 `--density`），其值现在是 LOD0 的米制采样间隔；`--lod0-range` 是全局模式中 LOD0 的名义每边单元数。
 
 ```powershell
 .\build-windows-native\dist\VoxelWorldViewer.exe --voxel-density 0.5 --lod0-range 256
@@ -345,7 +346,22 @@ CLI 的 `settings.txt` 保存采样间隔、range 单元数、名义边长与半
 
 连续移动时，查看器根据各 Invoker 和相机速度预测窗口位置，每批为每个源独立滚动一个窗口和一个轴，处理进出窗口的切片及 2:1 接缝。顶点着色、GPU 打包和 Bullet 碰撞体在后台准备，GPU 按帧上传完成后统一发布，旧数据保留到替换就绪。更改范围同时更新全场回退层，防止远端留在旧分辨率。状态栏 `LOD blocks 0/1/2/3/4+` 是已发布的块数；`LOD0 128 cells/edge (64 m side)` 表示 0.5 米间隔下的已发布范围，重建时显示目标单元数与米数。暂停模拟仍可更新地形。
 
-`--capture-lod-ranges DIRECTORY` 验证当前 range → 两倍 range → 原 range，保存四张对照图和 `lod-range-validation.txt`；报告同时记录采样间隔、名义边长、含余量的窗口边长及块数。可以使用 `--lod0-range 64` 快速检查发布过程，也可配合 `--terrain mars`、`--voxel-density 0.5` 检查其他地形和间隔。CPU 集成测试覆盖五档间隔、4096 单元的换算、全场覆盖、稀疏合并、相邻 LOD 接缝、滚动预测、运行时切换以及刚体状态保留。
+`--capture-lod-ranges DIRECTORY` 验证当前 range → 两倍 range → 原 range，保存四张对照图和 `lod-range-validation.txt`；报告同时记录采样间隔、名义边长、含余量的窗口边长及块数。可以使用 `--lod0-range 64` 快速检查发布过程，也可配合 `--terrain mars`、`--voxel-density 0.5` 检查其他地形和间隔。CPU 集成测试覆盖六档间隔、4096 单元的换算、全场覆盖、稀疏合并、相邻 LOD 接缝、滚动预测、运行时切换以及刚体状态保留。
+
+### 自适应 HashDAG
+
+查看器的 **3D Clipmap** 按钮可在运行中切换。关闭后，Invoker 和摄像机直接驱动自适应八叉树细分。重叠区域采用较细的请求，远区保留粗层，相邻叶保持 2:1 过渡。切换时继续使用当前的渲染和碰撞数据，等新批次上传后一起发布，刚体和摄像机状态保留。
+
+世界级 DAG 按内容合并相同的八叉树分支和叶字段。叶内以 2×2×2 样本为最小数据组，对样本和内部节点去重，保留浮点样本精度。RayCast、球体、胶囊和盒体 ShapeCast 从世界 DAG 遍历到叶字段，渲染仍使用同一批字段提取的网格。
+
+按 **K** 查看已发布边界。Clipmap 模式显示窗口，HashDAG 模式显示实际驻留的叶 AABB，默认显示 LOD0，按 **Shift+K** 循环查看其他已驻留的层级。命令行可用 `--show-ranges` 启动时显示。
+
+```powershell
+.\build-windows-native\dist\VoxelWorldViewer.exe --clipmap off --voxel-density 0.0625 --lod0-range 64 --show-ranges
+.\build-windows-native\dist\voxel_world.exe --compare-terrain --voxel-density 0.0625 --lod0-range 64 --frames 21 --queries 96 --stream-every 2 --bodies 0 --out results-hashdag
+```
+
+查看器和命令行默认开启 Clipmap。开启时 `--scheme dag` 使用 Clipmap 驱动的块内 HashDAG，关闭时启用世界级 HashDAG。命令行 `--compare-terrain` 对同一回放依次运行 Grid + 3D Clipmap、自适应 HashDAG。复跑参数和实测结果见 [BENCHMARK.md](BENCHMARK.md)。
 
 ### 多 Invoker 加载与内存优化（2026-11-30）
 

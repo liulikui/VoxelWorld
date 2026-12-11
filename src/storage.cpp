@@ -24,6 +24,7 @@ public:
     float get(int, int, int) const override { return value_; }
     std::array<float, 8> corners(Key) const override { std::array<float, 8> r; r.fill(value_); return r; }
     std::size_t bytes() const override { return sizeof(*this); }
+    float value() const { return value_; }
 private:
     float value_;
 };
@@ -77,10 +78,21 @@ private:
 using NodeId = std::uint32_t;
 using Children = std::array<NodeId, 8>;
 
+std::uint32_t floatBits(float value) {
+    if (value == 0) value = 0;
+    std::uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+std::size_t appendHash(std::size_t hash, std::uint32_t word) {
+    return (hash ^ word) * std::size_t(0x100000001b3ULL);
+}
+
 struct ChildrenHash {
     std::size_t operator()(const Children& children) const {
         std::size_t h = 0xcbf29ce484222325ULL;
-        for (NodeId child : children) h = (h ^ child) * 0x100000001b3ULL;
+        for (NodeId child : children) h = appendHash(h, child);
         return h;
     }
 };
@@ -89,49 +101,69 @@ class HashDag final : public Storage {
 public:
     HashDag(int count, const std::vector<float>& values) {
         while (size_ < count) size_ *= 2;
-        std::unordered_map<std::uint32_t, NodeId> leaves;
-        std::unordered_map<Children, NodeId, ChildrenHash> branches;
-        auto leaf = [&](float value) {
-            if (value == 0) value = 0;  // Canonicalize negative zero.
-            std::uint32_t bits;
-            std::memcpy(&bits, &value, sizeof(bits));
-            const auto [it, inserted] = leaves.try_emplace(bits, leafTag | NodeId(values_.size()));
-            if (inserted) values_.push_back(value);
+        std::unordered_map<std::uint32_t, NodeId> uniformIds;
+        std::unordered_map<Children, NodeId, ChildrenHash> branches, tiles;
+        const auto uniform = [&](std::uint32_t bits) {
+            const auto [it, inserted] = uniformIds.try_emplace(bits, uniformTag | NodeId(uniform_.size()));
+            if (inserted) {
+                uniform_.push_back(bits);
+                hash_ = appendHash(hash_, bits);
+            }
             return it->second;
         };
-        const NodeId outside = leaf(background);
-        auto build = [&](auto& self, int x, int y, int z, int size) -> NodeId {
-            if (x >= count || y >= count || z >= count) return outside;
-            if (size == 1) return leaf(values[linear(count, x, y, z)]);
-            const int half = size / 2;
-            Children children{};
-            for (int i = 0; i < 8; ++i) {
-                children[i] = self(self, x + (i & 1) * half, y + ((i >> 1) & 1) * half,
-                                   z + (i >> 2) * half, half);
+        const auto intern = [&](auto& ids, auto& nodes, const Children& words, NodeId tag) {
+            const auto [it, inserted] = ids.try_emplace(words, tag | NodeId(nodes.size()));
+            if (inserted) {
+                nodes.push_back(words);
+                for (const auto word : words) hash_ = appendHash(hash_, word);
             }
-            if ((children[0] & leafTag) && std::all_of(children.begin() + 1, children.end(),
-                    [&](NodeId child) { return child == children[0]; })) return children[0];
-            const auto [it, inserted] = branches.try_emplace(children, NodeId(nodes_.size()));
-            if (inserted) nodes_.push_back(children);
             return it->second;
+        };
+        const auto backgroundBits = floatBits(background);
+        const NodeId outside = uniform(backgroundBits);
+        const auto build = [&](const auto& self, int x, int y, int z, int size) -> NodeId {
+            if (x >= count || y >= count || z >= count) return outside;
+            if (size == 1) return uniform(floatBits(values[linear(count, x, y, z)]));
+            Children words{};
+            const int half = size / 2;
+            if (size == 2) {
+                // Retain exact bits in an aligned 2^3 sample tile. Common tiles
+                // share an ID without interning each individual float.
+                for (int i = 0; i < 8; ++i) {
+                    const int sx = x + (i & 1), sy = y + ((i >> 1) & 1), sz = z + (i >> 2);
+                    words[i] = sx < count && sy < count && sz < count
+                        ? floatBits(values[linear(count, sx, sy, sz)]) : backgroundBits;
+                }
+                if (identical(words)) return uniform(words[0]);
+                return intern(tiles, tiles_, words, tileTag);
+            }
+            for (int i = 0; i < 8; ++i) {
+                words[i] = self(self, x + (i & 1) * half, y + ((i >> 1) & 1) * half,
+                                z + (i >> 2) * half, half);
+            }
+            if ((words[0] & uniformTag) && identical(words)) return words[0];
+            return intern(branches, branches_, words, 0);
         };
         root_ = build(build, 0, 0, 0, size_);
-        nodes_.shrink_to_fit();
-        values_.shrink_to_fit();
+        hash_ = appendHash(appendHash(hash_, root_), size_);
+        branches_.shrink_to_fit();
+        tiles_.shrink_to_fit();
+        uniform_.shrink_to_fit();
     }
-    float get(int x, int y, int z) const override {
-        return sample(root_, size_ / 2, {x, y, z});
-    }
+
+    float get(int x, int y, int z) const override { return sample(root_, size_ / 2, {x, y, z}); }
+
     std::array<float, 8> corners(Key p) const override {
         const int differing = (p.x ^ (p.x + 1)) | (p.y ^ (p.y + 1)) | (p.z ^ (p.z + 1));
         NodeId node = root_;
         int bit = size_ / 2;
-        for (; bit > differing && !(node & leafTag); bit /= 2) node = descend(node, bit, p);
+        for (; bit > differing && !(node & tags); bit /= 2) node = branches_[node][octant(bit, p)];
         std::array<float, 8> result;
-        if (node & leafTag) {
-            result.fill(values_[node & ~leafTag]);
-        } else if (bit == 1) {
-            for (int i = 0; i < 8; ++i) result[i] = values_[nodes_[node][i] & ~leafTag];
+        if (node & uniformTag) {
+            result.fill(fromBits(uniform_[node & ~tags]));
+        } else if (node & tileTag) {
+            const auto& tile = tiles_[node & ~tags];
+            std::memcpy(result.data(), tile.data(), sizeof(tile));
         } else {
             for (int i = 0; i < 8; ++i) {
                 result[i] = sample(node, bit, {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)});
@@ -139,21 +171,41 @@ public:
         }
         return result;
     }
+
     std::size_t bytes() const override {
-        return sizeof(*this) + nodes_.capacity() * sizeof(Children) + values_.capacity() * sizeof(float);
+        return sizeof(*this) + (branches_.capacity() + tiles_.capacity()) * sizeof(Children)
+            + uniform_.capacity() * sizeof(std::uint32_t);
     }
+    std::size_t hash() const { return hash_; }
+    bool equals(const HashDag& other) const {
+        return root_ == other.root_ && size_ == other.size_ && branches_ == other.branches_ &&
+            tiles_ == other.tiles_ && uniform_ == other.uniform_;
+    }
+
 private:
-    NodeId descend(NodeId node, int bit, Key p) const {
-        const int child = ((p.x & bit) != 0) | (((p.y & bit) != 0) << 1) | (((p.z & bit) != 0) << 2);
-        return nodes_[node][child];
+    static bool identical(const Children& words) {
+        return std::all_of(words.begin() + 1, words.end(), [&](auto word) { return word == words[0]; });
+    }
+    static float fromBits(std::uint32_t bits) {
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+    static int octant(int bit, Key p) {
+        return ((p.x & bit) != 0) | (((p.y & bit) != 0) << 1) | (((p.z & bit) != 0) << 2);
     }
     float sample(NodeId node, int bit, Key p) const {
-        for (; !(node & leafTag); bit /= 2) node = descend(node, bit, p);
-        return values_[node & ~leafTag];
+        for (; !(node & tags); bit /= 2) node = branches_[node][octant(bit, p)];
+        if (node & uniformTag) return fromBits(uniform_[node & ~tags]);
+        return fromBits(tiles_[node & ~tags][octant(1, p)]);
     }
-    static constexpr NodeId leafTag = NodeId(1) << 31;
-    std::vector<Children> nodes_;
-    std::vector<float> values_;
+
+    static constexpr NodeId uniformTag = NodeId(1) << 31;
+    static constexpr NodeId tileTag = NodeId(1) << 30;
+    static constexpr NodeId tags = uniformTag | tileTag;
+    std::vector<Children> branches_, tiles_;
+    std::vector<std::uint32_t> uniform_;
+    std::size_t hash_{0xcbf29ce484222325ULL};
     NodeId root_{};
     int size_{1};
 };
@@ -204,6 +256,21 @@ private:
 };
 
 }  // namespace
+
+std::size_t dagFieldHash(const Storage& field) {
+    if (const auto* value = dynamic_cast<const Constant*>(&field)) return floatBits(value->value());
+    return dynamic_cast<const HashDag&>(field).hash();
+}
+
+bool sameDagField(const Storage& a, const Storage& b) {
+    if (&a == &b) return true;
+    if (const auto* value = dynamic_cast<const Constant*>(&a)) {
+        const auto* other = dynamic_cast<const Constant*>(&b);
+        return other && floatBits(value->value()) == floatBits(other->value());
+    }
+    const auto* other = dynamic_cast<const HashDag*>(&b);
+    return other && dynamic_cast<const HashDag&>(a).equals(*other);
+}
 
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin) {
