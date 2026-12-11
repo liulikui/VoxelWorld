@@ -179,6 +179,34 @@
   </ul>
 </section>
 
+<!-- ================= SSVDAG：镜像等价 ================= -->
+<section class="card" id="secSym" style="margin-top:24px">
+  <div class="demo-head">
+    <h2>SSVDAG：在哈希去重之上，再认出「镜像等价」</h2>
+    <div class="ctrl">
+      <button id="btnSym">暂停</button>
+      <button id="btnSymStep">单步</button>
+    </div>
+  </div>
+  <div class="sub">现实地形里大量子树是<b>同一个东西的镜像</b>：内容确实不同，哈希对不上，SVDAG 只能各存一份。SSVDAG 认为「镜像后相同」也算等价。</div>
+
+  <canvas id="cvSym"></canvas>
+
+  <div class="chips">
+    <span class="chip">SVDAG 分支节点<b id="sSvdag">2</b></span>
+    <span class="chip hot">SSVDAG 分支节点<b id="sSsvdag">2</b></span>
+    <span class="chip cold">分支节点省掉<b id="sSaved">0%</b></span>
+  </div>
+  <div class="event" id="sEvent">…</div>
+
+  <ul class="rulelist">
+    <li><b>镜像就是下标重排。</b>子节点按 (x,y,z) 三个 bit 编号，沿 X 镜像等于把每个子节点下标换成 i^1，沿 Y 换成 i^2，沿 Z 换成 i^4。所以「套一次镜像」不需要重走整棵子树，只是把 8 个孩子 ID 按固定顺序换个位。</li>
+    <li><b>intern 表要查 4 个键。</b>节点自身的 8 元组算一个哈希；再把 8 元组按 X / Y / Z 三种镜像各重排一次、各算一个哈希。四条路径任意一条命中已有节点就复用，复用时多记 3 bit（一位一个轴），告诉遍历时该按哪个方向把子树翻回来。</li>
+    <li><b>顺带还能压指针。</b>原论文发现共享节点的引用次数分布极不均匀，于是把小热门节点排到前面、用变长比特编码子指针；论文里完整的波音 777 模型做到亚毫米精度、单卡常驻实时带阴影渲染。</li>
+    <li><b>和本仓库的关系。</b>仓库里的 HashDAG 现在只做「完全相同」这一条路径，镜像等价还没接进来——地形这种左右重复的结构，这是最直接的一块增量。</li>
+  </ul>
+</section>
+
 <!-- ================= 静态结构 ================= -->
 <div class="grid2">
   <!-- 左：Grid + Clipmap -->
@@ -928,6 +956,182 @@
       : "未 intern：同样的子树按位置各存一份（21 个节点）";
   }
 
+  // ================= SSVDAG：镜像等价 =================
+  var SW = 1120, SH = 446;
+  var cvSym = document.getElementById("cvSym");
+  var ctxS = ctxOfSize(cvSym, SW, SH);
+  var symClock = 0, symPlaying = true;
+  var SYM_LOOP = 8.0;
+
+  // 八种"内容"用字母 a..h 表示；B 的排列正好是 A 沿 X 轴镜像（相邻两个换位）
+  var SYM_A = [0,1,2,3,4,5,6,7];
+  var SYM_B = [1,0,3,2,5,4,7,6];
+  var SYM_LTR = "abcdefgh";
+  function symCol(i){ return "hsl(" + (i * 42 + 16) + ",44%,60%)"; }
+  function sSmooth(a, b, x){
+    var t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  }
+  function symText(ctx, s, x, y, color, font){
+    ctx.font = font || "12px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = color;
+    ctx.fillText(s, x, y);
+  }
+
+  // 画一行 8 个子节点；swap 在 0..1 之间时，相邻两个先上下错开再换位
+  function symRow(ctx, x0, y, base, swap, alpha){
+    var CW = 30, GAP = 4, PITCH = CW + GAP;
+    for (var i = 0; i < 8; i++){
+      var ci = base[(swap > 0.5) ? (i ^ 1) : i];
+      var dy = 0;
+      if (swap > 0 && swap < 1) dy = (i % 2 === 0 ? -1 : 1) * 15 * Math.sin(Math.PI * swap);
+      var cx = x0 + i * PITCH;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = symCol(ci);
+      iRRect(ctx, cx, y + dy, CW, CW, 6); ctx.fill();
+      ctx.strokeStyle = "rgba(6,10,16,.7)"; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.fillStyle = "rgba(10,14,20,.82)";
+      ctx.font = "600 13px 'Microsoft YaHei', sans-serif";
+      ctx.fillText(SYM_LTR[ci], cx + 11, y + dy + 20);
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function symParent(ctx, cx, cy, label, color, alpha){
+    iNode(ctx, cx, cy, 11, color, alpha);
+    ctx.globalAlpha = alpha;
+    ctx.font = "600 12px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "rgba(8,12,18,.85)";
+    ctx.fillText(label, cx - 4, cy + 4);
+    ctx.globalAlpha = 1;
+  }
+
+  function symFan(ctx, cx, topY, x0, rowY, alpha){
+    for (var i = 0; i < 8; i++){
+      iEdge(ctx, cx, topY, x0 + i * 34 + 15, rowY, "rgba(255,255,255,.16)", alpha, 0);
+    }
+  }
+
+  function renderSym(){
+    var ctx = ctxS;
+    ctx.clearRect(0, 0, SW, SH);
+    ctx.fillStyle = "#0b1016"; ctx.fillRect(0, 0, SW, SH);
+
+    var t = symClock % SYM_LOOP;
+    var tail = 1 - sSmooth(6.6, 7.4, t);              // 结尾整体回退，形成循环
+    var swap = sSmooth(1.2, 2.7, t) * tail;
+    var fold = sSmooth(3.8, 4.7, t) * tail;
+
+    iPanel(ctx, 16, 44, 520, 368, "SVDAG：只合并「完全相同」的子树", "8 元组不同 → 哈希不同 → 各存一份", "#dfe7ee");
+    iPanel(ctx, 576, 44, 528, 368, "SSVDAG：镜像后相同也算同一个", "多查 3 个镜像哈希 → 命中就只存一份 + 方向标志", "#c9a6ff");
+
+    var LX0 = 142, RX0 = 706, LC = 276, RC = 840;
+    var A_ROW = 140, B_ROW = 250;
+
+    // ---------- 左：SVDAG，两行内容不一样，两条路都留 ----------
+    symFan(ctx, LC, 134, LX0, A_ROW, 1);
+    symParent(ctx, LC, 124, "A", "#93a6b6", 1);
+    symRow(ctx, LX0, A_ROW, SYM_A, 0, 1);
+
+    symFan(ctx, LC, 234, LX0, B_ROW, 1);
+    symParent(ctx, LC, 224, "B", "#93a6b6", 1);
+    symRow(ctx, LX0, B_ROW, SYM_B, 0, 1);
+
+    // 中间的"对不上"
+    ctx.font = "600 15px 'Microsoft YaHei', sans-serif";
+    var badGlow = 0.86 + 0.14 * Math.sin(t / SYM_LOOP * 12.566);
+    ctx.fillStyle = "rgba(226,109,89," + badGlow.toFixed(2) + ")";
+    ctx.fillText("哈希(A) ≠ 哈希(B)", LC - 62, 205);
+    ctx.font = "12px 'Microsoft YaHei', sans-serif";
+    symText(ctx, "同样是 8 个孩子，排列不同就不是同一个节点", LX0 - 30, 372, "#8fa4b4");
+    symText(ctx, "镜像关系在 SVDAG 里不是等价关系 → 省不下来", LX0 - 30, 396, "#8fa4b4");
+
+    // ---------- 右：SSVDAG，先重排，再合并 ----------
+    var bAlpha = 1 - 0.65 * fold;      // 合并后不抹掉，留成"指向同一个节点"的影子
+    symFan(ctx, RC, 134, RX0, A_ROW, 1);
+    symParent(ctx, RC, 124, "A", "#c9a6ff", 1);
+    symRow(ctx, RX0, A_ROW, SYM_A, 0, 1);
+
+    symFan(ctx, RC, 234, RX0, B_ROW, bAlpha);
+    symParent(ctx, RC, 224, "B", "#93a6b6", bAlpha);
+    symRow(ctx, RX0, B_ROW, SYM_B, swap, bAlpha);
+
+    if (swap > 0.98 && fold < 0.5){
+      ctx.strokeStyle = "rgba(122,214,160,.9)";
+      ctx.lineWidth = 2;
+      iRRect(ctx, RX0 - 8, B_ROW - 8, 280, 46, 8); ctx.stroke();
+      ctx.font = "600 13px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "rgba(122,214,160,.95)";
+      ctx.fillText("✓ 逐格相同", RX0 + 196, B_ROW - 12);
+    }
+
+    if (fold > 0.02){
+      // 右侧一条竖线：B 这一格现在引用的是 A 那个节点
+      var ax = RX0 + 282;
+      ctx.globalAlpha = fold;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(ax, B_ROW + 44);
+      ctx.lineTo(ax, A_ROW + 2);
+      ctx.strokeStyle = "rgba(201,166,255,.8)"; ctx.lineWidth = 1.6; ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(ax - 4, A_ROW + 12); ctx.lineTo(ax, A_ROW + 2); ctx.lineTo(ax + 4, A_ROW + 12);
+      ctx.stroke();
+
+      ctx.save();
+      ctx.font = "11px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "rgba(201,166,255,.85)";
+      ctx.fillText("同一个节点", ax - 62, 324);
+      ctx.restore();
+
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = "rgba(201,166,255,.45)"; ctx.lineWidth = 1.2;
+      iRRect(ctx, RX0 - 8, B_ROW - 8, 280, 46, 8); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+
+      iRRect(ctx, RC + 26, 104, 62, 22, 6);
+      ctx.fillStyle = "rgba(201,166,255,.18)"; ctx.fill();
+      ctx.strokeStyle = "rgba(201,166,255,.85)"; ctx.lineWidth = 1.2; ctx.stroke();
+      ctx.font = "600 12px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "#c9a6ff";
+      ctx.fillText("mirror-X", RC + 34, 119);
+    }
+
+    // 文案随进度切换
+    if (fold > 0.6){
+      ctx.font = "600 15px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "rgba(201,166,255,.95)";
+      ctx.fillText("命中：B 的 8 元组按 i^1 重排后 = A", RX0 - 60, 205);
+      symText(ctx, "只存 1 个分支节点，B 处只多 3 bit 方向标志", RX0 - 30, 372, "#8fa4b4");
+      symText(ctx, "整个子树连同下面的后代一起复用", RX0 - 30, 396, "#8fa4b4");
+    } else if (swap > 0.9){
+      ctx.font = "600 15px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "rgba(122,214,160,.95)";
+      ctx.fillText("按 X 轴镜像 ↔ 相邻两个子节点互换", RX0 - 84, 205);
+      symText(ctx, "重排只是换下标顺序，不重算任何体素", RX0 - 30, 372, "#8fa4b4");
+      symText(ctx, "重排完哈希一致 → 可以进同一张 intern 表", RX0 - 30, 396, "#8fa4b4");
+    } else {
+      ctx.font = "600 15px 'Microsoft YaHei', sans-serif";
+      ctx.fillStyle = "rgba(201,166,255,.9)";
+      ctx.fillText("先算 4 个哈希：原样 / X / Y / Z", RX0 - 60, 205);
+      symText(ctx, "每层多 3 次 8 元组的重排 + 哈希，代价很低", RX0 - 30, 372, "#8fa4b4");
+      symText(ctx, "一旦命中，省掉的是一整棵子树", RX0 - 30, 396, "#8fa4b4");
+    }
+
+    ctx.font = "11.5px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#5f7383";
+    ctx.fillText("下标重排规则：沿 X 镜像 i → i^1，沿 Y → i^2，沿 Z → i^4；三个轴可叠加，8 种朝向正好用 3 bit 表示", 16, 434);
+
+    el3.sSvdag.textContent = "2";
+    el3.sSsvdag.textContent = fold > 0.6 ? "1" : "2";
+    el3.sSaved.textContent = fold > 0.6 ? "50%" : "0%";
+    if (fold > 0.6) el3.sEvent.textContent = "镜像哈希命中：A、B 合成 1 个分支节点，B 侧改成带 mirror-X 标志的引用";
+    else if (swap > 0.9) el3.sEvent.textContent = "重排后 a b c d e f g h 逐格对上：B 的 8 元组哈希与 A 相等";
+    else el3.sEvent.textContent = "A、B 是镜像关系但不是同一份内容：普通 SVDAG 只能各存一份";
+  }
+
   // ================= 统计面板 =================
   var el = {
     cTotal: document.getElementById("cTotal"), cIn: document.getElementById("cIn"),
@@ -940,6 +1144,10 @@
   var el2 = {
     iTreeN: document.getElementById("iTreeN"), iDagN: document.getElementById("iDagN"),
     iSaved: document.getElementById("iSaved"), iEvent: document.getElementById("iEvent")
+  };
+  var el3 = {
+    sSvdag: document.getElementById("sSvdag"), sSsvdag: document.getElementById("sSsvdag"),
+    sSaved: document.getElementById("sSaved"), sEvent: document.getElementById("sEvent")
   };
 
   function syncStats(){
@@ -966,6 +1174,7 @@
     renderClip();
     renderDag();
     renderIntern();
+    renderSym();
   }
 
   // ================= 主循环 =================
@@ -1013,6 +1222,7 @@
     lastTs = ts;
     if (playing && dt > 0){ advance(dt); tickFlashes(dt); }
     if (internPlaying && dt > 0) internClock += dt;
+    if (symPlaying && dt > 0) symClock += dt;
     render();
   }
 
@@ -1051,6 +1261,18 @@
     internPlaying = false; btnIntern.textContent = "播放";
     internClock += 0.8;
     renderIntern();
+  });
+
+  // SSVDAG 面板自己的播放控制
+  var btnSym = document.getElementById("btnSym");
+  btnSym.addEventListener("click", function(){
+    symPlaying = !symPlaying;
+    btnSym.textContent = symPlaying ? "暂停" : "播放";
+  });
+  document.getElementById("btnSymStep").addEventListener("click", function(){
+    symPlaying = false; btnSym.textContent = "播放";
+    symClock += 0.8;
+    renderSym();
   });
 
   reset();
