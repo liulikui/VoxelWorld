@@ -78,6 +78,13 @@ private:
 using NodeId = std::uint32_t;
 using Children = std::array<NodeId, 8>;
 
+constexpr auto tileBitCounts = [] {
+    std::array<std::uint8_t, 256> counts{};
+    for (unsigned mask = 1; mask < counts.size(); ++mask)
+        counts[mask] = std::uint8_t(counts[mask >> 1] + (mask & 1));
+    return counts;
+}();
+
 std::uint32_t floatBits(float value) {
     if (value == 0) value = 0;
     std::uint32_t bits;
@@ -179,6 +186,7 @@ public:
         };
         root_ = build(build, 0, 0, 0, size_);
         hash_ = appendHash(appendHash(hash_, root_), size_);
+        if (deferred_ && !tiles_.empty()) packTiles();
         branches_.shrink_to_fit();
         tiles_.shrink_to_fit();
         uniform_.shrink_to_fit();
@@ -200,8 +208,13 @@ public:
         if (node & uniformTag) {
             result.fill(fromBits(uniform_[node & ~tags]));
         } else if (node & tileTag) {
-            const auto& tile = tiles_[node & ~tags];
-            std::memcpy(result.data(), tile.data(), sizeof(tile));
+            const auto index = node & ~tags;
+            if (packedTiles_) {
+                const auto tile = packedTiles_->headers[index];
+                auto exact = packedTiles_->values.begin() + tile.offset;
+                for (int i = 0; i < 8; ++i)
+                    result[i] = tile.finiteMask & (1u << i) ? fromBits(*exact++) : deferredSign(tile.negativeMask, i);
+            } else std::memcpy(result.data(), tiles_[index].data(), sizeof(Children));
         } else {
             for (int i = 0; i < 8; ++i) {
                 result[i] = sample(node, bit, {p.x + (i & 1), p.y + ((i >> 1) & 1), p.z + (i >> 2)});
@@ -214,7 +227,7 @@ public:
 
     std::size_t bytes() const override {
         return sizeof(*this) + (branches_.capacity() + tiles_.capacity()) * sizeof(Children)
-            + uniform_.capacity() * sizeof(std::uint32_t);
+            + uniform_.capacity() * sizeof(std::uint32_t) + (packedTiles_ ? packedTiles_->bytes() : 0);
     }
     std::size_t hash() const {
         if (!deferred_) return static_cast<std::size_t>(hash_);
@@ -226,11 +239,57 @@ public:
         if (deferred_ != other.deferred_ || (deferred_ && (origin_.x != other.origin_.x || origin_.y != other.origin_.y ||
                                                           origin_.z != other.origin_.z || spacing_ != other.spacing_)))
             return false;
-        return root_ == other.root_ && size_ == other.size_ && branches_ == other.branches_ &&
-            tiles_ == other.tiles_ && uniform_ == other.uniform_;
+        if (root_ != other.root_ || size_ != other.size_ || branches_ != other.branches_ ||
+            tiles_ != other.tiles_ || uniform_ != other.uniform_ || bool(packedTiles_) != bool(other.packedTiles_)) return false;
+        return !packedTiles_ || (packedTiles_->headers == other.packedTiles_->headers &&
+                                 packedTiles_->values == other.packedTiles_->values);
     }
 
 private:
+    struct PackedTiles {
+        struct Header {
+            std::uint16_t offset;
+            std::uint8_t finiteMask, negativeMask;
+            bool operator==(Header other) const {
+                return offset == other.offset && finiteMask == other.finiteMask && negativeMask == other.negativeMask;
+            }
+        };
+        std::vector<Header> headers;
+        std::vector<std::uint32_t> values;
+        std::size_t bytes() const {
+            return sizeof(*this) + headers.capacity() * sizeof(Header) + values.capacity() * sizeof(std::uint32_t);
+        }
+    };
+
+    void packTiles() {
+        auto packed = std::make_unique<PackedTiles>();
+        packed->headers.reserve(tiles_.size());
+        packed->values.reserve(tiles_.size() * 8);
+        const auto infinity = std::numeric_limits<float>::infinity();
+        const auto positiveBits = floatBits(infinity), negativeBits = floatBits(-infinity);
+        for (const auto& tile : tiles_) {
+            if (packed->values.size() > std::numeric_limits<std::uint16_t>::max()) return;
+            PackedTiles::Header header{std::uint16_t(packed->values.size()), 0, 0};
+            for (int i = 0; i < 8; ++i) {
+                if (tile[i] == negativeBits) header.negativeMask |= std::uint8_t(1u << i);
+                else if (tile[i] != positiveBits) {
+                    header.finiteMask |= std::uint8_t(1u << i);
+                    packed->values.push_back(tile[i]);
+                }
+            }
+            packed->headers.push_back(header);
+        }
+        packed->values.shrink_to_fit();
+        if (packed->bytes() >= tiles_.size() * sizeof(Children)) return;
+        packedTiles_ = std::move(packed);
+        std::vector<Children>().swap(tiles_);
+    }
+
+    static float deferredSign(unsigned negativeMask, int i) {
+        const auto infinity = std::numeric_limits<float>::infinity();
+        return negativeMask & (1u << i) ? -infinity : infinity;
+    }
+
     float exactSample(float value, Key p) const {
         return deferred_ && std::isinf(value) ? deferred_->sdf(origin_ + asVec(p) * spacing_) : value;
     }
@@ -249,7 +308,13 @@ private:
     float sample(NodeId node, int bit, Key p) const {
         for (; !(node & tags); bit /= 2) node = branches_[node][octant(bit, p)];
         if (node & uniformTag) return fromBits(uniform_[node & ~tags]);
-        return fromBits(tiles_[node & ~tags][octant(1, p)]);
+        const auto index = node & ~tags;
+        const int corner = octant(1, p);
+        if (!packedTiles_) return fromBits(tiles_[index][corner]);
+        const auto tile = packedTiles_->headers[index];
+        const unsigned bitMask = 1u << corner;
+        if (!(tile.finiteMask & bitMask)) return deferredSign(tile.negativeMask, corner);
+        return fromBits(packedTiles_->values[std::size_t(tile.offset) + tileBitCounts[tile.finiteMask & (bitMask - 1)]]);
     }
 
     static constexpr NodeId uniformTag = NodeId(1) << 31;
@@ -257,6 +322,7 @@ private:
     static constexpr NodeId tags = uniformTag | tileTag;
     std::vector<Children> branches_, tiles_;
     std::vector<std::uint32_t> uniform_;
+    std::unique_ptr<PackedTiles> packedTiles_;
     const Planet* deferred_;
     Vec origin_;
     double spacing_;

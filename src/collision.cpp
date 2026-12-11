@@ -113,15 +113,6 @@ void forChunks(const Chunks& chunks, Vec from, Vec to, Vec extents, Operation op
     }
 }
 
-template<class Operation>
-void forCells(const Chunk& chunk, Box area, Operation operation) {
-    const Key lo = chunk.cellIndex(area.lo - splat(epsilon));
-    const Key hi = chunk.cellIndex(area.hi + splat(epsilon));
-    for (int z = lo.z; z <= hi.z; ++z) for (int y = lo.y; y <= hi.y; ++y) {
-        for (int x = lo.x; x <= hi.x; ++x) operation(chunk.cell({x, y, z}));
-    }
-}
-
 int trailingBit(std::uint32_t bits) {
 #if defined(_MSC_VER)
     unsigned long index;
@@ -653,14 +644,30 @@ Hit triangleRay(const Triangle& triangle, Vec from, Vec to) {
 
 Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owner) {
     Hit hit;
+    const Vec delta = to - from;
     forChunks(chunks, from, to, {}, [&](const Chunk& chunk) {
-        for (const auto& triangle : chunk.triangles()) {
+        const auto test = [&](const Triangle& triangle) {
             const auto candidate = triangleRay(triangle, from, to);
             if (candidate.state != Hit::State::Contact ||
-                (hit.state == Hit::State::Contact && candidate.fraction >= hit.fraction)) continue;
+                (hit.state == Hit::State::Contact && candidate.fraction >= hit.fraction)) return;
             hit = candidate;
             if (support) *support = triangle;
             if (owner) *owner = chunk.key;
+        };
+        if (!chunk.indexedMesh || chunk.indexedMesh->rayGroups.empty()) {
+            for (const auto& triangle : chunk.triangles()) test(triangle);
+            return;
+        }
+        const auto& groups = chunk.indexedMesh->rayGroups;
+        constexpr auto stride = IndexedMesh::trianglesPerRayGroup;
+        for (std::size_t group = 0; group < groups.size(); ++group) {
+            const Box box = groups[group];
+            double first = 0, last = hit.fraction;
+            // Match the triangle test's tolerance at edges of large cells.
+            if (!clip(box.expanded(splat(epsilon) + (box.hi - box.lo) * 2e-9), from, delta, first, last)) continue;
+            const auto begin = group * stride;
+            for (std::size_t i = begin; i < std::min(begin + stride, chunk.triangleCount()); ++i)
+                test(chunk.triangleAt(i));
         }
     }, &hit.fraction);
     return hit;
@@ -864,7 +871,9 @@ public:
         }
         const Box overlap = Box{center, center}.expanded(shape.extents() + splat(contactMargin));
         // Recover contacts with features between the shape probes by projecting onto the field.
-        forCells(chunk, overlap, [&](const Cell& cell) {
+        // Only cells touching the surface can pass the signed-distance test.
+        forIndexedCells(chunk, overlap, false, [&](Key index) {
+            const auto cell = chunk.cell(index);
             if (cell.minimum() > 0 || cell.maximum() < 0) return;
             const Box box{cell.origin, cell.origin + splat(cell.spacing)};
             Vec p = box.clamp(center);
@@ -912,6 +921,7 @@ struct Physics::PreparedTerrain {
     std::unique_ptr<btCollisionShape> shape;
     std::unique_ptr<btCollisionObject> object;
     std::size_t bytes{};
+    std::size_t aabbBytes{};
 };
 
 struct Physics::Impl {
@@ -953,6 +963,7 @@ struct Physics::Impl {
     btDiscreteDynamicsWorld world;
     std::map<Key, Terrain> fixed;
     std::size_t terrainBytes{};
+    std::size_t meshAabbBytes{};
     std::vector<Body> bodies;
 };
 
@@ -979,9 +990,10 @@ Physics::Terrain Physics::prepareTerrain(const Chunk& chunk, Method method) {
         }
         auto bvh = std::make_unique<btBvhTriangleMeshShape>(fixed.triangles.get(), true);
         bvh->setMargin(btScalar(contactMargin));
+        fixed.aabbBytes = bvh->getOptimizedBvh()->calculateSerializeBufferSize();
         fixed.bytes = sizeof(btTriangleMesh) + sizeof(btBvhTriangleMeshShape)
                     + chunk.triangleCount() * (3 * sizeof(btVector3) + 3 * sizeof(int))
-                    + bvh->getOptimizedBvh()->calculateSerializeBufferSize();
+                    + fixed.aabbBytes;
         fixed.shape = std::move(bvh);
         transform.setOrigin(bullet(origin));
     } else {
@@ -1010,6 +1022,7 @@ void Physics::addTerrain(const Chunk& chunk, Terrain terrain) {
     impl_->world.addCollisionObject(entry->second->object.get(), terrainGroup, bodyGroup);
     impl_->wakeBodies(chunk.box);
     impl_->terrainBytes += entry->second->bytes;
+    impl_->meshAabbBytes += entry->second->aabbBytes;
 }
 
 Physics::Terrain Physics::removeTerrain(Key key) {
@@ -1018,6 +1031,7 @@ Physics::Terrain Physics::removeTerrain(Key key) {
     impl_->wakeBodies(bounds(key));
     impl_->world.removeCollisionObject(found->second->object.get());
     impl_->terrainBytes -= found->second->bytes;
+    impl_->meshAabbBytes -= found->second->aabbBytes;
     auto retired = impl_->fixed.extract(found);
     return std::move(retired.mapped());
 }
@@ -1102,6 +1116,10 @@ Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
 
 std::size_t Physics::terrainBytes() const {
     return impl_->terrainBytes;
+}
+
+std::size_t Physics::meshAabbBytes() const {
+    return impl_->meshAabbBytes;
 }
 
 }  // namespace voxel

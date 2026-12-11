@@ -57,6 +57,7 @@ public:
     Hit ray(Vec from, Vec to) const;
     Hit sweep(const Shape& shape, Vec from, Vec to) const;
     std::size_t terrainBytes() const;
+    std::size_t meshAabbBytes() const;
 private:
     friend class World;
     void setTerrainSource(Method method, const TerrainDag* dag);

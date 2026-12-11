@@ -985,13 +985,14 @@ private:
                 const double rock = std::clamp(2.4 * (1 - dot(normal, up)), 0.0, 1.0);
                 return packVertex(vertex(point, normal, color({height, rock, craterMaterial}, chunk.lod)));
             };
-            if (!chunk.meshIndices.empty()) {
+            if (const auto& mesh = chunk.indexedMesh) {
                 // CPU meshes have already deduplicated exact vertices. Bake
                 // geology and normals once before expanding the upload stream.
                 indexedVertices.clear();
-                indexedVertices.reserve(chunk.meshVertices.size());
-                for (Vec point : chunk.meshVertices) indexedVertices.push_back(bakeVertex(point));
-                for (const auto& triangle : chunk.meshIndices) for (auto index : triangle)
+                indexedVertices.reserve(mesh->vertexCount());
+                for (std::size_t i = 0; i < mesh->vertexCount(); ++i)
+                    indexedVertices.push_back(bakeVertex(mesh->vertexAt(i, chunk.box.lo, chunk.spacing)));
+                for (std::size_t i = 0; i < mesh->triangleCount(); ++i) for (auto index : mesh->triangleIndices(i))
                     prepared.vertices.push_back(indexedVertices[index]);
                 continue;
             }
@@ -1942,15 +1943,21 @@ private:
         if (opts_.invokerContractCaptures) return 0;
 
         std::ofstream progress(opts_.captures / "stress-progress.csv");
-        progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges\n";
+        progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges,"
+                    "voxel_mib,mesh_aabb_mib,cpu_mesh_mib,collision_mib,metadata_mib,gpu_process_mib\n";
         const auto checkpoint = [&](const char* phase, double elapsed) {
             PROCESS_MEMORY_COUNTERS_EX memory{};
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+            const auto terrain = world_->terrainMemory();
+            const auto gpu = renderer_->gpuMemoryInfo();
+            constexpr double mib = 1024.0 * 1024.0;
             const bool simulating = (opts_.invokerMovingLoadCaptures && std::strcmp(phase, "warmup") == 0) ||
                 std::strcmp(phase, "moving") == 0 || std::strcmp(phase, "before_warmup") == 0;
             progress << phase << ',' << elapsed << ',' << (simulating ? movingInvokerCount_ : 0) << ',' << invokers_.size() << ','
-                     << fineCount() << ',' << memory.WorkingSetSize / (1024.0 * 1024.0) << ','
-                     << memory.PrivateUsage / (1024.0 * 1024.0) << ',' << triangles_ << ',' << world_->streamingStatus().fullRanges << '\n';
+                     << fineCount() << ',' << memory.WorkingSetSize / mib << ','
+                     << memory.PrivateUsage / mib << ',' << triangles_ << ',' << world_->streamingStatus().fullRanges << ','
+                     << terrain.fields / mib << ',' << terrain.meshAabb / mib << ',' << terrain.meshes / mib << ','
+                     << terrain.physics / mib << ',' << terrain.metadata / mib << ',' << gpu.usage / mib << '\n';
             progress.flush();
         };
         checkpoint("before_warmup", 0);
@@ -2865,7 +2872,10 @@ private:
                  << L" cells/edge (" << world_->lod0Cells() * world_->voxelDensity() << L" m side)";
         if (world_->lod0Cells() != lod0Cells_ || world_->voxelDensity() != opts_.voxelDensity)
             overview << L" | New range/step building (see LOD)";
-        overview << std::fixed << std::setprecision(1) << L"\r\nTerrain RAM est. " << memory.total() / mib << L" MiB | Process RAM ";
+        const bool meshBackend = world_->clipmapEnabled() && methods[method_] == Method::Mesh;
+        overview << std::fixed << std::setprecision(1) << L"\r\n"
+                 << (meshBackend ? L"Mesh AABB " : L"Voxel data ") << (meshBackend ? memory.meshAabb : memory.fields) / mib
+                 << L" MiB | CPU surface mesh " << memory.meshes / mib << L" MiB | Process RAM ";
         if (haveProcessMemory)
             overview << process.WorkingSetSize / mib << L" MiB | Commit " << process.PrivateUsage / mib << L" MiB";
         else overview << L"N/A";
@@ -2903,8 +2913,9 @@ private:
                        << L" | Peak RAM " << process.PeakWorkingSetSize / mib;
         else memoryInfo << L"N/A";
         memoryInfo << L"\r\nTerrain est. MiB: Total " << memory.total() / mib
-                   << L" | Fields " << memory.fields / mib << L" | Meshes " << memory.meshes / mib
-                   << L"\r\nTerrain est. MiB: Collision " << memory.physics / mib << L" | Metadata " << memory.metadata / mib
+                   << L" | Voxel data " << memory.fields / mib << L" | CPU surface mesh " << memory.meshes / mib
+                   << L"\r\nTerrain est. MiB: Collision " << memory.physics / mib << L" (Mesh AABB " << memory.meshAabb / mib
+                   << L") | Metadata " << memory.metadata / mib
                    << L"\r\nGPU allocations MiB: Material detail " << gpu.materialBytes / mib << L" | Atlas " << gpu.atlasBytes / mib;
         footerPages_[FooterMemory] = memoryInfo.str();
 

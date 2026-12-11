@@ -82,8 +82,7 @@ void visitDifference(KeyBox box, KeyBox other, Visit visit) {
 }
 
 std::size_t fieldSize(const Chunk& chunk, bool includeStorage) {
-    return (includeStorage && chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow)
-        + chunk.interiorMesh.capacity() * sizeof(InteriorMeshSpan);
+    return (includeStorage && chunk.field ? chunk.field->bytes() : 0) + chunk.rows.capacity() * sizeof(CellRow);
 }
 
 constexpr std::size_t chunkMetadata = sizeof(Chunk) + sizeof(Chunks::value_type) + mapNodeOverhead;
@@ -641,7 +640,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
                 built[i].chunk = buildChunk(planet_, layout, key, batch.method, morton_, built[i].stats,
                                             previous == chunks.end() || previousMethod != batch.method ? nullptr : previous->second.get(),
                                             samplingEpoch, adaptive, previousDag);
-                built[i].chunk->indexMesh();
+                built[i].chunk->indexMesh(adaptive != nullptr);
                 built[i].collider = Physics::prepareTerrain(*built[i].chunk, batch.method);
             }
         });
@@ -763,9 +762,9 @@ std::array<int, lodCount> World::lodCounts() const {
 }
 
 TerrainMemory World::terrainMemory() const {
-    return {fieldBytes_ + (dag_ ? dag_->fieldBytes() : 0), physics.terrainBytes(), meshBytes_,
-            publishedPlannerBytes_ + chunks.size() * chunkMetadata + (dag_ ? dag_->indexBytes() : 0) +
-                publishedWindows_.capacity() * sizeof(ClipmapWindow)};
+    return {fieldBytes_ + (dag_ ? dag_->fieldBytes() + dag_->indexBytes() : 0), physics.terrainBytes(), meshBytes_,
+            publishedPlannerBytes_ + chunks.size() * chunkMetadata + publishedWindows_.capacity() * sizeof(ClipmapWindow),
+            physics.meshAabbBytes()};
 }
 
 std::size_t World::meshBytes() const {

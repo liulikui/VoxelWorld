@@ -58,6 +58,29 @@ DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 �
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-lod0 results-mars-dag-64-motion-upload-default-dx12 --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128
 ```
 
+### 完整范围驻留的内存
+
+完整范围压测使用火星、种子 42、64 个 Invoker、0.0625 m 采样间距和每边 128 个 LOD0 单元。回放先等到 LOD0 与完整范围均达到 64/64，再以 1.5 m/s 连续巡航 10 秒模拟时间。Win64 Release，Intel Core i7-13700KF，DX12 对照关闭云、大气、阴影和 TAA。
+
+| 首次 LOD0 与完整范围均为 64/64 | `29fec84` | 内存优化后 |
+| --- | ---: | ---: |
+| 进程工作集，GiB | 30.19 | 11.76 |
+| 进程私有提交，GiB | 31.20 | 12.62 |
+| 全部范围加载时间，s | 98.25 | 99.49 |
+| 已发布的表面三角形 | 206,304,453 | 206,304,453 |
+
+优化后同一时刻的计量为体素数据 7.06 GiB、CPU 表面网格 2.91 GiB、碰撞 82.6 MiB、其他地形元数据 200.9 MiB。DXGI 的进程 GPU 用量为 902.0 MiB。逐次发布后的分类数据见 `stress-progress.csv`。
+
+两轮分别用 21.40 和 10.03 秒墙钟推进 10 秒模拟时间。巡航期间的单批更新 P95 为 4.92 → 2.84 秒，采样批数分别为 7 和 4。进程峰值工作集为 36.96 → 14.23 GiB。优化后移动期间最低有 31/64 个点保持 LOD0，停下后滚动批次用 12.21 秒让全部点追平，随后用 8.45 秒发布压测要求的非滚动验证快照。两轮最终快照均通过 64/64 的细层覆盖校验，三角形总数也一致。
+
+- 火星窄带块在网格和单元分类完成后，将可重算且远离活动单元的样本收为符号。活动单元角点与跨 LOD 插值边界保留精确值。无表面且无粗层接缝的块只用一个符号。DAG 的混合样本组用掩码和连续的精确值存储，读到省略样本时按世界格点重新求 SDF。刚体接触搜索先用已有的活动单元掩码筛出有表面的单元，再读取角点。[采样](src/terrain.cpp) · [块内 DAG](src/storage.cpp) · [刚体接触](src/collision.cpp)
+- 自适应 HashDAG 的 CPU 网格保存格点上的两个坐标和剩下一个坐标的原始 double 位。接缝上的通用顶点保留原始三个 double。能放进 16 位的顶点索引使用 16 位，其他网格保留 32 位索引。接地射线先查每组 64 个三角形的包围盒，再解码候选顶点。回归逐位比较解码后的三角形坐标。[网格存储](src/terrain.cpp) · [网格射线](src/collision.cpp) · [完整性测试](tests/terrain_mesh_reuse.cpp)
+- Overview 按当前后端显示 `Voxel data` 或 `Mesh AABB`，并列出 CPU 表面网格、进程内存和 GPU 用量。Memory 页给出细分。体素数据含 SDF、占用掩码及 HashDAG 世界索引，Mesh AABB 是 Mesh BVH 碰撞项中的树结构估算，GPU 数值是 DXGI 报告的进程用量。进程工作集已涵盖常驻的 CPU 地形分配。[内存显示](src/viewer.cpp) · [地形内存计量](src/world.cpp)
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-stress results-mars-dag-64-full-memory-verified --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128 --no-clouds --no-atmosphere --no-shadows --no-taa
+```
+
 ## 自适应 HashDAG 更新优化
 
 2026-12-11 在同一台 Windows x64 Release 工作站上顺序运行初版 `86c099c` 和优化版，使用下节相同的 Classic 回放参数。每档统计 15 次有块变更的同步更新。测量时原有查看器在后台运行，两个版本使用同一回放轨迹和查询输入。

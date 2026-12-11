@@ -71,6 +71,7 @@ private:
 
 struct TerrainMemory {
     std::size_t fields{}, physics{}, meshes{}, metadata{};
+    std::size_t meshAabb{}; // Included in physics.
     std::size_t total() const { return fields + physics + meshes + metadata; }
 };
 

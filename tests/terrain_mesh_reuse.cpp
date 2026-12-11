@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     try {
         std::ofstream dump;
         if (argc > 1) dump.open(argv[1], std::ios::binary);
-        std::size_t compared = 0, reusedTriangles = 0;
+        std::size_t compared = 0, reusedTriangles = 0, compactMeshes = 0;
         double referenceMs = 0, reusedMs = 0;
         std::size_t rawMeshBytes = 0, indexedMeshBytes = 0;
         for (auto preset : terrainPresets) for (int shift : {-1, 0, 1}) {
@@ -78,7 +78,9 @@ int main(int argc, char** argv) {
                 if (previous->mesh.empty() || previous->interiorMesh.empty()) continue;
                 const auto original = previous->mesh;
                 rawMeshBytes += previous->meshMemoryBytes();
-                previous->indexMesh();
+                previous->indexMesh(shift < 1);
+                if (previous->indexedMesh && !previous->indexedMesh->packedVertices.empty() &&
+                    !previous->indexedMesh->smallIndices.empty()) ++compactMeshes;
                 indexedMeshBytes += previous->meshMemoryBytes();
                 if (previous->triangleCount() != original.size()) throw std::runtime_error("Indexed mesh changed triangle count");
                 for (std::size_t i = 0; i < original.size(); ++i) {
@@ -117,6 +119,7 @@ int main(int argc, char** argv) {
             }
             if (!checked) throw std::runtime_error("Missing transition-brick reuse coverage");
         }
+        if (!compactMeshes) throw std::runtime_error("Missing compact mesh coverage");
         std::cout << "compared=" << compared << " reused_triangles=" << reusedTriangles
                   << " full_mesh_ms=" << referenceMs << " reused_mesh_ms=" << reusedMs
                   << " raw_mesh_bytes=" << rawMeshBytes << " indexed_mesh_bytes=" << indexedMeshBytes << " bit_exact=1\n";

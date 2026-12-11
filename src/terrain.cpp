@@ -14,8 +14,40 @@ std::uint64_t newTerrainSamplingEpoch() {
     return epoch.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-void Chunk::indexMesh() {
-    if (mesh.size() < 64 || !meshIndices.empty()) return;
+namespace {
+constexpr unsigned latticeBits = 6;
+constexpr unsigned vertexAxisShift = 3 * latticeBits;
+constexpr unsigned latticeMask = (1u << latticeBits) - 1;
+constexpr unsigned seamVertex = 3;
+
+std::uint64_t doubleBits(double value) {
+    std::uint64_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+}
+
+Vec IndexedMesh::vertexAt(std::size_t i, Vec origin, double spacing) const {
+    if (packedVertices.empty()) return vertices[i];
+    const auto packed = packedVertices[i];
+    const auto axis = packed.coordinates >> vertexAxisShift;
+    if (axis == seamVertex) return vertices[packed.lowBits];
+    Vec point = origin + Vec{double(packed.coordinates & latticeMask),
+                              double((packed.coordinates >> latticeBits) & latticeMask),
+                              double((packed.coordinates >> (2 * latticeBits)) & latticeMask)} * spacing;
+    const std::uint64_t bits = std::uint64_t(packed.lowBits) | (std::uint64_t(packed.highBits) << 32);
+    std::memcpy(&point[axis], &bits, sizeof(bits));
+    return point;
+}
+
+std::size_t IndexedMesh::bytes() const {
+    return sizeof(*this) + vertices.capacity() * sizeof(Vec) + packedVertices.capacity() * sizeof(PackedVertex)
+        + indices.capacity() * sizeof(indices[0]) + smallIndices.capacity() * sizeof(smallIndices[0])
+        + rayGroups.capacity() * sizeof(Box);
+}
+
+void Chunk::indexMesh(bool compact) {
+    if (mesh.size() < 64 || indexedMesh) return;
     std::size_t capacity = 16;
     while (capacity < mesh.size() * 6) capacity *= 2;
     // Reuse scratch storage within each worker; no heap node per vertex.
@@ -46,10 +78,63 @@ void Chunk::indexMesh() {
         }
         indices.push_back(indexed);
     }
-    const auto packedBytes = vertices.size() * sizeof(Vec) + indices.size() * sizeof(indices[0]);
-    if (packedBytes >= mesh.capacity() * sizeof(Triangle) * 9 / 10) return;
-    vertices.shrink_to_fit(); indices.shrink_to_fit();
-    meshVertices = std::move(vertices); meshIndices = std::move(indices);
+    auto indexed = std::make_unique<IndexedMesh>();
+    if (compact) {
+        indexed->packedVertices.reserve(vertices.size());
+        for (Vec point : vertices) {
+            std::uint32_t coordinates = 0;
+            unsigned offLattice = 0, exactAxis = 0;
+            for (unsigned axis = 0; axis < 3; ++axis) {
+                const double local = (point[axis] - box.lo[axis]) / spacing;
+                if (local >= 0 && local <= latticeMask) {
+                    const auto grid = std::uint32_t(local);
+                    if (doubleBits(box.lo[axis] + grid * spacing) == doubleBits(point[axis])) {
+                        coordinates |= grid << (axis * latticeBits);
+                        continue;
+                    }
+                }
+                ++offLattice;
+                exactAxis = axis;
+            }
+            if (offLattice <= 1) {
+                const auto bits = doubleBits(point[exactAxis]);
+                indexed->packedVertices.push_back({coordinates | (exactAxis << vertexAxisShift),
+                                                    std::uint32_t(bits), std::uint32_t(bits >> 32)});
+            } else {
+                indexed->packedVertices.push_back({seamVertex << vertexAxisShift, std::uint32_t(indexed->vertices.size()), 0});
+                indexed->vertices.push_back(point);
+            }
+        }
+        if (indexed->packedVertices.size() * sizeof(IndexedMesh::PackedVertex) + indexed->vertices.size() * sizeof(Vec)
+            >= vertices.size() * sizeof(Vec)) {
+            std::vector<IndexedMesh::PackedVertex>().swap(indexed->packedVertices);
+            indexed->vertices = std::move(vertices);
+        }
+    } else indexed->vertices = std::move(vertices);
+    if (compact && indexed->vertexCount() <= std::size_t(std::numeric_limits<std::uint16_t>::max()) + 1) {
+        indexed->smallIndices.reserve(indices.size());
+        for (const auto& triangle : indices)
+            indexed->smallIndices.push_back({std::uint16_t(triangle[0]), std::uint16_t(triangle[1]), std::uint16_t(triangle[2])});
+    } else indexed->indices = std::move(indices);
+    indexed->vertices.shrink_to_fit();
+    if (compact) {
+        // Marching Cubes emits adjacent cells in order. A ray can skip most
+        // groups without decoding any of their compressed vertices.
+        constexpr auto stride = IndexedMesh::trianglesPerRayGroup;
+        indexed->rayGroups.reserve((mesh.size() + stride - 1) / stride);
+        for (std::size_t first = 0; first < mesh.size(); first += stride) {
+            const Vec origin = mesh[first].vertices[0];
+            Box group{origin, origin};
+            for (std::size_t i = first; i < std::min(first + stride, mesh.size()); ++i)
+                for (const Vec point : mesh[i].vertices) {
+                    group.lo = min(group.lo, point);
+                    group.hi = max(group.hi, point);
+                }
+            indexed->rayGroups.push_back(group);
+        }
+    }
+    if (indexed->bytes() >= mesh.capacity() * sizeof(Triangle) * 9 / 10) return;
+    indexedMesh = std::move(indexed);
     std::vector<Triangle>().swap(mesh);
 }
 
@@ -742,6 +827,30 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
     return deferred;
 }
 
+std::size_t deferNonSurfaceDistances(const Chunk& chunk, std::vector<float>& samples, bool keepBoundary) {
+    const int cells = chunk.cells, count = cells + 1;
+    const int first = keepBoundary ? 1 : 0;
+    const int end = keepBoundary ? cells : count;
+    const float infinity = std::numeric_limits<float>::infinity();
+    std::size_t deferred = 0;
+    // These samples have already been classified. Retain exact distances
+    // used by active cells and preserve the authored coarse seam samples.
+    for (int z = first; z < end; ++z) for (int y = first; y < end; ++y) {
+        std::uint64_t surface = 0;
+        for (int pz = std::max(0, z - 1); pz <= std::min(z, cells - 1); ++pz)
+            for (int py = std::max(0, y - 1); py <= std::min(y, cells - 1); ++py)
+                surface |= chunk.row(py, pz).surface;
+        const auto keep = surface | (surface << 1);
+        auto* row = samples.data() + sampleIndex(count, 0, y, z);
+        for (int x = first; x < end; ++x) {
+            if ((keep & (std::uint64_t(1) << x)) || !std::isfinite(row[x])) continue;
+            row[x] = std::copysign(infinity, row[x]);
+            ++deferred;
+        }
+    }
+    return deferred;
+}
+
 std::size_t reuseInteriorDagSamples(const TerrainDag& dag, const Chunk& chunk, std::vector<float>& samples,
                                    std::size_t& deferred, bool deferInactive) {
     const int count = chunk.cells + 1;
@@ -953,6 +1062,13 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     stats.meshMs += milliseconds(start);
     if (method == Method::Dag) {
         start = Clock::now();
+        if (narrowBand) {
+            if (!hasCoarserEdge && !chunk->surfaceBounds) {
+                const auto sign = std::copysign(std::numeric_limits<float>::infinity(), samples.front());
+                samples.assign(1, sign);
+                deferred = sampleCount;
+            } else deferred += deferNonSurfaceDistances(*chunk, samples, hasCoarserEdge);
+        }
         chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr);
         stats.storageMs += milliseconds(start);
     }

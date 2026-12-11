@@ -193,6 +193,25 @@ struct Cell {
 struct Triangle { std::array<Vec, 3> vertices; };
 struct CellRow { std::uint32_t surface{}, solid{}; };
 struct InteriorMeshSpan { std::uint32_t row{}, first{}, count{}; };
+struct IndexedMesh {
+    // Each regular vertex keeps two lattice coordinates and one exact double.
+    // Seam vertices that cannot use this encoding are stored in vertices.
+    struct PackedVertex { std::uint32_t coordinates, lowBits, highBits; };
+    std::vector<Vec> vertices;
+    std::vector<PackedVertex> packedVertices;
+    std::vector<std::array<std::uint32_t, 3>> indices;
+    std::vector<std::array<std::uint16_t, 3>> smallIndices;
+    static constexpr std::size_t trianglesPerRayGroup = 64;
+    std::vector<Box> rayGroups;
+    std::size_t vertexCount() const { return packedVertices.empty() ? vertices.size() : packedVertices.size(); }
+    std::size_t triangleCount() const { return smallIndices.empty() ? indices.size() : smallIndices.size(); }
+    std::array<std::uint32_t, 3> triangleIndices(std::size_t i) const {
+        if (smallIndices.empty()) return indices[i];
+        return {smallIndices[i][0], smallIndices[i][1], smallIndices[i][2]};
+    }
+    Vec vertexAt(std::size_t i, Vec origin, double spacing) const;
+    std::size_t bytes() const;
+};
 struct Chunk {
     Key key;
     int lod;
@@ -211,14 +230,14 @@ struct Chunk {
     std::uint64_t revision{}; // Published geometry generation for cached ground queries.
     std::vector<InteriorMeshSpan> interiorMesh{};
     bool interiorMeshValid{};
-    std::vector<Vec> meshVertices{};
-    std::vector<std::array<std::uint32_t, 3>> meshIndices{};
-    std::size_t triangleCount() const { return meshIndices.empty() ? mesh.size() : meshIndices.size(); }
+    std::unique_ptr<IndexedMesh> indexedMesh;
+    std::size_t triangleCount() const { return indexedMesh ? indexedMesh->triangleCount() : mesh.size(); }
     bool meshEmpty() const { return triangleCount() == 0; }
     Triangle triangleAt(std::size_t i) const {
-        if (meshIndices.empty()) return mesh[i];
-        const auto& index = meshIndices[i];
-        return {{meshVertices[index[0]], meshVertices[index[1]], meshVertices[index[2]]}};
+        if (!indexedMesh) return mesh[i];
+        const auto index = indexedMesh->triangleIndices(i);
+        const auto vertex = [&](std::uint32_t id) { return indexedMesh->vertexAt(id, box.lo, spacing); };
+        return {{vertex(index[0]), vertex(index[1]), vertex(index[2])}};
     }
     struct TriangleRange {
         const Chunk* chunk;
@@ -233,10 +252,10 @@ struct Chunk {
     };
     TriangleRange triangles() const { return {this}; }
     std::size_t meshMemoryBytes() const {
-        return mesh.capacity() * sizeof(Triangle) + meshVertices.capacity() * sizeof(Vec)
-            + meshIndices.capacity() * sizeof(std::array<std::uint32_t, 3>);
+        return mesh.capacity() * sizeof(Triangle) + interiorMesh.capacity() * sizeof(InteriorMeshSpan)
+            + (indexedMesh ? indexedMesh->bytes() : 0);
     }
-    void indexMesh();
+    void indexMesh(bool compact = false);
     const CellRow& row(int y, int z) const { return rows[rows.size() == 1 ? 0 : std::size_t(z) * cells + y]; }
     Cell cell(Key index) const;
     Cell cell(Key index, const Storage& storage) const;
