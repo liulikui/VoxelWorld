@@ -85,6 +85,10 @@
   .keyline div{background:var(--panel2);border-radius:10px;padding:12px 14px;font-size:13px;color:var(--muted)}
   .keyline div b{display:block;color:var(--text);margin-bottom:4px;font-size:13.5px}
   .foot{margin:12px 0 0;font-size:12px;color:#7f93a3}
+  /* ====== 结构对比（普通八叉树 vs DAG） ====== */
+  .rulelist{margin:12px 0 0;padding-left:18px;font-size:13px;color:var(--muted)}
+  .rulelist li{margin:7px 0}
+  .rulelist b{color:var(--text)}
 </style>
 </head>
 <body>
@@ -125,7 +129,7 @@
     </section>
 
     <section class="panel">
-      <div class="panel-title"><span class="dot d"></span>Adaptive HashDAG</div>
+      <div class="panel-title"><span class="dot d"></span>Adaptive HashDAG<span style="font-weight:400;color:#7f93a3;font-size:12px">· 同色叶子 = 同一个哈希节点</span></div>
       <canvas id="cvDag"></canvas>
       <div class="chips">
         <span class="chip hot">叶子 +<b id="dIn">0</b></span>
@@ -146,6 +150,33 @@
     <div><b>HashDAG：改的是「角色边」</b>叶子随距离分裂／合并，变化贴着角色走；同构子树折叠成同一 NodeId，去重后唯一节点明显少于全部节点。</div>
   </div>
   <p class="foot">示意图是同一套规则在 2D 上的投影模型，上面所有计数由该模型实时算出；真实系统的逐帧 built/removed 数据见仓库 <code>results-*/frames.csv</code>。</p>
+</section>
+
+<!-- ================= 普通八叉树 vs HashDAG ================= -->
+<section class="card" style="margin-top:24px">
+  <div class="demo-head">
+    <h2>为什么 HashDAG 不是普通八叉树</h2>
+    <div class="ctrl">
+      <button id="btnIntern">暂停</button>
+      <button id="btnInternStep">单步</button>
+    </div>
+  </div>
+  <div class="sub">同一个场景、同一棵自适应八叉布局：左边每个位置各存一份，右边把<b>内容相同</b>的子树按结构哈希 intern 成同一个节点。</div>
+
+  <canvas id="cvIntern"></canvas>
+
+  <div class="chips">
+    <span class="chip">普通树节点<b id="iTreeN">21</b></span>
+    <span class="chip hot">HashDAG 唯一节点<b id="iDagN">21</b></span>
+    <span class="chip cold">省掉重复节点<b id="iSaved">0</b></span>
+  </div>
+  <div class="event" id="iEvent">…</div>
+
+  <ul class="rulelist">
+    <li><b>节点身份不一样。</b>普通树的节点身份是「位置」：同一个图案出现在三个象限，就是三份互不相干的节点；HashDAG 的身份是「内容哈希」（子节点 ID 元组 + 字段 ID），内容一样就只留一份。</li>
+    <li><b>边不一样。</b>树只能从父分叉；DAG 允许汇合——多个父可以指向同一个子节点（引用计数 &gt; 1），图里出现「多入边」的节点就是共享点。</li>
+    <li><b>代价不一样。</b>共享不是免费的：改一处就要把新子树重新哈希 intern，父链上的 ID 跟着换；换来的是没变的子树直接复用、内存只按唯一节点算。</li>
+  </ul>
 </section>
 
 <!-- ================= 静态结构 ================= -->
@@ -360,10 +391,24 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     return ctx;
   }
+  function ctxOfSize(cv, w, h){
+    var dpr = Math.min(2, window.devicePixelRatio || 1);
+    cv.width = w * dpr; cv.height = h * dpr;
+    cv.style.aspectRatio = w + " / " + h;
+    var ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return ctx;
+  }
   var cvClip = document.getElementById("cvClip");
   var cvDag  = document.getElementById("cvDag");
   var ctxClip = ctxOf(cvClip);
   var ctxDag  = ctxOf(cvDag);
+
+  // 结构对照画布（普通八叉树 vs DAG）
+  var IW = 1120, IH = 430;
+  var cvIntern = document.getElementById("cvIntern");
+  var ctxI = ctxOfSize(cvIntern, IW, IH);
+  var internClock = 0, internPlaying = true;
 
   // ---------- Clipmap 参数 ----------
   // 每层：brick 边长（基础 chunk 单位）、半径；窗口固定 8x8 = 64 块。末层是全局兜底，不随人滚动。
@@ -738,6 +783,141 @@
     ctx.fillText("同色 = 同一哈希节点（全局只存一份）", 16, 23);
   }
 
+  // ================= 结构对照：普通八叉树 vs HashDAG =================
+  var L_SLOT = [136, 229, 323, 416];   // 左：4 个象限槽位
+  var R_SLOT = [700, 793, 887, 980];   // 右：4 个象限槽位
+  var LEAF_OFF = [-39, -13, 13, 39];
+  var C_DUP = "#ffb74d", C_UNI = "#7cc4ff";
+
+  function iLerp(a, b, t){ return a + (b - a) * t; }
+  function iSmooth(a, b, x){
+    var t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  }
+  // 0 = 完全没合并，1 = 三份重复子树已合成一份
+  function internProgress(){
+    var t = internClock % 6.8;
+    return iSmooth(1.8, 3.3, t) * (1 - iSmooth(5.2, 6.4, t));
+  }
+  function iRRect(ctx, x, y, w, h, r){
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+  function iPanel(ctx, x, y, w, h, title, sub, color){
+    iRRect(ctx, x, y, w, h, 10);
+    ctx.fillStyle = "#131a22"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,.08)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.font = "600 15px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = color;
+    ctx.fillText(title, x + 20, y + 30);
+    ctx.font = "12px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = "#8fa4b4";
+    ctx.fillText(sub, x + 20, y + 52);
+  }
+  function iNode(ctx, x, y, r, fill, alpha){
+    ctx.globalAlpha = alpha;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, 6.2832);
+    ctx.fillStyle = fill; ctx.fill();
+    ctx.strokeStyle = "rgba(8,12,18,.9)"; ctx.lineWidth = 1.4; ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  function iEdge(ctx, x1, y1, x2, y2, color, alpha, bend){
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    if (bend) ctx.quadraticCurveTo((x1 + x2) / 2 + bend, (y1 + y2) / 2, x2, y2);
+    else ctx.lineTo(x2, y2);
+    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  function renderIntern(){
+    var ctx = ctxI;
+    ctx.clearRect(0, 0, IW, IH);
+    ctx.fillStyle = "#0b1016"; ctx.fillRect(0, 0, IW, IH);
+
+    var m = internProgress();
+    var dagN = Math.round(21 - 10 * m);
+
+    iPanel(ctx, 16, 44, 520, 368, "普通自适应八叉树", "节点身份 = 位置：同形的 3 份子树各存一份", "#dfe7ee");
+    iPanel(ctx, 576, 44, 528, 368, "Adaptive HashDAG", "节点身份 = 内容哈希：相同的子树只留 1 份", "#c9a6ff");
+
+    var lRootX = 276, lRootY = 138, lQuadY = 214, lLeafY = 292;
+
+    // ---------- 左：普通树，永远 4 份子树各占一个节点 ----------
+    for (var i = 0; i < 4; i++){
+      var col = i < 3 ? C_DUP : C_UNI;
+      iEdge(ctx, lRootX, lRootY, L_SLOT[i], lQuadY, "rgba(255,255,255,.22)", 1, 0);
+      for (var k = 0; k < 4; k++){
+        iEdge(ctx, L_SLOT[i], lQuadY, L_SLOT[i] + LEAF_OFF[k], lLeafY, "rgba(255,255,255,.14)", 1, 0);
+        iNode(ctx, L_SLOT[i] + LEAF_OFF[k], lLeafY, 6, col, 1);
+      }
+      iNode(ctx, L_SLOT[i], lQuadY, 9, col, 1);
+    }
+    iNode(ctx, lRootX, lRootY, 11, "#93a6b6", 1);
+
+    ctx.font = "12px 'Microsoft YaHei', sans-serif";
+    ctx.fillStyle = C_DUP;
+    ctx.fillText("橙色 3 份：内容完全相同，但仍各存一份", 36, 340);
+    ctx.fillStyle = "#8fa4b4";
+    ctx.fillText("共 " + 21 + " 个节点 = 1 根 + 4 象限 + 16 叶", 36, 366);
+
+    // ---------- 右：HashDAG，重复子树向中间那份收拢 ----------
+    var rRootX = 840, rRootY = 138;
+    var sharedX = R_SLOT[1];
+
+    for (var i2 = 0; i2 < 4; i2++){
+      var dup = i2 < 3;
+      var qx = dup ? iLerp(R_SLOT[i2], sharedX, m) : R_SLOT[i2];
+      var al = dup ? (i2 === 1 ? 1 : 1 - m) : 1;
+      var col2 = dup ? C_DUP : C_UNI;
+      // 父 → 子：合并后三条边一起汇入同一个节点（用不同弯曲度分开画，才看得出是 3 条边）
+      var bend = 0;
+      if (dup && m > 0.02){
+        bend = i2 === 0 ? -26 * m : (i2 === 2 ? 26 * m : 0);
+      }
+      var eAl = dup ? (i2 === 1 ? 1 : Math.max(0.6, al)) : 1;
+      iEdge(ctx, rRootX, rRootY, qx, lQuadY, dup ? "rgba(255,183,77,.75)" : "rgba(255,255,255,.22)", eAl, bend);
+
+      if (al < 0.05) continue;      // 已经并进去的副本不再重复画节点
+      for (var k2 = 0; k2 < 4; k2++){
+        iEdge(ctx, qx, lQuadY, qx + LEAF_OFF[k2], lLeafY, "rgba(255,255,255,.14)", al, 0);
+        iNode(ctx, qx + LEAF_OFF[k2], lLeafY, 6, col2, al);
+      }
+      iNode(ctx, qx, lQuadY, 9, col2, al);
+    }
+    iNode(ctx, rRootX, rRootY, 11, "#93a6b6", 1);
+
+    ctx.font = "12px 'Microsoft YaHei', sans-serif";
+    if (m > 0.35){
+      ctx.fillStyle = C_DUP;
+      ctx.fillText("3 条边汇入同一个节点（引用计数 3）", 596, 340);
+      ctx.fillStyle = "#8fa4b4";
+      ctx.fillText("唯一节点 " + dagN + " 个 = 1 根 + 2 象限 + 8 叶", 596, 366);
+    } else {
+      ctx.fillStyle = "#8fa4b4";
+      ctx.fillText("还没 intern：和左边一样是 21 个节点", 596, 340);
+      ctx.fillText("结构哈希相同 → 就可以合成一个节点", 596, 366);
+    }
+
+    ctx.fillStyle = "#5f7383";
+    ctx.font = "11.5px 'Microsoft YaHei', sans-serif";
+    ctx.fillText("八叉在平面投影下画成 4 叉，原理一致；叶子上限与 LOD 分裂规则两边相同，差别只在「相同内容是否共享」", 16, 424);
+
+    // chips
+    el2.iTreeN.textContent = "21";
+    el2.iDagN.textContent = dagN;
+    el2.iSaved.textContent = Math.round(10 * m);
+    el2.iEvent.textContent = m > 0.35
+      ? "intern 命中：3 份同形子树 → 1 个节点，21 → " + dagN + " 个节点"
+      : "未 intern：同样的子树按位置各存一份（21 个节点）";
+  }
+
   // ================= 统计面板 =================
   var el = {
     cTotal: document.getElementById("cTotal"), cIn: document.getElementById("cIn"),
@@ -746,6 +926,10 @@
     dDedup: document.getElementById("dDedup"), dEvent: document.getElementById("dEvent"),
     dLeafN: document.getElementById("dLeafN"), dLeafBar: document.getElementById("dLeafBar"),
     dUniqN: document.getElementById("dUniqN"), dUniqBar: document.getElementById("dUniqBar")
+  };
+  var el2 = {
+    iTreeN: document.getElementById("iTreeN"), iDagN: document.getElementById("iDagN"),
+    iSaved: document.getElementById("iSaved"), iEvent: document.getElementById("iEvent")
   };
 
   function syncStats(){
@@ -771,6 +955,7 @@
   function render(){
     renderClip();
     renderDag();
+    renderIntern();
   }
 
   // ================= 主循环 =================
@@ -817,6 +1002,7 @@
     var dt = lastTs ? Math.min(0.06, (ts - lastTs) / 1000) : 0;
     lastTs = ts;
     if (playing && dt > 0){ advance(dt); tickFlashes(dt); }
+    if (internPlaying && dt > 0) internClock += dt;
     render();
   }
 
@@ -843,6 +1029,18 @@
   });
   document.getElementById("spd").addEventListener("input", function(e){
     speed = parseFloat(e.target.value) || 1;
+  });
+
+  // 结构对照面板自己的播放控制
+  var btnIntern = document.getElementById("btnIntern");
+  btnIntern.addEventListener("click", function(){
+    internPlaying = !internPlaying;
+    btnIntern.textContent = internPlaying ? "暂停" : "播放";
+  });
+  document.getElementById("btnInternStep").addEventListener("click", function(){
+    internPlaying = false; btnIntern.textContent = "播放";
+    internClock += 0.8;
+    renderIntern();
   });
 
   reset();
