@@ -54,6 +54,14 @@ int main(int argc, char** argv) {
         for (int i = 0; i < std::min(count, 2); ++i) actors.push_back(planet.surface(initialInvokerDirection(i, 42)));
         const Vec camera = actors[0] + unit(actors[0]) * 6;
         world.update(actors, true, camera);
+        if (!world.requestUpdate(actors, true, camera)) throw std::runtime_error("Stationary request rejected");
+        bool stationaryReady = false;
+        while (!stationaryReady) {
+            world.pollUpdate([&] { stationaryReady = true; return false; });
+            std::this_thread::yield();
+        }
+        if (world.terrainUpdateProgress()) throw std::runtime_error("Stationary check reported active terrain work");
+        world.pollUpdate();
         // Exercise the real 2 -> N growth path. The old camera at source 2
         // must not be mistaken for the third actor's published streaming state.
         for (int i = 2; i < count; ++i) actors.push_back(planet.surface(initialInvokerDirection(i, 42)));
@@ -61,6 +69,7 @@ int main(int argc, char** argv) {
         std::size_t batches = 0;
         bool allCentersSeen = false;
         int steady = 0;
+        auto motionStart = start;
         for (;;) {
             ClipmapForecast forecast;
             forecast.minimumLod.assign(actors.size() + 1, 0);
@@ -75,9 +84,14 @@ int main(int argc, char** argv) {
             }
             if (world.streamingStatus().centers != before.centers || world.streamingStatus().fullRanges != before.fullRanges)
                 throw std::runtime_error("Streaming state advanced before terrain publication");
+            const auto progress = world.terrainUpdateProgress();
             ++batches;
             std::optional<WorldStats> published;
             while (!(published = world.pollUpdate())) std::this_thread::yield();
+            if ((published->build.built || published->build.removed) &&
+                (!progress || !progress->uploading || progress->elapsedMs > published->updateMs))
+                throw std::runtime_error("Terrain update timer did not cover the upload phase");
+            if (world.terrainUpdateProgress()) throw std::runtime_error("Terrain update timer did not return to idle");
             const auto status = world.streamingStatus();
             for (const auto& window : world.clipmapWindows()) if (window.lod == 0 &&
                 window.box.hi.x - window.box.lo.x < lodSideLength(cells, shift))
@@ -86,14 +100,15 @@ int main(int argc, char** argv) {
             for (Vec actor : actors) ready += world.hasFinestLod(actor);
             std::cout << "batch=" << batches << " steady=" << steady << " centers=" << status.centers << " fine=" << ready
                       << " full=" << status.fullRanges << '/' << count << " built=" << published->build.built
-                      << " ms=" << published->updateMs << " select_ms=" << published->selectMs
+                      << " ms=" << published->updateMs << " select_ms=" << published->selectMs << " dag_index_ms=" << published->dagIndexMs
                       << " sample_cpu_ms=" << published->build.sampleMs << " mesh_cpu_ms=" << published->build.meshMs
                       << " storage_cpu_ms=" << published->build.storageMs
                       << " deferred_samples=" << published->build.deferredSamples
+                      << " moved_sources=" << published->movedSources << " pending_sources=" << published->pendingSources
                       << " retire_ms=" << published->retireMs << " build_ms=" << published->buildMs
                       << " prepare_ms=" << published->prepareMs
                       << " resident_mib=" << world.terrainMemory().total() / 1048576.0 << std::endl;
-            if (status.centers == actors.size()) {
+            if (status.centers == actors.size() && !published->pendingSources) {
                 allCentersSeen = true;
                 if (ready != actors.size()) throw std::runtime_error("A published center is not actually LOD0");
                 for (std::size_t i = 0; i < actors.size(); ++i) {
@@ -106,11 +121,17 @@ int main(int argc, char** argv) {
                     if (field.state != Hit::State::Contact) throw std::runtime_error("Fine mesh and collision were not published together");
                 }
                 if (centersOnly || !status.pending()) {
+                    if (steady) std::cout << "settled_move=" << steady << " ms=" << milliseconds(motionStart) << std::endl;
                     if (steady >= steadyBatches) break;
                     ++steady;
+                    motionStart = Clock::now();
                 }
             }
-            if (batches > actors.size() * 2 + 4) throw std::runtime_error("Streaming did not finish without attach");
+            if (batches > (actors.size() * 2 + 4) * std::size_t(steadyBatches + 1))
+                throw std::runtime_error("Streaming did not finish without attach");
+            // One simultaneous move remains fixed while the publisher catches
+            // up. Measure the entire catch-up and each constituent batch.
+            if (published->pendingSources && (steady || status.centers == actors.size())) continue;
             // Every actor advances, including actors whose fine center is queued.
             const double motion = steady ? std::max(0.5, lodSideLength(cells, shift) * 0.75) : 0.5;
             for (Vec& actor : actors) actor = planet.surface(unit(actor + frameAt(unit(actor))[0] * motion));

@@ -370,6 +370,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             const auto revision = clipmap_->windowRevision();
             auto changed = clipmap_->update(sources, global, batch.stats.windowVisits, lod0Cells, rolling, plannedForecast);
             batch.stats.windowsChanged = clipmap_->windowRevision() != revision || recoverPlan_ || replace;
+            if (batch.stats.windowsChanged || !changed.empty()) updateHasWork_.store(true, std::memory_order_relaxed);
             layout = &clipmap_->layout();
             planUpdate(batch, *layout, std::move(changed), global, replace);
         } else {
@@ -377,6 +378,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             const double step = std::min(radius / 2, gridChunkSize(densityShift));
             const bool sameSettings = dag_ && !recoverPlan_ && densityShift == publishedDensityShift_ &&
                 lod0Cells == publishedLod0Cells_ && dagRolling_ == rolling;
+            const bool budgeted = rolling && progressiveStreaming_ && invokerCount >= 16;
             nextSources.reserve(sources.size());
             for (std::size_t i = 0; i < sources.size(); ++i) {
                 Vec center = sources[i];
@@ -388,7 +390,23 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                 }
                 nextSources.push_back({center, i < plannedForecast.minimumLod.size() ? plannedForecast.minimumLod[i] : 0,
                                       i < plannedForecast.centerOnly.size() && plannedForecast.centerOnly[i]});
+                if (!budgeted || i >= invokerCount) continue;
+                if (sameSettings && i < streaming_.stages.size() && i < dagSources_.size() &&
+                    maxComponent(abs(center - dagSources_[i].center)) == 0) {
+                    // Keep the resident strip until the anchor moves, so a
+                    // changing or stopped forecast cannot trigger a rebuild.
+                    nextSources.back().lead = dagSources_[i].lead;
+                } else if (i < plannedForecast.displacement.size()) {
+                    const Vec displacement = plannedForecast.displacement[i];
+                    const Vec extent = abs(displacement);
+                    const int axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2;
+                    // Reserve one leading strip for continuous motion. The
+                    // full nominal volume at the invoker remains requested.
+                    if (extent[axis] >= step * 0.5)
+                        nextSources.back().lead[axis] = std::copysign(step, displacement[axis]);
+                }
             }
+            if (budgeted) budgetDagMoves(batch, nextSources, sources, radius, invokerCount, sameSettings);
             if (sameSettings && dagSources_ == nextSources) {
                 const auto preparation = Clock::now();
                 batch.stats.selectMs = milliseconds(batch.start);
@@ -396,6 +414,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                 batch.stats.prepareMs = milliseconds(preparation);
                 return batch;
             }
+            updateHasWork_.store(true, std::memory_order_relaxed);
             adaptive.emplace(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits, rolling);
             layout = &adaptive->leaves();
             planAdaptiveUpdate(batch, *adaptive, replace);
@@ -406,7 +425,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
             const auto indexing = Clock::now();
             std::size_t addedFieldBytes = 0;
-            batch.dag = std::make_unique<TerrainDag>(*layout, chunks, batch.staged, addedFieldBytes);
+            batch.dag = std::make_unique<TerrainDag>(*adaptive, chunks, batch.staged, addedFieldBytes);
             batch.stats.dagIndexMs = milliseconds(indexing);
             batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
         }
@@ -425,6 +444,70 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         recoverPlan_ = true;
         throw;
     }
+}
+
+void World::budgetDagMoves(Batch& batch, std::vector<LodSource>& desired, const std::vector<Vec>& positions,
+                           double radius, std::size_t invokerCount, bool sameSettings) const {
+    auto& wait = batch.streaming.moveWait;
+    if (!sameSettings) {
+        wait.clear();
+        batch.streaming.expansionWait = 0;
+        return;
+    }
+    wait.resize(invokerCount, 0);
+    struct Move { std::size_t source; double distance; };
+    std::vector<Move> moves;
+    const auto existing = std::min({invokerCount, streaming_.stages.size(), dagSources_.size()});
+    for (std::size_t i = 0; i < existing; ++i) {
+        const auto& live = dagSources_[i];
+        const auto& next = desired[i];
+        const bool moved = maxComponent(abs(live.center - next.center)) > 0;
+        if (!moved || streaming_.stages[i] == 0 || batch.streaming.stages[i] == 0) {
+            wait[i] = 0;
+            continue;
+        }
+        moves.push_back({i, maxComponent(abs(positions[i] - live.center)) / radius});
+    }
+    std::sort(moves.begin(), moves.end(), [&](Move a, Move b) {
+        // Process long-waiting invokers first, breaking ties by lost headroom.
+        // Even sustained movement or manual control cannot starve other actors.
+        if (wait[a.source] != wait[b.source]) return wait[a.source] > wait[b.source];
+        if (a.distance != b.distance) return a.distance > b.distance;
+        return a.source < b.source;
+    });
+    const bool admitting = std::find(streaming_.stages.begin(), streaming_.stages.end(), 0) != streaming_.stages.end();
+    const auto budget = std::size_t(std::clamp(3000 / std::max(150.0, dagMoveCostMs_), 4.0, admitting ? 12.0 : 24.0));
+    batch.stats.movedSources = std::min(budget, moves.size());
+    batch.stats.pendingSources = moves.size() - batch.stats.movedSources;
+    for (std::size_t n = 0; n < moves.size(); ++n) {
+        const auto i = moves[n].source;
+        if (n < budget) {
+            wait[i] = 0;
+        } else {
+            ++wait[i];
+            desired[i].center = dagSources_[i].center;
+            desired[i].lead = dagSources_[i].lead;
+        }
+    }
+    if (moves.empty()) {
+        batch.streaming.expansionWait = 0;
+        return;
+    }
+    // Spread outer-range promotion across movement batches. It still makes
+    // progress with every actor moving and stays off most fine updates.
+    constexpr unsigned expansionInterval = 4;
+    bool deferred = false, promoted = false;
+    for (std::size_t i = 0; i < existing; ++i) {
+        if (streaming_.stages[i] != 1 || batch.streaming.stages[i] != 2) continue;
+        if (batch.streaming.expansionWait + 1 >= expansionInterval && !promoted && wait[i] == 0) {
+            promoted = true;
+        } else {
+            batch.streaming.stages[i] = 1;
+            desired[i].centerOnly = true;
+            deferred = true;
+        }
+    }
+    batch.streaming.expansionWait = deferred && !promoted ? batch.streaming.expansionWait + 1 : 0;
 }
 
 World::StreamingState World::streamingPlan(ClipmapForecast& forecast, std::size_t invokerCount,
@@ -615,8 +698,15 @@ WorldStats World::publish(Batch batch) {
         publishedWindows_ = std::vector<ClipmapWindow>{};
     }
     physics.setTerrainSource(batch.method, dag_.get());
-    streaming_ = std::move(batch.streaming);
     batch.stats.updateMs = milliseconds(batch.start);
+    // Admission and outer promotion have their own budgets. Their one-time
+    // construction must not be charged to the already-resident movers.
+    if (batch.stats.movedSources && batch.stats.build.built && streaming_.stages == batch.streaming.stages) {
+        const double perSource = (batch.stats.updateMs - batch.stats.selectMs - batch.stats.dagIndexMs) /
+            batch.stats.movedSources;
+        dagMoveCostMs_ = dagMoveCostMs_ > 0 ? (dagMoveCostMs_ + perSource) * 0.5 : perSource;
+    }
+    streaming_ = std::move(batch.streaming);
     lastUpdateMs_ = batch.stats.updateMs;
     return batch.stats;
 }
@@ -632,6 +722,8 @@ WorldStats World::update(const std::vector<Vec>& invokers, bool global, std::opt
 bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling, ClipmapForecast forecast) {
     if (building_.valid() || ready_) return false;
     const auto start = Clock::now();
+    updateStart_ = start;
+    updateHasWork_.store(false, std::memory_order_relaxed);
     auto sources = invokers;
     sources.push_back(camera);
     // Published chunks are read-only until this worker finishes. Only the worker
@@ -641,6 +733,12 @@ bool World::requestUpdate(const std::vector<Vec>& invokers, bool global, Vec cam
         return prepareUpdate(sources, global, densityShift, lod0Cells, start, rolling, forecast, invokerCount, clipmapEnabled);
     });
     return true;
+}
+
+std::optional<TerrainUpdateProgress> World::terrainUpdateProgress() const {
+    // Unchanged anchors can trigger short asynchronous checks even at rest.
+    if (!updatePending() || !updateHasWork_.load(std::memory_order_relaxed)) return std::nullopt;
+    return TerrainUpdateProgress{milliseconds(updateStart_), ready_.has_value()};
 }
 
 std::optional<WorldStats> World::pollUpdate(const std::function<bool()>& uploadReady) {

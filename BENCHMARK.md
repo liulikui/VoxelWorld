@@ -32,6 +32,32 @@ DX12 查看器也跑了同样的间距、范围及人口，关闭云、大气、
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-lod0 results-mars-dag-64-dx12 --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128 --no-clouds --no-atmosphere --no-shadows --no-taa
 ```
 
+### 64 个 Invoker 同时换区与连续巡航
+
+- 在启用渐进流式加载且至少有 16 个 Invoker 的滚动 HashDAG 路径，按等待批数和当前位置距已发布锚点的距离调度。根据近期每个 Invoker 的构建和发布成本调整批量，新增中心和外层范围使用独立预算。每批在上传 fence 后同步发布字段、网格和碰撞。`moved_sources` 记录本批推进锚点的个数，`pending_sources` 记录同一个请求快照中仍待推进的个数。[更新调度](src/world.cpp)
+- 锚点前移时，根据巡航方向在主轴预取至多一个 LOD0 块宽的条带。保留中心的完整名义范围和采样间距。预测抖动或停止时继续保留条带，直至锚点再次移动，避免仅为更改预测删建块。[调度与预测](src/world.cpp) · [空间布局](src/lod.cpp)
+- 布局平衡按相邻父八分区检查粗层约束，每个叶最多定位 7 个相邻父区。发布时按有序键合并旧块和新块，直接从选块八叉树自底向上生成 HashDAG。相接的块共享同批的解析格点采样，接缝重建还会复用上一批未经过粗层插值的边界值。接地网格射线从近侧开始遍历，用当前最近命中裁剪剩余节点。[布局](src/lod.cpp) · [HashDAG](src/terrain_dag.cpp) · [采样](src/terrain.cpp) · [网格射线](src/collision.cpp)
+- DX12 将每帧上传配额用于有顶点数据的地形页。需要退出 GPU 常驻集的页面在批次发布时一并移除。[页面上传与发布](src/viewer.cpp)
+
+CPU 回放中每次全员移动 6 m 后固定目标，`settled_move` 统计从目标改变到所有锚点追上并通过接地、字段 RayCast 验证的时间。DX12 回放以 1.5 m/s 连续移动 10 秒模拟时间，分别统计运行中有地形变更的单批 P50 / P95、最低 LOD0 覆盖和停下后到最新位置的追平时间。P50 / P95 按排序后的最近秩统计。首次全员覆盖和结束阶段均验证实际细层网格接地与字段碰撞。
+
+| 火星，64 个 Invoker，0.0625 m，128 单元每边 | `3b4b9b7` | 本轮 |
+| --- | ---: | ---: |
+| CPU 前三次 6 m 移动的整组追平，s | 8.77–10.04 | 7.99–8.39 |
+| CPU 同三次移动的单批 P50 / P95，s | 9.06 / 10.04 | 2.29 / 3.03 |
+| DX12 连续巡航的单批 P50 / P95，s | 6.97 / 7.05 | 2.43 / 3.81 |
+| DX12 巡航最低 LOD0 覆盖 | 5/64 | 41/64 |
+
+DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 次有变更的发布，P95 取自各自的原始帧日志。本轮停下后 7.96 秒追平最新目标并恢复 64/64，期间网格与字段一起发布。CPU 压测的每次换区分成 4 批，最终布局通过 2:1 平衡检查。
+
+默认 DX12 设置开启云、大气、阴影和 TAA。仅对照地形页上传改动时，单批 P50 / P95 从 3.63 / 5.25 秒降到 2.48 / 4.27 秒。10 秒模拟时间内，有变更的发布从 5 批增加到 8 批，最低覆盖从 33/64 升至 55/64。停下后恢复 64/64 的时间从 9.47 秒降到 6.11 秒。两轮连续巡航的墙钟时间分别为 22.43 和 24.69 秒。
+
+```powershell
+.\build-windows-native\Release\voxel_invoker_streaming.exe 64 128 --dag --voxel-density 0.0625 --centers-only --steady-batches 3
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-lod0 results-mars-dag-64-motion-upload-dx12 --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128 --no-clouds --no-atmosphere --no-shadows --no-taa
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-lod0 results-mars-dag-64-motion-upload-default-dx12 --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128
+```
+
 ## 自适应 HashDAG 更新优化
 
 2026-12-11 在同一台 Windows x64 Release 工作站上顺序运行初版 `86c099c` 和优化版，使用下节相同的 Classic 回放参数。每档统计 15 次有块变更的同步更新。测量时原有查看器在后台运行，两个版本使用同一回放轨迹和查询输入。
@@ -96,7 +122,9 @@ foreach ($step in '0.125', '0.0625') {
 
 ## 多 Invoker 3D Clipmap
 
-全星球回放使用 Ryzen 7 5800X、种子 42、48 个动态刚体、2 个移动演员 Invoker 和 1 个跟随演员移动的摄像机 Invoker。四个后端各跑 360 帧，每类查询 5,760 次，每两帧调度一次地形更新。四个后端使用相同的轨迹、查询输入和数据 LOD。原生查看器另在 Direct3D 12 硬件模式下生成了四种后端的 LOD 线框截图，Win64 和 WSL 的无窗口自检均通过。
+本节数据收录于 2026-11-22 的提交 `d41856c`。当时的报告将 CPU 记为 Ryzen 7 5800X，现有日志无法独立核对该型号。火星 64 个 Invoker 和自适应 HashDAG 对照的本机复测使用 Intel Core i7-13700KF。
+
+全星球回放使用种子 42、48 个动态刚体、2 个移动演员 Invoker 和 1 个跟随演员移动的摄像机 Invoker。四个后端各跑 360 帧，每类查询 5,760 次，每两帧调度一次地形更新。四个后端使用相同的轨迹、查询输入和数据 LOD。原生查看器另在 Direct3D 12 硬件模式下生成了四种后端的 LOD 线框截图，Win64 和 WSL 的无窗口自检均通过。
 
 ### Win64 Release 查询
 
@@ -167,7 +195,7 @@ done
 
 ## 旧版距离 LOD 基线
 
-单线程 Release 实测环境为 Ryzen 7 5800X、WSL Ubuntu 20.04、GCC 9.4、Bullet3 3.24 和 OpenVDB 6.2。每组方案重放同一种子、相同的移动 Invoker 轨迹与查询。网格基线使用 Bullet 的静态三角网格 BVH，扫掠形状在栈上构造。计时包含宽相、字段访问、求交和未判定查询的全部开销。
+2026-11-20 的提交 `2902014` 收录了这组单线程 Release 结果。原报告记录的环境为 Ryzen 7 5800X、WSL Ubuntu 20.04、GCC 9.4、Bullet3 3.24 和 OpenVDB 6.2。每组方案重放同一种子、相同的移动 Invoker 轨迹与查询。网格基线使用 Bullet 的静态三角网格 BVH，扫掠形状在栈上构造。计时包含宽相、字段访问、求交和未判定查询的全部开销。
 
 ### 默认回放
 

@@ -359,7 +359,7 @@ public:
         const Key base{floorTo(grid.x, stride), floorTo(grid.y, stride), floorTo(grid.z, stride)};
         const Vec fraction = (asVec(grid) - asVec(base)) / stride;
         if (fraction.x == 0 && fraction.y == 0 && fraction.z == 0)
-            return planet_.sdf(asVec(grid) * finestSpacing_);
+            return adaptive_ ? raw(grid) : planet_.sdf(asVec(grid) * finestSpacing_);
         double interpolated = 0;
         for (int i = 0; i < 8; ++i) {
             const double weight = ((i & 1) ? fraction.x : 1 - fraction.x)
@@ -372,9 +372,25 @@ public:
         }
         return float(interpolated);
     }
+    float raw(Key grid) {
+        // Raw procedural samples are distinct from the interpolated seam
+        // cache. Adjacent bricks and different LODs share the same lattice.
+        const auto hash = std::uint32_t(grid.x) * 0x9e3779b9U ^ std::uint32_t(grid.y) * 0x85ebca77U ^
+                          std::uint32_t(grid.z) * 0xc2b2ae3dU;
+        auto& entry = cache_.rawEntries[(hash ^ (hash >> 16)) & (cache_.rawEntries.size() - 1)];
+        if (entry.generation == generation_ && entry.x == grid.x && entry.y == grid.y && entry.z == grid.z)
+            return entry.value;
+        const auto sample = planet_.sdf(asVec(grid) * finestSpacing_);
+        entry = {generation_, grid.x, grid.y, grid.z, sample};
+        return sample;
+    }
 private:
     struct Entry { Key grid; int level{}; float value{}; std::uint64_t generation{}; };
-    struct Cache { std::array<Entry, 8192> entries{}; };
+    struct RawEntry { std::uint64_t generation{}; int x{}, y{}, z{}; float value{}; };
+    struct Cache {
+        std::array<Entry, 8192> entries{};
+        std::array<RawEntry, 16384> rawEntries{};
+    };
     static thread_local Cache cache_;
     const Planet& planet_;
     const Layout& layout_;
@@ -699,7 +715,9 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
     const auto visit = [&](const auto& self, int x, int y, int z, int span) -> void {
         const double half = span * 0.5;
         const Vec center = chunk.box.lo + Vec{x + half, y + half, z + half} * chunk.spacing;
-        const float value = planet.sdf(center);
+        const int middle = span / 2;
+        auto& centerSample = samples[sampleIndex(count, x + middle, y + middle, z + middle)];
+        const float value = std::isfinite(centerSample) ? centerSample : planet.sdf(center);
         const double radius = std::sqrt(3.0) * half * chunk.spacing;
         if (std::abs(value) > sdfVariation(center, radius)) {
             const auto sign = std::copysign(std::numeric_limits<float>::infinity(), value);
@@ -712,7 +730,10 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
             }
             return;
         }
-        if (span <= 2) return;
+        if (span <= 2) {
+            if (std::isnan(centerSample)) centerSample = value;
+            return;
+        }
         const int child = span / 2;
         for (int i = 0; i < 8; ++i)
             self(self, x + (i & 1) * child, y + ((i >> 1) & 1) * child, z + (i >> 2) * child, child);
@@ -832,13 +853,17 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const int priorStride = hasPriorField && method != Method::Vdb ? 1 << previous->lod : 0;
     const auto sampleCount = std::size_t(count) * count * count;
     const bool tryLodReuse = previousDag && !previous;
-    std::vector<float> samples(sampleCount, tryLodReuse || narrowBand ? std::numeric_limits<float>::quiet_NaN() : 0);
+    // Worker-local scratch is consumed before the chunk is returned. Reuse
+    // its allocation across the thousands of bricks in a movement batch.
+    static thread_local std::vector<float> samples;
+    samples.assign(sampleCount, tryLodReuse || narrowBand ? std::numeric_limits<float>::quiet_NaN() : 0);
     std::size_t deferred = 0;
     const auto reusedLodSamples = tryLodReuse ? reuseInteriorDagSamples(*previousDag, *chunk, samples, deferred, narrowBand) : 0;
     stats.reusedLodSamples += reusedLodSamples;
     const bool reuseCertifiedInterior = narrowBand && priorStride == stride;
     if (narrowBand && !reuseCertifiedInterior) deferred += deferInactiveSamples(planet, *chunk, samples);
-    const bool hasPrefilledSamples = reusedLodSamples || deferred;
+    const bool hasPrefilledSamples = narrowBand || reusedLodSamples;
+    const bool reuseAdaptiveBoundary = adaptive && priorStride == stride;
     const auto exactSample = [&](int x, int y, int z) {
         return planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing);
     };
@@ -855,13 +880,20 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                 if (prefilled && std::isinf(*destination)) --deferred;
                 *destination = sampleBoundary(x, y, z, coarsest);
             } else if (prefilled) continue;
-            else if (!onBoundary && priorStride && ((x * stride | y * stride | z * stride) & (priorStride - 1)) == 0) {
+            // An unchanged analytical boundary can also reuse the old field.
+            // A boundary previously interpolated from a coarse neighbor must
+            // be evaluated again even when both bricks use the same lattice.
+            else if (onBoundary ? reuseAdaptiveBoundary && boundaryLod(*previous, x, y, z) == lod :
+                     priorStride && ((x * stride | y * stride | z * stride) & (priorStride - 1)) == 0) {
                 const float cached = previous->field->cachedSample(x * stride / priorStride, y * stride / priorStride, z * stride / priorStride);
                 if (std::isinf(cached)) {
                     if (narrowBand) ++deferred;
                     else { *destination = exactSample(x, y, z); continue; }
                 }
                 *destination = cached;
+            } else if (adaptive && onBoundary) {
+                *destination = boundary.raw({key.x * fineCells + x * stride, key.y * fineCells + y * stride,
+                                             key.z * fineCells + z * stride});
             } else *destination = exactSample(x, y, z);
         }
     }

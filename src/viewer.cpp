@@ -29,7 +29,7 @@ namespace {
 
 constexpr wchar_t windowClass[] = L"VoxelWorldWindow";
 constexpr wchar_t viewportClass[] = L"VoxelWorldViewport";
-constexpr int footerHeight = 128;
+constexpr int footerHeight = 152;
 constexpr int cameraPanelWidth = 340;
 constexpr int cameraPanelHeight = 108;
 enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterPageCount };
@@ -497,7 +497,8 @@ public:
         std::vector<ClipmapWindow> profiledWindows;
         MSG message{};
         auto previous = Clock::now();
-        double accumulator = 0, statsElapsed = 0, streamElapsed = 0;
+        auto lastFooterRefresh = previous;
+        double accumulator = 0, streamElapsed = 0;
         while (!closed_) {
             const auto frameStart = Clock::now();
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -553,10 +554,9 @@ public:
             const double terrainMs = milliseconds(terrainStart) + uploadMs;
             const auto statusStart = Clock::now();
             fps_ = fps_ * 0.94 + 0.06 / std::max(0.001, elapsed);
-            statsElapsed += elapsed;
-            if (statsElapsed >= 0.25) {
+            if (statusStart - lastFooterRefresh >= std::chrono::milliseconds(250)) {
                 updateFooter();
-                statsElapsed = 0;
+                lastFooterRefresh = statusStart;
             }
             const double statusMs = milliseconds(statusStart);
             updateCameraInfo(frameCamera);
@@ -1019,6 +1019,12 @@ private:
         std::size_t bytes = 0, pages = 0;
         while (nextTerrainUpload_ < preparedTerrain_.size()) {
             auto& prepared = preparedTerrain_[nextTerrainUpload_];
+            // Pages behind the horizon have no vertex copy. Removals are
+            // handled at publication instead of consuming the copy budget.
+            if (prepared.vertices.empty()) {
+                ++nextTerrainUpload_;
+                continue;
+            }
             const auto size = prepared.vertices.size() * sizeof(GpuVertex);
             if (!immediate && pages && (bytes + size > uploadBytesPerFrame || pages >= 64 || milliseconds(start) >= 1.5))
                 return false;
@@ -1042,7 +1048,8 @@ private:
         }
         for (auto& prepared : preparedTerrain_) {
             if (prepared.resident) residentTerrainPages_.insert(prepared.key);
-            else residentTerrainPages_.erase(prepared.key);
+            else if (residentTerrainPages_.erase(prepared.key))
+                renderer_->setResidentTerrainPage(prepared.key, {}, {});
             const auto prior = terrainPages_.find(prepared.key);
             if (prior != terrainPages_.end()) {
                 triangles_ -= prior->second.triangles;
@@ -1949,8 +1956,8 @@ private:
         checkpoint("before_warmup", 0);
         bool verifiedCenters = false;
         std::ofstream loadReport(opts_.captures / "load-publications.csv");
-        loadReport << "phase,elapsed_ms,centers,full_ranges,built,removed,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,storage_cpu_ms,physics_ms,reused_triangles\n";
-        const auto waitForTerrain = [&](const char* phase) {
+        loadReport << "phase,elapsed_ms,centers,full_ranges,built,removed,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,storage_cpu_ms,physics_ms,reused_triangles,moved_sources,pending_sources\n";
+        const auto waitForTerrain = [&](const char* phase, bool refresh = false) {
             const auto start = Clock::now();
             double lastReport = -1000;
             auto lastFrame = start;
@@ -1970,14 +1977,17 @@ private:
                     loadReport << phase << ',' << milliseconds(start) << ',' << status.centers << ',' << status.fullRanges << ','
                         << published->build.built << ',' << published->build.removed << ',' << published->updateMs << ','
                         << published->selectMs << ',' << published->build.sampleMs << ',' << published->build.meshMs << ','
-                        << published->build.storageMs << ',' << published->physicsLoadMs << ',' << published->build.reusedTriangles << '\n';
+                        << published->build.storageMs << ',' << published->physicsLoadMs << ',' << published->build.reusedTriangles
+                        << ',' << published->movedSources << ',' << published->pendingSources << '\n';
                     loadReport.flush();
                     checkpoint(phase, milliseconds(start));
                     if (!verifiedCenters && fineCount() == invokers_.size()) {
                         verifyInvokerCenters();
                         verifiedCenters = true;
                     }
-                    if ((opts_.invokerLod0Captures || !world_->streamingStatus().pending()) && fineCount() == invokers_.size()) break;
+                    if (!refresh && (opts_.invokerLod0Captures || !world_->streamingStatus().pending()) &&
+                        fineCount() == invokers_.size() && !published->pendingSources) break;
+                    refresh = false;
                     requestTerrainUpdate(camera().eye);
                 }
                 drawTerrain(camera(), {});
@@ -1998,7 +2008,7 @@ private:
         const auto motionStart = invokerLodSources_;
         std::ofstream frames(opts_.captures / "stress-frames.csv");
         frames << "frame,simulation_s,frame_ms,tick_ms,simulation_ticks,moving,invokers,lod0_ready,requested_lod0,update_pending,"
-                  "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms\n";
+                  "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,moved_sources,pending_sources\n";
         std::vector<double> frameTimes, tickTimes, updateTimes;
         std::size_t minReady = invokers_.size(), publications = 0, built = 0;
         constexpr int targetTicks = 600;
@@ -2038,17 +2048,25 @@ private:
                    << movingInvokerCount_ << ',' << invokers_.size() << ',' << ready << ',' << invokers_.size() << ','
                    << world_->updatePending() << ',' << (published ? published->build.built : 0) << ','
                    << (published ? published->updateMs : 0) << ',' << (published ? published->selectMs : 0) << ','
-                   << (published ? published->build.sampleMs : 0) << ',' << (published ? published->build.meshMs : 0) << '\n';
+                   << (published ? published->build.sampleMs : 0) << ',' << (published ? published->build.meshMs : 0)
+                   << ',' << (published ? published->movedSources : 0) << ',' << (published ? published->pendingSources : 0) << '\n';
             if (frame % 60 == 0) { frames.flush(); checkpoint("moving", milliseconds(steadyStart)); }
         }
         frames.close();
         const double steadyMs = milliseconds(steadyStart);
         const auto readyBeforeDrain = fineCount();
         double drainMs = 0;
-        if (world_->updatePending()) drainMs += waitForTerrain("drain");
-        if (!world_->requestUpdate(invokerLodSources_, true, camera().eye, opts_.invokerLod0Captures, terrainForecast()))
-            throw std::runtime_error("Could not request the final stress snapshot");
-        drainMs += waitForTerrain("final_snapshot");
+        clipmapForecast_.displacement.clear();
+        if (opts_.invokerLod0Captures && world_->updatePending()) {
+            // The first publication can target positions captured before the
+            // stop. Drain at least one request made at the final positions.
+            drainMs = waitForTerrain("drain", true);
+        } else {
+            if (world_->updatePending()) drainMs += waitForTerrain("drain");
+            if (!world_->requestUpdate(invokerLodSources_, true, camera().eye, opts_.invokerLod0Captures, terrainForecast()))
+                throw std::runtime_error("Could not request the final stress snapshot");
+            drainMs += waitForTerrain("final_snapshot");
+        }
         if (fineCount() != invokers_.size()) throw std::runtime_error("Final snapshot did not load every moving Invoker");
         verifyInvokerCenters();
         double minDistance = std::numeric_limits<double>::infinity();
@@ -2059,7 +2077,7 @@ private:
         const auto percentile = [](std::vector<double> values, double p) {
             if (values.empty()) return 0.0;
             std::sort(values.begin(), values.end());
-            return values[std::size_t((values.size() - 1) * p)];
+            return values[std::max<std::size_t>(1, std::size_t(std::ceil(values.size() * p))) - 1];
         };
         PROCESS_MEMORY_COUNTERS_EX memory{};
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
@@ -2823,6 +2841,7 @@ private:
                 << L" ms | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off");
         footerFps_ = fpsInfo.str();
 
+        const auto gpuMemory = renderer_->gpuMemoryInfo();
         std::wostringstream overview;
         overview << terrainModeLabel();
         if (world_->clipmapEnabled() != opts_.clipmap) overview << L" (switching)";
@@ -2833,14 +2852,27 @@ private:
         else if (controlling_) overview << (manualControl_ ? L" (manual)" : L" (following cruise)");
         else overview << L" | Camera detached";
         overview << L" | Moving " << (paused_ ? 0 : movingInvokerCount_) << L"/" << invokers_.size()
-                 << L" | LOD0 ready " << fineReady << L"/" << invokers_.size() << L"\r\n"
-                 << L"Geometry " << triangles_ << L" triangles | " << shapes_.size() << L" bodies | LOD update "
-                 << std::fixed << std::setprecision(1) << streamMs_ << L" ms (" << streamBuilt_ << L" built)\r\n"
+                 << L" | LOD0 ready " << fineReady << L"/" << invokers_.size()
+                 << L" | Full ranges " << streaming.fullRanges << L"/" << invokers_.size() << L"\r\n"
+                 << L"LOD update " << std::fixed << std::setprecision(1);
+        if (const auto progress = world_->terrainUpdateProgress())
+            overview << (progress->uploading ? L"Uploading " : L"Building ") << progress->elapsedMs << L" ms";
+        else overview << L"Idle";
+        if (streamMs_ > 0) overview << L" | Last " << streamMs_ << L" ms (" << streamBuilt_ << L" built)";
+        overview << L"\r\nGeometry " << triangles_ << L" triangles | " << shapes_.size() << L" bodies | "
                  << std::defaultfloat << std::setprecision(6)
                  << L"Voxel step " << world_->voxelDensity() << L" m | LOD0 " << world_->lod0Cells()
                  << L" cells/edge (" << world_->lod0Cells() * world_->voxelDensity() << L" m side)";
         if (world_->lod0Cells() != lod0Cells_ || world_->voxelDensity() != opts_.voxelDensity)
             overview << L" | New range/step building (see LOD)";
+        overview << std::fixed << std::setprecision(1) << L"\r\nTerrain RAM est. " << memory.total() / mib << L" MiB | Process RAM ";
+        if (haveProcessMemory)
+            overview << process.WorkingSetSize / mib << L" MiB | Commit " << process.PrivateUsage / mib << L" MiB";
+        else overview << L"N/A";
+        if (gpuMemory.available)
+            overview << (gpuMemory.shared ? L" | GPU shared " : L" | GPU local ")
+                     << gpuMemory.usage / mib << L" / " << gpuMemory.budget / mib << L" MiB";
+        else overview << L" | GPU memory N/A";
         footerPages_[FooterOverview] = overview.str();
 
         std::wostringstream lodInfo;
@@ -2860,7 +2892,6 @@ private:
         footerPages_[FooterLod] = lodInfo.str();
 
         std::wostringstream memoryInfo;
-        const auto gpuMemory = renderer_->gpuMemoryInfo();
         memoryInfo << std::fixed << std::setprecision(1);
         if (gpuMemory.available)
             memoryInfo << (gpuMemory.shared ? L"GPU shared" : L"GPU local") << L" MiB (process): "

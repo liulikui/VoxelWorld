@@ -16,9 +16,9 @@ Key TerrainDag::childKey(Key parent, int octant) {
             parent.z + (octant >> 2) * step, level, parent.densityShift};
 }
 
-TerrainDag::TerrainDag(const Layout& layout, const Chunks& live, Chunks& staged,
+TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks& staged,
                        std::size_t& stagedFieldBytes)
-    : densityShift_(layoutDensityShift(layout)) {
+    : densityShift_(layout.densityShift_) {
     struct FieldHash {
         std::size_t operator()(const Storage* field) const { return dagFieldHash(*field); }
     };
@@ -34,6 +34,9 @@ TerrainDag::TerrainDag(const Layout& layout, const Chunks& live, Chunks& staged,
     };
     std::unordered_map<const Storage*, NodeId, FieldHash, FieldEqual> fieldIds;
     std::unordered_map<Children, NodeId, BranchHash> branchIds;
+    fieldIds.reserve(layout.leaves_.size());
+    branchIds.reserve((layout.firstChild_.size() - roots_.size()) / roots_.size());
+    std::vector<NodeId> packed(layout.firstChild_.size());
     const auto internField = [&](const std::shared_ptr<const Storage>& field) {
         const auto [it, inserted] = fieldIds.try_emplace(field.get(), NodeId(fields_.size()));
         if (inserted) {
@@ -45,26 +48,43 @@ TerrainDag::TerrainDag(const Layout& layout, const Chunks& live, Chunks& staged,
 
     // Prefer fields reachable from the live snapshot so unchanged chunk
     // aliases always refer to the same canonical field as the new root.
-    for (const auto& [key, chunk] : live) {
-        if (layout.find(key) != layout.end() && staged.find(key) == staged.end()) internField(chunk->field);
-    }
-    const auto liveFieldBytes = fieldBytes_;
-    const auto build = [&](const auto& self, Key key) -> NodeId {
-        if (const auto it = staged.find(key); it != staged.end()) {
-            auto& field = it->second->field;
-            const NodeId id = internField(field);
-            field = fields_[id];
-            return leafTag | id;
+    auto liveIt = live.begin();
+    auto stagedIt = staged.begin();
+    auto leafIndex = layout.leafIndices_.begin();
+    std::vector<std::size_t> stagedIndices;
+    stagedIndices.reserve(staged.size());
+    for (const auto& [key, level] : layout.leaves_) {
+        const auto index = *leafIndex++;
+        if (stagedIt != staged.end() && stagedIt->first == key) {
+            stagedIndices.push_back(index);
+            ++stagedIt;
+        } else {
+            while (liveIt != live.end() && liveIt->first < key) ++liveIt;
+            if (liveIt == live.end() || !(liveIt->first == key)) throw std::logic_error("Incomplete adaptive terrain layout");
+            packed[index] = leafTag | internField(liveIt->second->field);
         }
-        if (layout.find(key) != layout.end()) return leafTag | internField(live.at(key)->field);
-        if (!key.level) throw std::logic_error("Incomplete adaptive terrain layout");
+    }
+    if (stagedIt != staged.end()) throw std::logic_error("Staged chunk outside adaptive terrain layout");
+    const auto liveFieldBytes = fieldBytes_;
+    auto stagedIndex = stagedIndices.begin();
+    for (auto& [key, chunk] : staged) {
+        const NodeId id = internField(chunk->field);
+        chunk->field = fields_[id];
+        packed[*stagedIndex++] = leafTag | id;
+    }
+
+    // The planner allocates each group of children after its parent. Pack
+    // the existing topology bottom-up so equal branches share an ID.
+    for (std::size_t index = packed.size(); index-- > 0;) {
+        const auto first = layout.firstChild_[index];
+        if (!first) continue;
         Children children{};
-        for (int i = 0; i < 8; ++i) children[i] = self(self, childKey(key, i));
+        std::copy_n(packed.begin() + first, children.size(), children.begin());
         const auto [it, inserted] = branchIds.try_emplace(children, NodeId(branches_.size()));
         if (inserted) branches_.push_back(children);
-        return it->second;
-    };
-    for (int i = 0; i < 8; ++i) roots_[i] = build(build, rootKey(i));
+        packed[index] = it->second;
+    }
+    std::copy_n(packed.begin(), roots_.size(), roots_.begin());
     stagedFieldBytes = fieldBytes_ - liveFieldBytes;
 }
 

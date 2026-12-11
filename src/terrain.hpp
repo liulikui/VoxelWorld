@@ -264,9 +264,11 @@ struct LodSource {
     Vec center;
     int minimumLod;
     bool centerOnly;
+    Vec lead{};
     bool operator==(const LodSource& other) const {
         return center.x == other.center.x && center.y == other.center.y && center.z == other.center.z &&
-            minimumLod == other.minimumLod && centerOnly == other.centerOnly;
+            minimumLod == other.minimumLod && centerOnly == other.centerOnly &&
+            lead.x == other.lead.x && lead.y == other.lead.y && lead.z == other.lead.z;
     }
 };
 inline int layoutDensityShift(const Layout& layout) { return layout.empty() ? 0 : layout.begin()->first.densityShift; }
@@ -283,6 +285,7 @@ public:
     std::optional<Key> leafAt(Vec point) const;
     std::array<int, 27> neighborhood(Key key) const;
 private:
+    friend class TerrainDag;
     struct Leaf { Key key; std::size_t index; };
     std::optional<Leaf> locate(Key point) const;
     std::size_t split(std::size_t index);
@@ -290,6 +293,7 @@ private:
     int rootLevel_;
     std::vector<std::size_t> firstChild_;
     Layout leaves_;
+    std::vector<std::size_t> leafIndices_;
 };
 std::optional<Key> leafAt(const Layout& layout, Vec point);
 std::vector<Key> intersectingLeaves(const Layout& layout, Box box);

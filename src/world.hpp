@@ -2,6 +2,7 @@
 
 #include "terrain_dag.hpp"
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include <set>
@@ -13,6 +14,7 @@ struct WorldStats {
     double selectMs{}, updateMs{}, physicsLoadMs{};
     double retireMs{}, buildMs{}, prepareMs{}, dagIndexMs{};
     std::size_t windowVisits{}, changedOwners{}, stagingBytes{};
+    std::size_t movedSources{}, pendingSources{};
     bool windowsChanged{};
 };
 
@@ -28,6 +30,11 @@ struct ClipmapForecast {
 struct TerrainStreamingStatus {
     std::size_t invokers{}, centers{}, fullRanges{};
     bool pending() const { return fullRanges < invokers; }
+};
+
+struct TerrainUpdateProgress {
+    double elapsedMs;
+    bool uploading;
 };
 
 class Clipmap {
@@ -82,6 +89,7 @@ public:
     TerrainStreamingStatus streamingStatus() const;
     WorldStats update(const std::vector<Vec>& invokers, bool global, std::optional<Vec> camera = {}, ClipmapForecast forecast = {});
     bool updatePending() const { return building_.valid() || ready_.has_value(); }
+    std::optional<TerrainUpdateProgress> terrainUpdateProgress() const;
     bool requestUpdate(const std::vector<Vec>& invokers, bool global, Vec camera, bool rolling = false,
                        ClipmapForecast forecast = {});
     std::optional<WorldStats> pollUpdate(const std::function<bool()>& uploadReady = {});
@@ -97,6 +105,8 @@ private:
         // Camera is deliberately not stored here: its source index changes
         // whenever the actor count changes.
         std::vector<unsigned char> stages; // 0 queued, 1 center, 2 complete range
+        std::vector<unsigned short> moveWait;
+        unsigned expansionWait{};
         std::uint32_t cells{};
         int densityShift{};
     };
@@ -120,6 +130,8 @@ private:
                                  bool global, int densityShift, std::uint32_t cells) const;
     void planUpdate(Batch& batch, const Layout& layout, std::set<Key> changed, bool global, bool replace);
     void planAdaptiveUpdate(Batch& batch, const AdaptiveLayout& adaptive, bool replace);
+    void budgetDagMoves(Batch& batch, std::vector<LodSource>& desired, const std::vector<Vec>& positions,
+                        double radius, std::size_t invokerCount, bool sameSettings) const;
     void build(Batch& batch, const Layout& layout, const AdaptiveLayout* adaptive);
     WorldStats publish(Batch batch);
     const Planet& planet_;
@@ -136,6 +148,7 @@ private:
     bool recoverPlan_{};
     bool progressiveStreaming_{};
     double lastUpdateMs_{};
+    double dagMoveCostMs_{};
     StreamingState streaming_;
     bool clipmapEnabled_{true}, publishedClipmapEnabled_{true};
     std::optional<Clipmap> clipmap_;
@@ -146,6 +159,8 @@ private:
     TerrainPreparation prepareTerrain_;
     Chunks retiredChunks_;
     std::vector<Physics::Terrain> retiredColliders_;
+    Clock::time_point updateStart_;
+    std::atomic<bool> updateHasWork_{};
     std::optional<Batch> ready_;
     std::future<Batch> building_;
 };

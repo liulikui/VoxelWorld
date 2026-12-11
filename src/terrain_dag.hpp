@@ -8,7 +8,7 @@ namespace voxel {
 // from the traversal path, so identical subtrees can share an ID.
 class TerrainDag {
 public:
-    TerrainDag(const Layout& layout, const Chunks& live, Chunks& staged,
+    TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks& staged,
                std::size_t& stagedFieldBytes);
     std::size_t fieldBytes() const { return fieldBytes_; }
     std::size_t indexBytes() const;

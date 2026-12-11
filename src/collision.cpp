@@ -45,26 +45,31 @@ constexpr double sweepTolerance = 0.75;
 constexpr int sweepBudget = 12000;
 
 template<class Operation>
-void forChunks(const Chunks& chunks, Vec from, Vec to, Vec extents, Operation operation) {
+void forChunks(const Chunks& chunks, Vec from, Vec to, Vec extents, Operation operation, const double* cutoff = nullptr) {
     const Vec pad = extents + splat(epsilon);
     const int densityShift = chunks.empty() ? 0 : chunks.begin()->first.densityShift;
     const double size = gridChunkSize(densityShift);
     if (!chunks.empty() && chunks.rbegin()->first.level > 0) {
         const Vec delta = to - from;
+        const int nearOctant = cutoff ? int(delta.x < 0) + 2 * int(delta.y < 0) + 4 * int(delta.z < 0) : 0;
         auto visit = [&](auto&& self, Key key) -> void {
-            double first = 0, last = 1;
+            double first = 0, last = cutoff ? *cutoff : 1;
             if (!clip(bounds(key).expanded(pad), from, delta, first, last)) return;
             const auto found = chunks.find(key);
             if (found != chunks.end()) { operation(*found->second); return; }
             if (!key.level) return;
             const int step = 1 << (key.level - 1);
-            for (int i = 0; i < 8; ++i)
+            for (int order = 0; order < 8; ++order) {
+                const int i = order ^ nearOctant;
                 self(self, Key{key.x + (i & 1) * step, key.y + ((i >> 1) & 1) * step,
                                key.z + (i >> 2) * step, key.level - 1, densityShift});
+            }
         };
         const int level = gridRootLevel(densityShift), step = 1 << level;
-        for (int i = 0; i < 8; ++i)
+        for (int order = 0; order < 8; ++order) {
+            const int i = order ^ nearOctant;
             visit(visit, Key{(i & 1) ? 0 : -step, (i & 2) ? 0 : -step, (i & 4) ? 0 : -step, level, densityShift});
+        }
         return;
     }
     const Key lo = keyAt(min(from, to) - pad, densityShift), hi = keyAt(max(from, to) + pad, densityShift);
@@ -657,7 +662,7 @@ Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support, Key* owne
             if (support) *support = triangle;
             if (owner) *owner = chunk.key;
         }
-    });
+    }, &hit.fraction);
     return hit;
 }
 
