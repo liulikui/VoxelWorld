@@ -21,6 +21,7 @@ struct Camera {
     double timeSeconds{};
     Vec sunDirection{0.45, 0.25, 0.86};
     std::optional<float> foliageTime;
+    std::optional<AlpineRegion> alpineRegion;
 };
 
 struct EcologyDrawStats {
@@ -78,7 +79,9 @@ public:
     void setEcology(const EcologySnapshot* ecology);
     EcologyDrawStats ecologyDrawStats() const;
     bool terrainUploadsReady() const;
-    void publishTerrainPages();
+    void publishTerrainPages(const std::vector<Key>& removals, bool smooth);
+    bool terrainTransitionActive() const;
+    std::size_t terrainTransitionPages() const;
     void setClipmapLines(const std::vector<Vertex>& lines);
     void setShadowResolution(int resolution);
     void resetTemporalHistory();

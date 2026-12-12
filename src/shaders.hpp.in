@@ -36,6 +36,12 @@ R"voxelshader(
 @VOXEL_MEADOW_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_ECOLOGY_CONTACT_SHADER@
+)voxelshader"
+R"voxelshader(
+@VOXEL_ECOLOGY_FOG_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_DEFERRED_SHADER@
 )voxelshader"
 R"voxelshader(

@@ -77,7 +77,7 @@ struct Options {
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
-    bool ecologyCaptures{}, meadowCaptures{}, ecologyObjects{true};
+    bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, ecologyObjects{true};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -94,7 +94,7 @@ struct Options {
 };
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
-    &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage};
+    &RenderSettings::cloudBaseKm, &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage};
 
 constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     RenderSettings settings;
@@ -104,6 +104,8 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
         settings.cloudCoverage = 0.35;
     }
     if (preset == TerrainPreset::Ecology) {
+        settings.cloudBaseKm = 3.7;
+        settings.cloudThicknessKm = 2.9;
         settings.cloudCoverage = 0.44;
         settings.shadowResolution = 4096;
     }
@@ -229,9 +231,13 @@ Options readOptions() {
             result.captures = next();
             result.meadowCaptures = true;
         }
+        else if (option == L"--capture-alpine") { result.captures=next(); result.alpineCaptures=true; }
+        else if (option == L"--capture-alpine-flight") { result.captures=next(); result.alpineFlightCaptures=true; }
         else if (option == L"--no-ecology-objects") result.ecologyObjects = false;
         else if (option == L"--no-ecology-wind") result.render.ecologyWind = false;
         else if (option == L"--no-ecology-distance-shadows") result.render.ecologyDistanceShadows = false;
+        else if (option == L"--no-ecology-contact-shadows") result.render.ecologyContactShadows = false;
+        else if (option == L"--no-ecology-valley-fog") result.render.ecologyValleyFog = false;
         else if (option == L"--capture-invoker-stress") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = true;
         }
@@ -329,6 +335,7 @@ Options readOptions() {
         result.terrain = TerrainPreset::Ecology;
         result.invoker.count = std::max(int(biomes.size()), result.invoker.count);
     }
+    if (result.alpineCaptures || result.alpineFlightCaptures) result.terrain=TerrainPreset::Ecology;
     const auto defaults = defaultRenderSettings(result.terrain);
     if (!shadowResolutionOverride) result.render.shadowResolution = defaults.shadowResolution;
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
@@ -515,6 +522,8 @@ public:
     }
 
     int run() {
+        if (opts_.alpineFlightCaptures) return captureAlpineFlight();
+        if (opts_.alpineCaptures) return captureAlpine();
         if (opts_.meadowCaptures) return captureMeadow();
         if (opts_.ecologyCaptures) return captureEcology();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
@@ -1015,9 +1024,16 @@ private:
 
     void drawTerrain(const Camera& view, const std::vector<Vertex>& objects,
                      const std::filesystem::path& capture = {}, bool inspectPipeline = false) {
+        Camera scene=view;
+        if (view.terrain==TerrainPreset::Ecology &&
+            std::abs(length(view.eye)-planetRadius)<24000) {
+            if (const auto* region=planet_.alpineRegionNear(unit(view.eye),119000)) scene.alpineRegion=*region;
+        }
         if (ecology_) {
             std::optional<Vec> cameraSurface;
-            if (std::abs(length(view.eye) - planetRadius) < 5000 && planet_.sdf(view.eye) < 480)
+            const auto bounds=planet_.elevationRange();
+            const double height=length(view.eye)-planetRadius;
+            if (height>bounds.lower-30 && height<bounds.upper+480 && planet_.sdf(view.eye)<480)
                 cameraSurface = view.eye;
             if (const auto next = ecology_->update(invokerLodSources_, cameraSurface))
                 renderer_->setEcology(next.get());
@@ -1041,7 +1057,7 @@ private:
         }
         if (world_->models() || !modelRenderPages_.empty()) refreshModelRenderPages(view);
         if (navPreview_.empty()) {
-            renderer_->draw(view, objects, capture, inspectPipeline);
+            renderer_->draw(scene, objects, capture, inspectPipeline);
             return;
         }
         modelDrawObjects_ = objects;
@@ -1050,7 +1066,7 @@ private:
             appendBox(modelDrawObjects_, {ShapeKind::Box, {0.1, 0.1, 0.08}, frameAt(up)},
                       point + up * 0.16, color({0.1, 0.95, 0.65}, 254));
         }
-        renderer_->draw(view, modelDrawObjects_, capture, inspectPipeline);
+        renderer_->draw(scene, modelDrawObjects_, capture, inspectPipeline);
     }
 
     void refreshModelRenderPages(const Camera& view) {
@@ -1186,13 +1202,18 @@ private:
             ++pages;
             ++nextTerrainUpload_;
         }
-        return immediate || renderer_->terrainUploadsReady();
+        return immediate || (renderer_->terrainUploadsReady() && !renderer_->terrainTransitionActive());
     }
 
     void applyTerrain(const WorldStats& stats, bool force) {
         ++cameraTerrainRevision_;
-        // The same batch becomes visible to rendering and collision before the next frame.
-        renderer_->publishTerrainPages();
+        std::vector<Key> removals;
+        for (const auto& prepared : preparedTerrain_) if (!prepared.resident && residentTerrainPages_.count(prepared.key))
+            removals.push_back(prepared.key);
+        const auto view=camera();
+        const bool smooth=!force && planet_.preset()==TerrainPreset::Ecology &&
+                          length(view.eye)<planetRadius+26000 && planet_.alpineRegionNear(unit(view.eye),95000);
+        renderer_->publishTerrainPages(removals,smooth);
         if (force) {
             terrainPages_.clear();
             residentTerrainPages_.clear();
@@ -1200,8 +1221,7 @@ private:
         }
         for (auto& prepared : preparedTerrain_) {
             if (prepared.resident) residentTerrainPages_.insert(prepared.key);
-            else if (residentTerrainPages_.erase(prepared.key))
-                renderer_->setResidentTerrainPage(prepared.key, {}, {});
+            else residentTerrainPages_.erase(prepared.key);
             const auto prior = terrainPages_.find(prepared.key);
             if (prior != terrainPages_.end()) {
                 triangles_ -= prior->second.triangles;
@@ -1348,6 +1368,174 @@ private:
         return view;
     }
 
+    std::pair<Camera,Vec> alpineView(int index) const {
+        struct Look { double offset,y,height, pitch; };
+        constexpr Look looks[]{
+            {180,-7900,19,.38}, {-1730,-8500,53,.49}, {-2800,-9800,5700,.57}
+        };
+        const auto& r=planet_.alpineRegion();
+        const auto& l=looks[index];
+        const auto peak=alpineSummit(r);
+        const Vec dir=r.direction(r.canyonCenter(l.y)+l.offset,l.y);
+        const Vec ground=planet_.surface(dir);
+        auto view=camera();
+        view.eye=ground+dir*l.height;
+        const Vec target=r.direction(peak.x*.48,peak.y)*(planetRadius+r.floor+l.pitch*(peak.z-r.floor));
+        view.forward=unit(target-view.eye);
+        view.right=unit(cross(view.forward,dir));
+        view.up=cross(view.right,view.forward);
+        view.nearPlane=.15;
+        view.sunDirection=sunlightAt(view.eye);
+        return {view,ground};
+    }
+
+    Vec alpineSummit(const AlpineRegion& region) const {
+        Vec highest{0,0,-1e9};
+        for (unsigned i=0;i<region.summitCount;++i) {
+            const auto& p=region.summits[i];
+            const double altitude=planet_.elevation(region.direction(p.x,p.y));
+            if (p.y>1700 && altitude>highest.z) highest={p.x,p.y,altitude};
+        }
+        return highest;
+    }
+
+    void moveEcologyView(const Camera& view,Vec ground) {
+        detachInvoker();
+        invokers_[selected_]=invokerLodSources_[selected_]=ground;
+        invokerGround_[selected_]={};
+        invokerRoutes_[selected_].reset(ground,int(selected_));
+        returning_[selected_]=false;
+        freeView_=true;
+        flight_.reset(view.eye,view.forward,unit(ground));
+        renderer_->resetTemporalHistory();
+    }
+
+    int captureAlpine() {
+        std::filesystem::create_directories(opts_.captures);
+        std::ofstream inventory(opts_.captures/"alpine-world.csv");
+        inventory << "latitude_deg,longitude_deg,span_km,peaks,highest_sample_m,snowline_at_peak_m\n";
+        for (const auto& region:planet_.alpineRegions()) {
+            Vec summit;
+            double height=-1e9;
+            for (unsigned i=0;i<region.summitCount;++i) {
+                const auto& p=region.summits[i];
+                const Vec direction=region.direction(p.x,p.y);
+                const double h=planet_.elevation(direction);
+                if (h>height) { height=h; summit=direction; }
+            }
+            inventory << std::asin(region.up.z)*180/pi << ',' << std::atan2(region.up.y,region.up.x)*180/pi << ','
+                      << 58.8*region.span << ',' << region.summitCount << ',' << height << ','
+                      << planet_.climate(summit,height).snowline << '\n';
+        }
+        std::ofstream profile(opts_.captures/"alpine-profile.csv");
+        profile << "x_m,y_m,elevation_m,slope_deg,temperature_c,moisture,snowline_m,tree,shrub,grass,scree,stone\n";
+        const auto& r=planet_.alpineRegion();
+        const auto log=[&](double x,double y) {
+            const Vec d=r.direction(x,y);
+            const auto s=planet_.sampleSurface(d);
+            const auto weather=planet_.climate(d,s.elevation);
+            const auto plants=vegetationElevationBands(weather,s.elevation);
+            profile << x << ',' << y << ',' << s.elevation << ',' << std::acos(std::clamp(dot(d,s.normal),-1.0,1.0))*180/pi
+                    << ',' << weather.temperature << ',' << weather.moisture << ',' << weather.snowline << ',' << plants.tree << ',' << plants.shrub
+                    << ',' << plants.grass << ',' << plants.scree << ',' << plants.stone << '\n';
+        };
+        const Vec summit=alpineSummit(r);
+        for (int x=-10300;x<=10300;x+=125) log(x,summit.y);
+        for (unsigned i=0;i<r.summitCount;++i) log(r.summits[i].x,r.summits[i].y);
+        log(r.canyonCenter(-7900),-7900);
+        std::ofstream cover(opts_.captures/"alpine-cover.csv");
+        cover << "x_m,y_m,elevation_m,trees,shrubs,herbs,stones\n";
+        const auto sampleCover=[&](double x,double y) {
+            const Vec dir=r.direction(x,y);
+            std::array<unsigned,4> counts{};
+            for (const auto& p : generateEcologyTile(planet_,opts_.seed,ecologyTileAt(dir))) {
+                const auto kind=PlantKind(p.kind);
+                const auto group=ecologyTree(kind)?0:ecologyHerb(kind)?2:
+                                 kind>=PlantKind::Shale && kind<=PlantKind::Boulder?3:1;
+                ++counts[group];
+            }
+            cover << x << ',' << y << ',' << planet_.elevation(dir);
+            for (unsigned n : counts) cover << ',' << n;
+            cover << '\n';
+        };
+        for (int x=-10500;x<=10500;x+=420) sampleCover(x,summit.y);
+        sampleCover(r.canyonCenter(-7900),-7900);
+        sampleCover(summit.x,summit.y);
+        constexpr std::array names{"gorge", "overlook", "summits"};
+        for (int i=0;i<int(names.size());++i) {
+            auto [view,ground]=alpineView(i);
+            moveEcologyView(view,ground);
+            updateTerrain(false);
+            const auto start=Clock::now();
+            do { drawTerrain(view,{}); } while (milliseconds(start)<2550);
+            drawTerrain(view,{},opts_.captures/(std::string(names[i])+".bmp"),true);
+            if (i==0) {
+                view.settings.taaEnabled=false;
+                view.settings.cloudTemporalEnabled=false;
+                view.foliageTime=0.0f;
+                drawTerrain(view,{},opts_.captures/"gorge-fog-on.bmp");
+                view.settings.ecologyValleyFog=false;
+                drawTerrain(view,{},opts_.captures/"gorge-fog-off.bmp");
+            }
+        }
+        return 0;
+    }
+
+    int captureAlpineFlight() {
+        std::filesystem::create_directories(opts_.captures);
+        auto [base,ground]=alpineView(1);
+        const auto& r=planet_.alpineRegion();
+        const Vec summit=alpineSummit(r);
+        const Vec focus=r.direction(summit.x*.44,summit.y)*(planetRadius+r.floor+.53*(summit.z-r.floor));
+        const auto path=[&](double t) {
+            auto view=base;
+            const double y=-11300+3650*t;
+            const double x=r.canyonCenter(y)-2550+1150*t;
+            const Vec up=r.direction(x,y);
+            view.eye=up*(planetRadius+r.floor+1880+1560*t);
+            view.forward=unit(focus-view.eye);
+            view.right=unit(cross(view.forward,up));
+            view.up=cross(view.right,view.forward);
+            view.timeSeconds=t*12;
+            return view;
+        };
+        moveEcologyView(path(0),ground);
+        updateTerrain(false);
+        const auto warm=Clock::now();
+        do { drawTerrain(path(0),{}); } while (milliseconds(warm)<2500);
+        std::ofstream frames(opts_.captures/"alpine-flight.csv");
+        frames << "t,frame_ms,gpu_ms,overlap_pages,terrain_revision,pending,capture\n";
+        renderer_->setFramePipelining(true);
+        const auto start=Clock::now();
+        double lastRequest=-500;
+        int number=0, overlapCaptures=0;
+        bool sentFinal=false;
+        for (;;) {
+            const auto begins=Clock::now();
+            const double elapsed=milliseconds(start), t=std::clamp(elapsed/14500,0.0,1.0);
+            const auto view=path(t);
+            flight_.reset(view.eye,view.forward,unit(view.eye));
+            if (auto ready=world_->pollUpdate([&] { return stagePreparedTerrain(false); })) applyTerrain(*ready,false);
+            if (!world_->updatePending() && !sentFinal && elapsed-lastRequest>=340 && requestTerrainUpdate(view.eye)) {
+                lastRequest=elapsed;
+                sentFinal=t>=1;
+            }
+            const auto overlap=renderer_->terrainTransitionPages();
+            std::filesystem::path image;
+            if (number<=8 && t>=number*.125)
+                image=opts_.captures/("flight-"+std::to_string(number++)+".bmp");
+            else if (overlap && overlapCaptures<3) image=opts_.captures/("blend-"+std::to_string(overlapCaptures++)+".bmp");
+            drawTerrain(view,{},image);
+            frames << t << ',' << milliseconds(begins) << ',' << renderer_->materialGpuTiming().totalMs << ',' << overlap
+                   << ',' << world_->terrainRevision() << ',' << world_->updatePending() << ',' << !image.empty() << '\n';
+            if (sentFinal && !world_->updatePending() && !renderer_->terrainTransitionActive()) break;
+            if (elapsed>90000) throw std::runtime_error("Alpine flight terrain streaming timed out");
+        }
+        renderer_->setFramePipelining(false);
+        drawTerrain(path(1),{},opts_.captures/"flight-settled.bmp",true);
+        return 0;
+    }
+
     int captureMeadow() {
         if (!ecology_) throw std::runtime_error("Meadow capture needs ecology instances");
         std::filesystem::create_directories(opts_.captures);
@@ -1376,6 +1564,29 @@ private:
             times << frame << ',' << milliseconds(begins) << ',' << renderer_->materialGpuTiming().totalMs << '\n';
         }
         drawTerrain(view, {}, opts_.captures / "meadow-ground.bmp", true);
+        {
+            const auto& snapshot=*ecology_->snapshot();
+            std::array<std::size_t,plantKinds> nearby{};
+            for (const auto& item : snapshot.instances) {
+                const Vec anchor{double(item.hi[0])+item.lo[0],double(item.hi[1])+item.lo[1],double(item.hi[2])+item.lo[2]};
+                if (length(anchor-view.eye)<110) ++nearby[item.kind];
+            }
+            std::ofstream species(opts_.captures / "meadow-species.csv");
+            species << "kind,candidates,within_110_m\n";
+            for (unsigned kind=0;kind<plantKinds;++kind) species << kind << ',' << snapshot.counts[kind] << ',' << nearby[kind] << '\n';
+        }
+        auto shadowView=view;
+        shadowView.settings.taaEnabled=false;
+        shadowView.settings.cloudsEnabled=false;
+        shadowView.foliageTime=0.0f;
+        drawTerrain(shadowView, {}, opts_.captures / "contact-enabled.bmp");
+        shadowView.settings.ecologyContactShadows=false;
+        drawTerrain(shadowView, {}, opts_.captures / "contact-disabled.bmp");
+        shadowView.settings.taaEnabled=true;
+        renderer_->resetTemporalHistory();
+        for (int frame=0;frame<24;++frame) drawTerrain(shadowView, {});
+        drawTerrain(shadowView, {}, opts_.captures / "meadow-aa-enabled.bmp");
+
         const Vec radial = unit(view.eye);
         view.eye = view.eye + radial*3.2;
         view.forward = unit(view.forward-radial*.18);
@@ -3134,20 +3345,14 @@ private:
     }
 
     bool key(WPARAM code, bool first) {
-        if (first && opts_.terrain == TerrainPreset::Ecology && code >= '1' && code <= '5' &&
+        if (first && opts_.terrain == TerrainPreset::Ecology && code >= '1' && code <= '8' &&
             (GetKeyState(VK_CONTROL) & 0x8000)) {
-            const auto biome = biomes[std::size_t(code - '1')];
-            const auto view = ecologyView(biome);
-            const auto ground = planet_.surface(planet_.ecologySite(biome));
-            detachInvoker();
-            invokers_[selected_] = invokerLodSources_[selected_] = ground;
-            invokerGround_[selected_] = {};
-            invokerRoutes_[selected_].reset(ground, int(selected_));
-            returning_[selected_] = false;
-            freeView_ = true;
-            flight_.reset(view.eye, view.forward, unit(ground));
+            const auto [view,ground]=code<='5' ? [&] {
+                const auto biome=biomes[std::size_t(code-'1')];
+                return std::pair{ecologyView(biome),planet_.surface(planet_.ecologySite(biome))};
+            }() : alpineView(int(code-'6'));
+            moveEcologyView(view,ground);
             requestTerrainUpdate(view.eye);
-            renderer_->resetTemporalHistory();
             return true;
         }
         if (first && ((code >= VK_F5 && code <= VK_F12) || code == VK_DELETE ||
@@ -3538,7 +3743,8 @@ private:
                      << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
                      << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
-        if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi";
+        if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
+            << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits";
         controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"

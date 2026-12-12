@@ -1,4 +1,3 @@
-Texture2D<float4> gAlbedo : register(t0);
 Texture2D<float4> gNormal : register(t1);
 Texture2DArray<float> shadowMaps : register(t3);
 Texture2D<float4> hdrScene : register(t4);
@@ -15,6 +14,10 @@ GBuffer surfacePS(Surface input,uint primitive:SV_PrimitiveID) {
     result.motion = float4(clipUv(input.previous), input.previous.z > 0.5 ? input.previous.w : -1, code);
     result.primitiveRecord=primitiveBase+primitive+1;
     return result;
+}
+GBuffer surfaceTransitionPS(Surface input,uint primitive:SV_PrimitiveID) {
+    clipTerrainTransition(input.clip.xy);
+    return surfacePS(input,primitive);
 }
 
 float3 terrainAlbedo(int lod, float2 profile, float detail) {
@@ -47,7 +50,10 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
         const float wet = source.g, rocky = source.b;
         const float plants = smoothstep(.25,.38,wet) * smoothstep(-4,6,warm);
         const float trees = smoothstep(.50,.70,wet) * smoothstep(0,12,warm);
-        const float snow = 1 - smoothstep(-6, 4, warm);
+        const float altitude=length(planetEyeHi.xyz+(planetEyeLo.xyz+relative))-atmosphere.x;
+        const float latitude=asin(saturate(abs(radial.z)))*.636619772;
+        const float snowline=max(1180,5050-4780*pow(latitude,1.22)-300*(wet-.5));
+        const float snow=smoothstep(snowline-180,snowline+380,altitude);
         const float macro = lerp(.5, surfaceNoise3(relative,1), 1-smoothstep(12,68,footprint));
         const float chip = smoothstep(.31,.72,rocky + (macro-.5)*.24);
         const float3 sand = lerp(float3(.47,.30,.129), float3(.58,.398,.198), macro);
@@ -60,9 +66,16 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
                            (1-smoothstep(3.5,13,footprint));
         const float3 meadow = lerp(float3(.151,.252,.058),float3(.258,.366,.094),
                                     saturate(.15+.28*macro+.22*pattern+.44*wave));
-        const float3 growth = lerp(meadow,float3(.111,.227,.071)*lerp(.83,1.11,macro),trees);
-        const float cover = snow * (1 - smoothstep(.13,.49,slope) * (.60 + .30 * chip));
-        albedo = lerp(lerp(sand,gravel,chip),growth,turf);
+        const float drift = meadowPlantDrift(relative,radial);
+        const float silver=smoothstep(.15,.56,drift)*smoothstep(.32,.40,wet)*(1-smoothstep(.57,.67,wet));
+        const float flowers=smoothstep(.12,.49,-drift)*smoothstep(.36,.43,wet);
+        const float3 canopy=lerp(meadow,float3(.34,.305,.168),.26*silver)+flowers*float3(.017,-.024,.033);
+        const float3 growth = lerp(canopy,float3(.111,.227,.071)*lerp(.83,1.11,macro),trees);
+        const float rockFace=smoothstep(.10,.40,slope+.16*(macro-.5));
+        const float cover=snow*(1-rockFace*(.85+.13*chip));
+        const float cliff=smoothstep(.13,.52,slope)*(.58+.42*smoothstep(730,2150,altitude));
+        const float3 slate=alpineRock(relative,altitude,macro,footprint);
+        albedo = lerp(lerp(lerp(sand,gravel,chip),growth,turf),slate,cliff);
         albedo = lerp(albedo, lerp(float3(.61,.72,.82),float3(.83,.89,.92),macro),cover);
         roughness = lerp(.91,.82,cover);
         // Reuse material gradients and grain while retaining the biome palette.
@@ -173,14 +186,14 @@ float4 deferredPS(Sky input) : SV_Target {
     float4 normalData = gNormal.Load(int3(pixel, 0));
     float2 uv = input.clip.xy / renderParams.xy;
     if (depth <= 0 || normalData.w <= 0)
-        return float4(compositeClouds(skyRadiance(normalize(ray)), uv,
+        return float4(compositeLandscapeAir(skyRadiance(normalize(ray)), uv, normalize(ray),
             depth > 0 ? (projection.z / depth) * length(ray) : projection.w), 1);
     float4 material = gAlbedo.Load(int3(pixel, 0));
     int code = int(round(material.a * 255));
     float viewDepth = projection.z / depth;
     float3 relative = ray * viewDepth;
     float distance = length(relative);
-    if (code == 255) return float4(compositeClouds(material.rgb * 4, uv, distance), 1);
+    if (code == 255) return float4(compositeLandscapeAir(material.rgb * 4, uv, ray/max(length(ray),1e-6), distance), 1);
     float3 viewDirection = relative / max(distance, 1e-6);
     float airDistance = distance;
     float3 normal = normalize(normalData.xyz);
@@ -210,7 +223,10 @@ float4 deferredPS(Sky input) : SV_Target {
     albedo=resolvedMaterialColor.Load(int3(pixel,0)).rgb;
     float diffuse = max(0, dot(normal, sunlight.xyz));
     float shadow = visibility(relative, shadowNormal, viewDepth);
-    if (terrainParams.x > 2.5) shadow = min(shadow, ecologyDistanceVisibility(relative,distance));
+    if (terrainParams.x > 2.5) {
+        shadow=min(shadow,ecologyDistanceVisibility(relative,distance));
+        shadow=min(shadow,ecologyContactVisibility(relative,viewDepth,distance));
+    }
     if (code < 252) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
     if (code == 252) diffuse += .23 * max(0, -dot(normal,sunlight.xyz));
     float3 eyeDirection = -viewDirection;
@@ -224,7 +240,7 @@ float4 deferredPS(Sky input) : SV_Target {
     }
     float3 transmittance;
     float3 inscatter = scatter(planetEye(), viewDirection, airDistance, transmittance);
-    return float4(compositeClouds(radiance * transmittance + inscatter, uv, distance), 1);
+    return float4(compositeLandscapeAir(radiance * transmittance + inscatter, uv, viewDirection, distance), 1);
 }
 float4 linePS(Surface input) : SV_Target { return float4(input.material.rgb * 2, 0); } // Reactive debug overlay.
 
@@ -246,7 +262,8 @@ float4 toneMapPS(Sky input) : SV_Target {
             float3 c = taaResolved.Load(int3(p, 0)).rgb;
             mean += c * 0.25; lower = min(lower, c); upper = max(upper, c);
         }
-        radiance = clamp(radiance + (radiance - mean) * taaFilter.z, lower, upper);
+        const float sharpen=terrainParams.x>2.5 && gMotion.Load(int3(pixel,0)).w>255.5 ? .28*taaFilter.z : taaFilter.z;
+        radiance = clamp(radiance + (radiance - mean) * sharpen, lower, upper);
     }
     if (renderParams.w < 0.5) return float4(acesToneMap(radiance, renderParams.z), 1);
     float3 x = max(radiance, 0) * renderParams.z;

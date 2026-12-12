@@ -16,7 +16,7 @@ int binCoordinate(double value) {
 
 bool ecologyDistanceCaster(const EcologyGpuInstance& item) {
     const auto kind = PlantKind(item.kind);
-    return (kind >= PlantKind::Shrub && kind <= PlantKind::Pine) ||
+    return (kind >= PlantKind::Shrub && kind <= PlantKind::BerryShrub) || ecologyTree(kind) ||
            (kind == PlantKind::Boulder && item.scale > .98f);
 }
 
@@ -54,6 +54,12 @@ EcologyShadowField makeEcologyShadowField(const std::vector<EcologyGpuInstance>&
                 break;
             case PlantKind::Pine:
                 place(4.1,1.68,.86); place(6.2,1.37,.87); place(8.1,.98,.80);
+                break;
+            case PlantKind::Maple:
+                place(4.5,2.99,.83); place(6.3,2.34,.74);
+                break;
+            case PlantKind::Willow:
+                place(3.3,3.41,.64); place(5.75,2.74,.84);
                 break;
             case PlantKind::Boulder: place(.37,.90,.92); break;
             default: place(.59,.78,.65); break;

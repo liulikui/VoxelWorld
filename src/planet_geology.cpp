@@ -12,6 +12,13 @@ constexpr int impactCells = 128;
 constexpr int impactCellCount = impactCells * impactCells * impactCells;
 constexpr double ejectaReach = 1.55;
 constexpr double shieldReach = 3.25;
+constexpr double alpineRadius = 29400;
+constexpr int alpineBins = 48;
+constexpr unsigned alpineBinCount = alpineBins*alpineBins*alpineBins;
+constexpr double alpineSearchReach = 128000;
+
+int alpineBinCoordinate(double value) { return std::clamp(int((value+1)*alpineBins*.5),0,alpineBins-1); }
+unsigned alpineBin(int x,int y,int z) { return unsigned((z*alpineBins+y)*alpineBins+x); }
 
 int gridIndex(int x, int y, int z) { return (z * cells + y) * cells + x; }
 int directionCell(double coordinate) {
@@ -24,6 +31,47 @@ double ramp(double lower, double upper, double value, double& slope) {
     const double t = std::clamp((value - lower) / (upper - lower), 0.0, 1.0);
     if constexpr (withGradient) slope = 6 * t * (1 - t) / (upper - lower);
     return t * t * (3 - 2 * t);
+}
+
+double smooth(double lower, double upper, double value) {
+    double unused;
+    return ramp<false>(lower,upper,value,unused);
+}
+double mixHeight(double from,double to,double blend) { return from+(to-from)*blend; }
+
+struct AlpineSample { double height{}, blend{}, detailWeight{}; };
+AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, double detail) {
+    const double radius=std::hypot(x,y);
+    const double blend=1-smooth(19300,alpineRadius,radius);
+    if (blend<=0) return {};
+    double peaks=0;
+    for (unsigned i=0;i<region.summitCount;++i) {
+        const auto& s=region.summits[i];
+        const double dy=(y-s.y)/s.along, dx=(x-s.x)/s.across+s.shear*dy;
+        if (std::abs(dx)>1.18 || std::abs(dy)>1.18) continue;
+        // Oblique ribs taper into a rounded few-meter summit, with steep faces on either side.
+        const double distance=std::sqrt(dx*dx+dy*dy+.018*dx*dy+0.000006) +
+                              .14*std::abs(dx+.51*dy);
+        const double t=std::max(0.0,1-distance);
+        const double peak=s.relief*t*(.29+.71*t);
+        if (peak>0 && peaks>0) {
+            const double saddle=std::max(0.0,118-std::abs(peaks-peak))/118;
+            peaks=std::max(peaks,peak)+saddle*saddle*29.5;
+        } else peaks=std::max(peaks,peak);
+    }
+    const double center=region.canyonCenter(y);
+    const double side=x-center;
+    const double shoulders=(1-smooth(6200,14700,std::abs(x))) * (1-smooth(11500,22500,std::abs(y)));
+    const double walls=(920+185*std::sin(y/1050+region.phase)) * shoulders;
+    const double rib=115*std::sin(y/480+.00115*side) + 65*std::sin(y/201-.0016*side);
+    const double width=270+105*(.5+.5*std::cos(y/1700-region.phase));
+    const double talus=smooth(width*.76,width+620,std::abs(side))*(1-smooth(width+1450,width+3200,std::abs(side)));
+    const double erosion=std::max(.20+.80*smooth(400,4150,peaks+walls*.36),.85*talus);
+    const double upland=region.canyonFloor(y)+290+walls+peaks+rib*shoulders+detail*erosion;
+    const double wall= smooth(width,width+1450,std::abs(side));
+    const double incision=1-(1-wall)*(1-smooth(15400,21200,std::abs(y)));
+    const double bed=region.canyonFloor(y)+detail*.095+33*smooth(70,width,std::abs(side));
+    return {mixHeight(bed,upland,incision),blend,mixHeight(.095,erosion,incision)};
 }
 
 std::uint32_t craterHash(std::uint32_t x) {
@@ -142,6 +190,71 @@ void Planet::buildGeology(std::uint64_t seed) {
     if (preset_ == TerrainPreset::Ecology) {
         noise_.resize(cellCount);
         for (auto& value : noise_) value = float(random() * 2 - 1);
+        const auto siteSeed=seed;
+        seed^=0x4d4f554e5441494eULL;
+        struct Plate { Vec center, velocity; };
+        std::array<Plate,20> plates;
+        for (auto& p : plates) p={direction(),direction()};
+        const double rotation=random()*6.283185307179586;
+        constexpr int candidates=4608;
+        for (int i=0;i<candidates;++i) {
+            const double z=1-2*(i+.5)/candidates;
+            const double phi=rotation+i*2.399963229728653;
+            const double ring=std::sqrt(1-z*z);
+            const Vec anchor=unit(Vec{ring*std::cos(phi),ring*std::sin(phi),z}+direction()*.013);
+            std::array<double,2> scores{-2,-2};
+            std::array<unsigned,2> nearest{};
+            for (unsigned j=0;j<plates.size();++j) {
+                const double score=dot(anchor,plates[j].center);
+                if (score>scores[0]) { scores[1]=scores[0]; nearest[1]=nearest[0]; scores[0]=score; nearest[0]=j; }
+                else if (score>scores[1]) { scores[1]=score; nearest[1]=j; }
+            }
+            const auto& a=plates[nearest[0]];
+            const auto& b=plates[nearest[1]];
+            const Vec boundary=a.center-b.center;
+            const Vec normal=unit(boundary-anchor*dot(boundary,anchor),unit(cross(anchor,{0,1,0}),{1,0,0}));
+            const double compression=smooth(-.56,.66,dot(b.velocity-a.velocity,normal));
+            const double fault=1-smooth(.012,.072,scores[0]-scores[1]);
+            if (random()>.032+fault*(.13+.69*compression)) continue;
+            const double span=.84+.79*random();
+            const Vec tangent=cross(anchor,normal);
+            const Vec across=unit(normal+tangent*((random()-.5)*.82));
+            const double phase=random()*6.283185307179586;
+            const double uplift=.25+.44*compression*(.56+.44*fault)+.49*std::pow(random(),1.52);
+            AlpineRegion region{anchor,across,cross(anchor,across),phase,span,430+645*random(),1030+580*random()};
+            if (std::any_of(alpineRegions_.begin(),alpineRegions_.end(),[&](const auto& other) {
+                const double gap=(span+other.span)*alpineRadius+1800;
+                return dot(anchor,other.up)>1-.5*(gap/planetRadius)*(gap/planetRadius);
+            })) continue;
+            for (int sign : {-1,1}) {
+                const unsigned peaks=4+unsigned(random()*4);
+                const double flank=3250+2150*random();
+                const double spine=2700+6800*random();
+                for (unsigned j=0;j<peaks;++j) {
+                    const double fraction=double(j)/(peaks-1);
+                    const double y=-4300+20200*fraction+2300*(random()-.5);
+                    const double strength=.44+.56*(1-smooth(1500,12500,std::abs(y-spine)));
+                    const double x=region.canyonCenter(y)+sign*(flank+4400*random());
+                    region.summits[region.summitCount++]={x,y,5300+3600*random(),
+                        5800+5350*random(),std::min(6890.0,(4860+2110*random())*strength*uplift),(random()-.5)*.94};
+                }
+            }
+            alpineRegions_.push_back(region);
+        }
+        std::vector<std::pair<unsigned,unsigned>> bins;
+        const double range=alpineSearchReach/planetRadius;
+        for (unsigned index=0;index<alpineRegions_.size();++index) {
+            const Vec p=alpineRegions_[index].up;
+            for (int z=alpineBinCoordinate(p.z-range);z<=alpineBinCoordinate(p.z+range);++z)
+                for (int y=alpineBinCoordinate(p.y-range);y<=alpineBinCoordinate(p.y+range);++y)
+                    for (int x=alpineBinCoordinate(p.x-range);x<=alpineBinCoordinate(p.x+range);++x)
+                        bins.emplace_back(alpineBin(x,y,z),index);
+        }
+        std::sort(bins.begin(),bins.end());
+        alpineOffsets_.resize(alpineBinCount+1);
+        for (const auto& [bin,index] : bins) { ++alpineOffsets_[bin+1]; alpineIndices_.push_back(index); }
+        for (unsigned i=0;i<alpineBinCount;++i) alpineOffsets_[i+1]+=alpineOffsets_[i];
+        seed=siteSeed;
         std::array<double, biomes.size()> scores{};
         scores.fill(-1e9);
         for (int i = 0; i < 8192; ++i) {
@@ -160,6 +273,21 @@ void Planet::buildGeology(std::uint64_t seed) {
             if (score > scores[j]) {
                 scores[j] = score;
                 ecologySites_[j] = axis;
+            }
+        }
+        double scenicScore=-1e9;
+        for (std::size_t i=0;i<alpineRegions_.size();++i) {
+            const auto& r=alpineRegions_[i];
+            const double floor=r.canyonFloor(-5900);
+            const auto air=climate(r.direction(r.canyonCenter(-5900),-5900),floor);
+            for (unsigned peak=0;peak<r.summitCount;++peak) {
+                const auto& p=r.summits[peak];
+                if (p.y<2700) continue;
+                const auto dir=r.direction(p.x,p.y);
+                const double height=elevation(dir);
+                const double score=height-floor - 2700*std::abs(std::abs(r.up.z)-.57) -
+                                   2600*std::abs(air.moisture-.65) + (air.temperature>7?780:0);
+                if (score>scenicScore) { scenicScore=score; alpineLookout_=i; }
             }
         }
         return;
@@ -307,11 +435,47 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
         return (crest * crest * crest - 0.35) * amplitude;
     };
     if (preset_ == TerrainPreset::Ecology) {
-        return 520 + layer(0, 10, {13, 27, 31}, 1120) + ridge(1, 37, {51, 27, 4}, 2250)
+        const double base=520 + layer(0, 10, {13, 27, 31}, 1120) + ridge(1, 37, {51, 27, 4}, 2250)
              + layer(2, planetRadius / 14700, {16, 31, 27}, 390)
              + layer(3, planetRadius / 2550, {42, 13, 93}, 152)
              + layer(4, planetRadius / 330, {91, 19, 57}, 26)
              + layer(5, planetRadius / 82, {23, 12, 78}, 2.8);
+        const auto* region=alpineRegionNear(d,alpineRadius*1.64,true);
+        if (!region) return base;
+        const double inverseSpan=planetRadius/region->span;
+        const double x=dot(d,region->across)*inverseSpan, y=dot(d,region->along)*inverseSpan;
+        Vec gullyGradient, ridgeGradient, fineGradient, fractureGradient, screeGradient;
+        const double gully=geologyNoise<withGradient>(d*(planetRadius/1680)+Vec{23,91,61},gullyGradient,6);
+        const double spurs=geologyNoise<withGradient>(d*(planetRadius/632)+Vec{72,31,94},ridgeGradient,7);
+        const double grit=geologyNoise<withGradient>(d*(planetRadius/191)+Vec{96,54,28},fineGradient,8);
+        const double fractures=geologyNoise<withGradient>(d*(planetRadius/71)+Vec{56,13,82},fractureGradient,4);
+        const double scree=geologyNoise<withGradient>(d*(planetRadius/21)+Vec{15,68,47},screeGradient,5);
+        const double detail=406*(std::abs(gully)-.39)+213*(std::abs(spurs)-.40)+73*grit+
+                            20*(std::abs(fractures)-.42)+5.1*scree;
+        const auto m=alpineProfile(*region,x,y,detail);
+        if constexpr (withGradient) {
+            constexpr double delta=.25;
+            const auto raised=[&](const AlpineSample& sample) { return mixHeight(base,sample.height,sample.blend); };
+            const double dx=(raised(alpineProfile(*region,x+delta,y,detail))-raised(alpineProfile(*region,x-delta,y,detail)))/(2*delta);
+            const double dy=(raised(alpineProfile(*region,x,y+delta,detail))-raised(alpineProfile(*region,x,y-delta,detail)))/(2*delta);
+            const auto sign=[](double v) { return v>0?1:v<0?-1:0; };
+            const auto resolved=[&](double period) { return 1-smooth(.125*period,.48*period,spacing); };
+            const Vec erosion=gullyGradient*(sign(gully)*406*planetRadius/1680*resolved(1680))+
+                              ridgeGradient*(sign(spurs)*213*planetRadius/632*resolved(632))+
+                              fineGradient*(73*planetRadius/191*resolved(191))+
+                              fractureGradient*(sign(fractures)*20*planetRadius/71*resolved(71))+
+                              screeGradient*(5.1*planetRadius/21*resolved(21));
+            gradient=gradient*(1-m.blend)+(region->across*dx+region->along*dy)*inverseSpan+erosion*(m.blend*m.detailWeight);
+        }
+        const double height=mixHeight(base,m.height,m.blend);
+        // High ridges approach an Earth-sized summit altitude gradually.
+        // The derivative is continuous at the start of the compression.
+        if (height>8250) {
+            const double slope=std::exp(-(height-8250)/610);
+            if constexpr (withGradient) gradient=gradient*slope;
+            return 8250+610*(1-slope);
+        }
+        return height;
     }
     const bool mars = preset_ == TerrainPreset::Mars;
     double relief;
@@ -398,10 +562,57 @@ const char* name(Biome biome) {
 }
 
 Biome EcologyClimate::biome() const {
-    if (temperature < 0) return Biome::Snow;
+    if (elevation >= snowline && temperature < 5) return Biome::Snow;
     if (moisture >= 0.56 && temperature > 3) return Biome::Forest;
     if (moisture >= 0.33) return Biome::Grassland;
     return rock > 0.54 ? Biome::Gobi : Biome::Desert;
+}
+
+Vec AlpineRegion::direction(double x,double y) const { return unit(up+(across*x+along*y)*(span/planetRadius)); }
+double AlpineRegion::canyonCenter(double y) const { return bend*std::sin(y/4760+phase)+390*std::sin(y/1490-phase); }
+double AlpineRegion::canyonFloor(double y) const { return floor+.012*y+96*std::sin(y/4100+phase); }
+
+const AlpineRegion* Planet::alpineRegionNear(Vec direction,double range,bool withinProvince) const {
+    if (alpineOffsets_.empty()) return nullptr;
+    double best=1-.5*(range/planetRadius)*(range/planetRadius);
+    const AlpineRegion* closest=nullptr;
+    const auto bin=alpineBin(alpineBinCoordinate(direction.x),alpineBinCoordinate(direction.y),alpineBinCoordinate(direction.z));
+    const auto visit=[&](const AlpineRegion& region) {
+        const double score=dot(direction,region.up);
+        const double reach=alpineRadius*region.span/planetRadius;
+        if (withinProvince && score<=1-.5*reach*reach) return;
+        if (score>best) { best=score; closest=&region; }
+    };
+    if (range<=alpineSearchReach) {
+        for (unsigned j=alpineOffsets_[bin];j<alpineOffsets_[bin+1];++j) visit(alpineRegions_[alpineIndices_[j]]);
+    } else for (const auto& r:alpineRegions_) visit(r);
+    return closest;
+}
+
+double Planet::alpineDetail(Vec center,double radius) const {
+    if (preset_!=TerrainPreset::Ecology) return 0;
+    const double radial=length(center);
+    if (radial<=0) return 0;
+    const auto* r=alpineRegionNear(center/radial,alpineRadius*1.64+radius);
+    if (!r) return 0;
+    const double x=dot(center,r->across)/r->span,y=dot(center,r->along)/r->span;
+    const double extent=radius/r->span;
+    const double envelope=1-smooth(16900,alpineRadius,std::max(0.0,std::hypot(x,y)-extent));
+    const double side=std::abs(x-r->canyonCenter(y));
+    const double wall=smooth(170,800,side+extent)*(1-smooth(1770,3450,side-extent));
+    const double crest=smooth(1300,3800,radial-planetRadius+radius);
+    return envelope*std::max(wall,crest);
+}
+
+VegetationElevationBands vegetationElevationBands(EcologyClimate climate,double height) {
+    const double seaLevelHeat = climate.temperature+.0064*height;
+    const double snowline=climate.snowline;
+    const double timberline=std::clamp(std::min(snowline-460,(seaLevelHeat-1.5)/.0064),300.0,4200.0);
+    return {1-smooth(timberline-300,timberline+140,height),
+            1-smooth(timberline+180,snowline+180,height),
+            1-smooth(timberline+250,snowline+260,height),
+            smooth(timberline-130,timberline+650,height)*(1-smooth(snowline+620,snowline+1550,height)),
+            1-smooth(snowline+460,snowline+1410,height)};
 }
 
 EcologyClimate Planet::climate(Vec direction, double height) const {
@@ -411,11 +622,16 @@ EcologyClimate Planet::climate(Vec direction, double height) const {
     const auto broad = geologyNoise<false>(direction * 8.7 + Vec{13,47,5}, unused, 6);
     const auto local = geologyNoise<false>(direction * (planetRadius / 56000) + Vec{43,10,23}, unused, 7);
     const double heat = 29 - 51 * std::pow(lat, 1.31) - 0.0064 * height + 3 * broad;
-    const double wet = 0.52 + 0.48 * broad + 0.20 * local - 0.00015 * (height - 300)
+    const auto* region=alpineRegionNear(direction,alpineRadius*1.64,true);
+    const double orographic=region ? .27*(1-smooth(12500,alpineRadius,length(direction-region->up)*planetRadius/region->span)) *
+                                       (1-smooth(1100,3450,height)) : 0;
+    const double wet = 0.52 + 0.48 * broad + 0.20 * local - 0.00015 * (height - 300) + orographic
                       - 0.12 * std::exp(-std::pow((lat - 0.31) / 0.13, 2));
     const double stone = 0.51 + 0.31 * local + 0.26 * geologyNoise<false>(
         direction * (planetRadius / 6700) + Vec{7,23,29}, unused, 8);
-    return {heat, std::clamp(wet, 0.0, 1.0), std::clamp(stone, 0.0, 1.0)};
+    const double moisture=std::clamp(wet,0.0,1.0);
+    const double snowline=std::max(1180.0,5050-4780*std::pow(lat,1.22)-300*(moisture-.5));
+    return {heat,moisture,std::clamp(stone,0.0,1.0),height,snowline};
 }
 
 double Planet::vegetationClustering(Vec direction) const {

@@ -55,8 +55,10 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
     float h = (height - bottom) / thickness;
     if (h <= 0 || h >= 1) return 0;
+    const float bank=orographicCloud(position);
     position += cloudRotationOffset(position, cloudWind.xy);
     float2 weather = cloudWeather(position, footprint);
+    weather.x=max(weather.x,bank);
     if (weather.x <= 0.001) return 0;
     float period = cloudShape.y * 8;
     // Convection height: a mid-scale field decides how tall this column grows.

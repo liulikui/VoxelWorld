@@ -149,11 +149,15 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
             const bool enabled = lod >= minimumLod(i) && (!centerOnly || lod == 0 || lod == windowCount - 1);
             // LOD0 always uses the user's complete requested range. A smaller
             // bootstrap footprint lets moving actors outrun the published mesh.
-            const double radius = lodSideLength(lod0Cells, densityShift_, lod) / 2;
+            const double spacing=std::ldexp(gridSpacing(densityShift_),lod);
+            const Vec position = invokers[i];
+            const bool detail=planet_ && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
+                spacing>=4 && spacing<=512 && planet_->alpineRegionNear(unit(position),72000);
+            const double nominal=lodSideLength(lod0Cells, densityShift_, lod) / 2;
+            const double radius=detail?std::max(nominal,std::min(36000.0,spacing*176)):nominal;
             const double step = lodAnchorStep(radius, lod, densityShift_);
             const bool windowPhased = phased && globalWindows_[index].enabled && enabled;
             const double margin = step / 8;
-            const Vec position = invokers[i];
             const bool tracksMotion = enabled && i < forecast.displacement.size();
             const bool primary = tracksMotion && i == forecast.primary;
             const Vec displacement = tracksMotion ? forecast.displacement[i] : Vec{};
@@ -383,6 +387,8 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         batch.method = clipmapEnabled ? method_ : Method::Dag;
         batch.stats.retireMs = retireMs;
         auto plannedForecast = forecast;
+        if (global && sources.size()>invokerCount && planet_.preset()==TerrainPreset::Ecology)
+            plannedForecast.detailCamera=invokerCount;
         batch.streaming = streamingPlan(plannedForecast, invokerCount, global || !clipmapEnabled, densityShift, lod0Cells);
         const bool replace = clipmapEnabled != publishedClipmapEnabled_ && !chunks.empty();
         std::optional<AdaptiveLayout> adaptive;
@@ -414,6 +420,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                 }
                 nextSources.push_back({center, i < plannedForecast.minimumLod.size() ? plannedForecast.minimumLod[i] : 0,
                                       i < plannedForecast.centerOnly.size() && plannedForecast.centerOnly[i]});
+                nextSources.back().lookDetail=plannedForecast.detailCamera==i;
                 if (!budgeted || i >= invokerCount) continue;
                 if (sameSettings && i < streaming_.stages.size() && i < dagSources_.size() &&
                     maxComponent(abs(center - dagSources_[i].center)) == 0) {

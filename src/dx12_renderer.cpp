@@ -33,6 +33,9 @@ constexpr UINT gpuTimingQueryCount = 9;
 constexpr DXGI_FORMAT pixelFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT depthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr DXGI_FORMAT hdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr double terrainTransitionMs=420;
+static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
+              unsigned(PlantKind::Maple)==20 && plantKinds==22, "Plant groups match ecology.hlsl");
 struct FrameConstants {
     float camera[40]{};
     float shadowRows[4][3][4]{};
@@ -49,8 +52,10 @@ struct FrameConstants {
     float wind[4]{};
     float ecologyField[4]{}, ecologyFieldRows[3][4]{};
     float meadowPhase[4]{};
+    float alpineRows[3][4]{}, alpineFog[4]{};
+    float alpineProfile[4]{};
 };
-static_assert(sizeof(FrameConstants) == 268 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 288 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -177,6 +182,8 @@ struct Dx12Renderer::Impl {
         ComPtr<ID3D12Resource> vertices;
         D3D12_VERTEX_BUFFER_VIEW view{};
         bool dirty{};
+        unsigned fadeGeneration{};
+        bool outgoing{};
     };
     struct Readback { ComPtr<ID3D12Resource> resource; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; };
 
@@ -508,7 +515,7 @@ struct Dx12Renderer::Impl {
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[1].Constants.ShaderRegister = 1; parameters[1].Constants.Num32BitValues = 4;
+        parameters[1].Constants.ShaderRegister = 1; parameters[1].Constants.Num32BitValues = 5;
         parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         parameters[2].DescriptorTable.NumDescriptorRanges = UINT(std::size(ranges)); parameters[2].DescriptorTable.pDescriptorRanges = ranges;
         parameters[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[3].Descriptor.ShaderRegister=29;
@@ -585,17 +592,28 @@ struct Dx12Renderer::Impl {
             require(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(output.ReleaseAndGetAddressOf())), name);
         };
         create(state, surfacePipeline, "Create G-buffer pipeline");
+        const auto fadeSurface=compile("surfaceTransitionPS","ps_5_0");
+        const auto fadeDepth=compile("terrainDepthPS","ps_5_0");
+        auto fadeState=state;
+        fadeState.PS={fadeSurface->GetBufferPointer(),fadeSurface->GetBufferSize()};
+        create(fadeState,surfaceTransitionPipeline,"Create terrain overlap G-buffer pipeline");
         ecologyDrawDescription = state;
         ecologyDrawDescription.VS = {}; ecologyDrawDescription.PS = {};
         auto depthOnly = state;
         depthOnly.PS = {}; depthOnly.NumRenderTargets = 0;
         for (auto& format : depthOnly.RTVFormats) format = DXGI_FORMAT_UNKNOWN;
         create(depthOnly, depthPipeline, "Create reverse-Z depth prepass");
+        auto fadeDepthState=depthOnly;
+        fadeDepthState.PS={fadeDepth->GetBufferPointer(),fadeDepth->GetBufferSize()};
+        create(fadeDepthState,depthTransitionPipeline,"Create terrain overlap depth prepass");
         const auto shadowVS = compile("shadowVS", "vs_5_0");
         depthOnly.VS = {shadowVS->GetBufferPointer(), shadowVS->GetBufferSize()};
         depthOnly.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
         depthOnly.RasterizerState.DepthBias = 2; depthOnly.RasterizerState.SlopeScaledDepthBias = 1.5f;
         create(depthOnly, shadowPipeline, "Create CSM depth pipeline");
+        fadeDepthState=depthOnly;
+        fadeDepthState.PS={fadeDepth->GetBufferPointer(),fadeDepth->GetBufferSize()};
+        create(fadeDepthState,shadowTransitionPipeline,"Create terrain overlap CSM pipeline");
         ecologyShadowDescription = depthOnly;
         ecologyShadowDescription.VS = {};
         auto wire = state;
@@ -1127,6 +1145,9 @@ struct Dx12Renderer::Impl {
         // One submitted frame may overlap the next CPU simulation. Finish it
         // before reusing the allocator, upload buffers, descriptors or queries.
         completeFrame();
+        const double fadeProgress=retiringTerrain.empty()?1:milliseconds(terrainFadeStart)/terrainTransitionMs;
+        if (fadeProgress>=1) retiringTerrain.clear();
+        const unsigned weight=retiringTerrain.empty()?0:unsigned(std::clamp(fadeProgress*65535,1.0,65534.0));
         RECT rect{}; GetClientRect(window, &rect);
         if (rect.right <= 0 || rect.bottom <= 0) return;
         if (width != UINT(rect.right) || height != UINT(rect.bottom)) {
@@ -1170,6 +1191,26 @@ struct Dx12Renderer::Impl {
             // Match the world-space frequency vectors in ecology_meadow.hlsli.
             frame.meadowPhase[0] = float(std::remainder(dot(planetEye, {.1482,.0437,.1064}), tau));
             frame.meadowPhase[1] = float(std::remainder(dot(planetEye, {-.04002,.0552,.0138}), tau));
+            frame.meadowPhase[2] = float(std::remainder(dot(planetEye, meadowPatchAxis), tau));
+            frame.meadowPhase[3] = float(std::remainder(dot(planetEye, meadowPatchAcross), tau));
+            frame.wind[3] = settings.ecologyContactShadows ? 1.0f : 0.0f;
+            if (camera.alpineRegion) {
+                const auto& region=*camera.alpineRegion;
+                const Vec localEye=planetEye-region.up*planetRadius;
+                const Vec axes[]{region.across/region.span,region.along/region.span,region.up};
+                for (int row=0;row<3;++row) {
+                    for (int col=0;col<3;++col) frame.alpineRows[row][col]=float(axes[row][col]);
+                    frame.alpineRows[row][3]=float(dot(localEye,axes[row]));
+                }
+                const double range=length(unit(planetEye)-region.up)*planetRadius;
+                frame.alpineFog[3]=float(std::clamp((region.span*73000-range)/(13500*region.span),0.0,1.0));
+                frame.alpineFog[0]=settings.ecologyValleyFog ? frame.alpineFog[3] : 0.0f;
+                frame.alpineFog[1]=float(region.phase);
+                frame.alpineFog[2]=float(camera.timeSeconds);
+                frame.alpineProfile[0]=float(region.span*region.span);
+                frame.alpineProfile[1]=float(region.floor);
+                frame.alpineProfile[2]=float(region.bend);
+            }
         }
         const Vec sun = unit(camera.sunDirection);
         const auto ex = splitDouble(camera.eye.x), ey = splitDouble(camera.eye.y), ez = splitDouble(camera.eye.z);
@@ -1211,6 +1252,7 @@ struct Dx12Renderer::Impl {
         frame.terrain[0] = float(camera.terrain);
         frame.terrain[1] = float(camera.terrainSeed);
         frame.terrain[2] = float(elevationRange(camera.terrain).lower);
+        frame.terrain[3] = float(length(planetEye)-planetRadius);
         frame.materialMode[0]=float(settings.terrainMaterial);frame.materialMode[1]=float(settings.materialAtlas);
         frame.materialMode[2]=float(settings.materialVariance);frame.materialMode[3]=float(settings.materialShadingRate);
         frame.materialDetail[0]=float(settings.materialPeriodM);frame.materialDetail[1]=float(settings.materialNormalStrength);
@@ -1293,20 +1335,20 @@ struct Dx12Renderer::Impl {
             frame.ecologyField[0] > 0 ? ecologyFieldBuffers[i]->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRoot32BitConstant(1, 0, 0);
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
+        list->SetGraphicsRoot32BitConstant(1, 0, 4);
         list->SetGraphicsRootDescriptorTable(2, srv->GetGPUDescriptorHandleForHeapStart());
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         std::vector<const TerrainPage*> visible;
         std::array<std::vector<const TerrainPage*>, shadowCascadeCount> casters;
-        const auto collectPages = [&](const auto& pages) {
-            for (const auto& item : pages) {
-                const RelativeBounds box(item.second.bounds, camera.eye);
-                if (box.visible(camera, xScale, yScale)) visible.push_back(&item.second);
-                if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
-                    if (box.visible(csm.cascades[i])) casters[i].push_back(&item.second);
-            }
+        const auto collectPage = [&](const TerrainPage& page) {
+            const RelativeBounds box(page.bounds, camera.eye);
+            if (box.visible(camera, xScale, yScale)) visible.push_back(&page);
+            if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
+                if (box.visible(csm.cascades[i])) casters[i].push_back(&page);
         };
-        collectPages(terrainPages);
-        collectPages(modelPages);
+        for (const auto& [key,page] : terrainPages) collectPage(page);
+        for (const auto& [key,page] : modelPages) collectPage(page);
+        for (const auto& page : retiringTerrain) collectPage(page);
         auto geometry = [&](const std::vector<const TerrainPage*>& pages) {
             UINT primitiveBase=0;
             const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
@@ -1318,7 +1360,12 @@ struct Dx12Renderer::Impl {
             };
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
             drawBatch(terrain.view, terrain.count);
-            for (const auto* page : pages) drawBatch(page->view, page->staging.count);
+            if (weight) for (const auto* page : pages) {
+                const unsigned blend=page->fadeGeneration==terrainFadeGeneration ? weight|(page->outgoing?0x80000000u:0u) : 0;
+                list->SetGraphicsRoot32BitConstant(1,blend,4);
+                drawBatch(page->view,page->staging.count);
+            } else for (const auto* page : pages) drawBatch(page->view,page->staging.count);
+            list->SetGraphicsRoot32BitConstant(1,0,4);
             list->SetGraphicsRoot32BitConstant(1, 1, 1);
             drawBatch(objects.view, objects.count);
         };
@@ -1335,7 +1382,7 @@ struct Dx12Renderer::Impl {
                 list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
                 list->SetGraphicsRoot32BitConstant(1, i, 0);
                 if (frame.shadow[0] > 0) {
-                    list->SetPipelineState(shadowPipeline.Get());
+                    list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
                     geometry(casters[i]);
                     if (drawPlants && i < 2) drawEcology(true);
                 }
@@ -1361,10 +1408,11 @@ struct Dx12Renderer::Impl {
         list->ClearDepthStencilView(sceneDsv, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
         if (camera.wireframe) {
             list->OMSetRenderTargets(0, nullptr, FALSE, &sceneDsv);
-            list->SetPipelineState(depthPipeline.Get()); geometry(visible);
+            list->SetPipelineState(weight?depthTransitionPipeline.Get():depthPipeline.Get()); geometry(visible);
         }
         list->OMSetRenderTargets(4, targets, FALSE, &sceneDsv);
-        list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() : surfacePipeline.Get()); geometry(visible);
+        list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() :
+                              weight?surfaceTransitionPipeline.Get():surfacePipeline.Get()); geometry(visible);
         if (drawPlants) drawEcology(false);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1582,6 +1630,7 @@ struct Dx12Renderer::Impl {
     EcologyDrawStats ecologyReadStats{};
     float lastEcologyTime{};
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
+    ComPtr<ID3D12PipelineState> surfaceTransitionPipeline,depthTransitionPipeline,shadowTransitionPipeline;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12Fence> fence;
@@ -1589,6 +1638,9 @@ struct Dx12Renderer::Impl {
     std::map<Key, TerrainPage> terrainPages;
     std::map<std::uint64_t, TerrainPage> modelPages;
     std::map<Key, TerrainPage> stagedTerrainPages;
+    std::vector<TerrainPage> retiringTerrain;
+    Clock::time_point terrainFadeStart{};
+    unsigned terrainFadeGeneration{};
     bool terrainCopiesPending{};
     bool pagedTerrain{true};
     ComPtr<ID3D12Resource> motion;
@@ -1617,6 +1669,7 @@ void Dx12Renderer::clearTerrain() {
     impl_->resetHistory();
     impl_->terrainPages.clear();
     impl_->stagedTerrainPages.clear();
+    impl_->retiringTerrain.clear();
     impl_->modelPages.clear();
     impl_->terrainCopiesPending = false;
     impl_->pagedTerrain = true;
@@ -1656,14 +1709,49 @@ void Dx12Renderer::setResidentModel(std::uint64_t instance, Box bounds, const st
     entry.dirty = true;
     impl_->terrainCopiesPending = true;
 }
-void Dx12Renderer::publishTerrainPages() {
+bool Dx12Renderer::terrainTransitionActive() const {
+    return !impl_->retiringTerrain.empty() && milliseconds(impl_->terrainFadeStart)<terrainTransitionMs;
+}
+std::size_t Dx12Renderer::terrainTransitionPages() const {
+    return terrainTransitionActive()?impl_->retiringTerrain.size():0;
+}
+void Dx12Renderer::publishTerrainPages(const std::vector<Key>& removals,bool smooth) {
     auto& staged = impl_->stagedTerrainPages;
-    if (!staged.empty()) impl_->completeFrame();
+    if (staged.empty() && removals.empty()) return;
+    impl_->completeFrame();
+    auto& live=impl_->terrainPages;
+    auto& outgoing=impl_->retiringTerrain;
+    outgoing.clear();
+    constexpr UINT64 overlapBudget=160u*1024u*1024u;
+    UINT64 bytes=0;
+    const auto size=[&](Key key) -> UINT64 {
+        const auto entry=live.find(key);
+        return entry!=live.end() ? UINT64(entry->second.staging.count)*sizeof(GpuVertex):0;
+    };
+    if (smooth && !staged.empty()) {
+        for (const auto& [key,page] : staged) bytes+=size(key);
+        for (const auto key : removals) bytes+=size(key);
+    }
+    const bool blend=bytes>0 && bytes<=overlapBudget;
+    const unsigned generation=++impl_->terrainFadeGeneration;
+    if (blend) outgoing.reserve(staged.size()+removals.size());
+    const auto retire=[&](Key key) {
+        auto previous=live.extract(key);
+        if (blend && previous && previous.mapped().vertices) {
+            auto& page=previous.mapped();
+            page.fadeGeneration=generation;
+            page.outgoing=true;
+            outgoing.push_back(std::move(page));
+        }
+    };
+    for (const auto key : removals) retire(key);
     while (!staged.empty()) {
         auto page = staged.extract(staged.begin());
-        impl_->terrainPages.erase(page.key());
-        if (page.mapped().staging.count) impl_->terrainPages.insert(std::move(page));
+        retire(page.key());
+        page.mapped().fadeGeneration=blend?generation:0;
+        if (page.mapped().staging.count) live.insert(std::move(page));
     }
+    impl_->terrainFadeStart=Clock::now();
 }
 void Dx12Renderer::setClipmapLines(const std::vector<Vertex>& lines) {
     impl_->completeFrame();

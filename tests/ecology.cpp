@@ -74,6 +74,50 @@ int main() {
         }
         check(first.climate({1,0,0}, 0).temperature - first.climate({0,0,1}, 0).temperature > 44,
               "pole is substantially colder than equator");
+        const auto verifyAlpine=[](const Planet& planet) {
+            const auto& region=planet.alpineRegion();
+            Vec summit;
+            double height=-1, y=0;
+            for (unsigned j=0;j<region.summitCount;++j) {
+                const auto& peak=region.summits[j];
+                const auto dir=region.direction(peak.x,peak.y);
+                const double altitude=planet.elevation(dir);
+                if (altitude>height) { height=altitude; summit=dir; y=peak.y; }
+            }
+            const double center=region.canyonCenter(y);
+            const double floor=planet.elevation(region.direction(center,y));
+            check(height>6300 && height<planet.elevationRange().upper, "generated summit reaches the default cloud layer inside the voxel shell");
+            check(height-floor>4900 && floor<1250, "incised low valley opens below the summits");
+            const Vec wall=region.direction(center+(dot(summit,region.across)>0?1010:-1010),y);
+            const auto face=planet.sampleSurface(wall);
+            const Vec tangent=unit(region.across-wall*dot(region.across,wall));
+            const double step=.35/planetRadius;
+            const double derivative=(planet.elevation(unit(wall+tangent*step))-planet.elevation(unit(wall-tangent*step)))/.70;
+            const auto fromNormal=-dot(face.normal,tangent)/dot(face.normal,wall)*(planetRadius+face.elevation)/planetRadius;
+            check(std::abs(derivative-fromNormal)<.055 && std::abs(derivative)>.65,
+                  "gorge normals match a steep, differentiable height field");
+            const auto alpine=vegetationElevationBands(planet.climate(summit,height),height);
+            check(alpine.tree==0 && alpine.shrub==0 && alpine.grass==0 && alpine.stone==0,
+                  "persistent summit snow excludes soil plants and loose scree instances");
+        };
+        verifyAlpine(first);
+        check(length(first.alpineRegion().up-repeat.alpineRegion().up)<1e-12,"alpine province placement is seeded");
+        check(first.alpineRegions().size()>125,"mountain ranges populate the globe");
+        std::array<unsigned,8> regionsPerOctant{};
+        unsigned summitsAboveSnowline=0;
+        for (const auto& r:first.alpineRegions()) {
+            ++regionsPerOctant[(r.up.x>=0)+2*(r.up.y>=0)+4*(r.up.z>=0)];
+            for (unsigned j=0;j<r.summitCount;++j) {
+                const auto dir=r.direction(r.summits[j].x,r.summits[j].y);
+                const auto height=first.elevation(dir);
+                if (height>first.climate(dir,height).snowline) { ++summitsAboveSnowline; break; }
+            }
+        }
+        check(*std::min_element(regionsPerOctant.begin(),regionsPerOctant.end())>8 && summitsAboveSnowline>80,
+              "snow mountains occur across planetary octants");
+        const auto low=first.climate(unit(Vec{1,0,1}),700);
+        check(low.snowline>2000 && low.biome()!=Biome::Snow && first.climate({1,0,0},700).snowline>4500,
+              "700 meter temperate terrain lies below permanent snow and tropical snow starts higher");
         for (std::uint64_t seed : {0ULL, 1ULL, 742359ULL, 18446744073709551615ULL}) {
             const Planet variation(seed, TerrainPreset::Ecology);
             for (const auto biome : biomes) {
@@ -114,16 +158,19 @@ int main() {
         for (const auto& p : final->instances)
             check(length(position(p) - nextSite) < 450, "departed region no longer occupies the instance snapshot");
         const auto meshes = makeEcologyMeshes();
-        for (unsigned kind=0; kind<=unsigned(PlantKind::Carpet); ++kind) {
+        for (unsigned kind=0; kind<plantKinds; ++kind) {
+            if (!ecologyHerb(PlantKind(kind))) continue;
             check(meshes.ranges[kind].count > meshes.ranges[plantKinds+kind].count &&
                   meshes.ranges[plantKinds+kind].count > meshes.ranges[2*plantKinds+kind].count,
                   "grass mesh complexity reduces at both LOD transitions");
             for (unsigned tier=0; tier<ecologyTiers; ++tier) checkSolidGrass(meshes,meshes.ranges[tier*plantKinds+kind]);
         }
         const auto tree = unsigned(PlantKind::Broadleaf);
-        check(meshes.ranges[tree].count > meshes.ranges[plantKinds+tree].count &&
-              meshes.ranges[plantKinds+tree].count > meshes.ranges[2*plantKinds+tree].count,
-              "tree has three distinct geometric LODs");
+        for (unsigned kind=0; kind<plantKinds; ++kind) if (ecologyTree(PlantKind(kind))) {
+            check(meshes.ranges[kind].count > meshes.ranges[plantKinds+kind].count &&
+                  meshes.ranges[plantKinds+kind].count > meshes.ranges[2*plantKinds+kind].count,
+                  "tree has three distinct geometric LODs");
+        }
         unsigned maxDepth = 0;
         for (unsigned i=1;i<meshes.pivots.size();++i) {
             check(meshes.pivots[i].parent < i, "pivot hierarchy is acyclic");
@@ -140,6 +187,17 @@ int main() {
         unsigned transparent=0, opaque=0;
         for (std::size_t i=3;i<leaves.size();i+=4) { transparent += leaves[i]<12; opaque += leaves[i]>240; }
         check(transparent > 128 && opaque > 128, "leaf texture has actual holes and solid foliage");
+        const auto coverage = [](const EcologyTextureLevel& mip) {
+            unsigned covered=0;
+            for (std::size_t i=3;i<mip.pixels.size();i+=4) covered+=mip.pixels[i]>=100;
+            return double(covered)/(mip.edge*mip.edge);
+        };
+        for (const auto material : {EcologySurface::Foliage,EcologySurface::BirchFoliage,EcologySurface::Needles}) {
+            const auto& mips=textures[unsigned(material)-1];
+            const auto target=coverage(mips.front());
+            for (const auto& mip : mips) if (mip.edge>=16)
+                check(std::abs(coverage(mip)-target)<.055, "leaf texture maintains coverage through mip levels");
+        }
         EcologyGpuInstance oak{};
         oak.kind=tree; oak.hi[2]=float(planetRadius); oak.up[2]=oak.scale=oak.from=oak.to=1;
         const Vec receiver{0,0,planetRadius};
@@ -150,6 +208,11 @@ int main() {
               "distant-tree distance proxies overlap the receiver's sun ray");
         check(field.bins.front().count==0 && makeEcologyShadowField({oak},receiver+Vec{2000,0,0},{0,0,1}).proxies.empty(),
               "shadow field excludes unrelated cells and out-of-range casters");
+        for (auto kind : {PlantKind::Maple,PlantKind::Willow}) {
+            oak.kind=unsigned(kind);
+            check(makeEcologyShadowField({oak},receiver,{0,0,1}).proxies.size()==2,
+                  "new canopy silhouettes have distance shadow proxies");
+        }
         std::cout << "Ecology: five biomes, elevation and latitude, deterministic tiles, streaming retirement and fades passed.\n";
         return 0;
     } catch (const std::exception& error) {

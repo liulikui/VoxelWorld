@@ -32,6 +32,7 @@ struct ClipmapForecast {
     // Internal streaming plan: publish the full requested LOD0 footprint before
     // expanding outer levels. Neither spacing nor the LOD0 range is reduced.
     std::vector<bool> centerOnly;
+    std::optional<std::size_t> detailCamera;
 };
 
 struct TerrainStreamingStatus {
@@ -97,6 +98,7 @@ public:
     bool hasFinestLod(Vec point) const;
     void setProgressiveStreaming(bool enabled) { progressiveStreaming_ = enabled; }
     TerrainStreamingStatus streamingStatus() const;
+    std::uint64_t terrainRevision() const { return terrainRevision_; }
     WorldStats update(const std::vector<Vec>& invokers, bool global, std::optional<Vec> camera = {}, ClipmapForecast forecast = {});
     bool updatePending() const { return building_.valid() || ready_.has_value(); }
     std::optional<TerrainUpdateProgress> terrainUpdateProgress() const;

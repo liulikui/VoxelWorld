@@ -66,7 +66,7 @@ constexpr TerrainElevationRange elevationRange(TerrainPreset preset) {
     switch (preset) {
         case TerrainPreset::Mars: return {-4700, 3400};
         case TerrainPreset::Volcanic: return {-4000, 5200};
-        case TerrainPreset::Ecology: return {-2000, 3900};
+        case TerrainPreset::Ecology: return {-2000, 10500};
         default: return {-1000, 1000};
     }
 }
@@ -83,7 +83,7 @@ constexpr int fieldRootLevel() {
 constexpr int rootLevel = fieldRootLevel();
 constexpr int lodCount = rootLevel + 8; // Includes the 0.0625m grid and full-field fallback windows.
 constexpr double fieldSideLength = chunkSize * (1u << (rootLevel + 1));
-static_assert(planetRadius + elevationRange(TerrainPreset::Volcanic).upper < fieldSideLength / 2);
+static_assert(planetRadius + elevationRange(TerrainPreset::Ecology).upper < fieldSideLength / 2);
 inline double gridChunkSize(int densityShift) { return std::ldexp(chunkSize, densityShift); }
 inline double gridSpacing(int densityShift) { return std::ldexp(1.0, densityShift); }
 constexpr int gridRootLevel(int densityShift) { return rootLevel - densityShift; }
@@ -136,9 +136,23 @@ enum class Biome { Grassland, Forest, Snow, Desert, Gobi };
 constexpr std::array biomes{Biome::Grassland, Biome::Forest, Biome::Snow, Biome::Desert, Biome::Gobi};
 const char* name(Biome biome);
 struct EcologyClimate {
-    double temperature, moisture, rock;
+    double temperature, moisture, rock, elevation, snowline;
     Biome biome() const;
 };
+struct AlpineRegion {
+    struct Summit { double x,y,across,along,relief,shear; };
+    Vec up, across, along;
+    double phase{}, span{1}, floor{690}, bend{1350};
+    std::array<Summit,14> summits{};
+    unsigned summitCount{};
+    Vec direction(double x, double y) const;
+    double canyonCenter(double y) const;
+    double canyonFloor(double y) const;
+};
+struct VegetationElevationBands {
+    double tree, shrub, grass, scree, stone;
+};
+VegetationElevationBands vegetationElevationBands(EcologyClimate climate, double height);
 
 class Planet {
 public:
@@ -150,6 +164,11 @@ public:
     EcologyClimate climate(Vec direction, double elevation) const;
     double vegetationClustering(Vec direction) const;
     Vec ecologySite(Biome biome) const { return ecologySites_[std::size_t(biome)]; }
+    const AlpineRegion& alpineRegion() const { return alpineRegions_.at(alpineLookout_); }
+    const std::vector<AlpineRegion>& alpineRegions() const { return alpineRegions_; }
+    const AlpineRegion* alpineRegionNear(Vec direction, double range, bool withinProvince = false) const;
+    double alpineDetail(Vec center, double radius) const;
+    double sdfVariation(Vec center, double radius) const;
     float sdf(Vec p) const;
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
@@ -171,6 +190,9 @@ private:
     std::uint32_t craterSeed_{};
     std::uint64_t geologyGeneration_{};
     std::array<Vec, biomes.size()> ecologySites_{};
+    std::vector<AlpineRegion> alpineRegions_;
+    std::vector<unsigned> alpineOffsets_, alpineIndices_;
+    std::size_t alpineLookout_{};
 };
 
 
@@ -315,9 +337,10 @@ struct LodSource {
     int minimumLod;
     bool centerOnly;
     Vec lead{};
+    bool lookDetail{};
     bool operator==(const LodSource& other) const {
         return center.x == other.center.x && center.y == other.center.y && center.z == other.center.z &&
-            minimumLod == other.minimumLod && centerOnly == other.centerOnly &&
+            minimumLod == other.minimumLod && centerOnly == other.centerOnly && lookDetail==other.lookDetail &&
             lead.x == other.lead.x && lead.y == other.lead.y && lead.z == other.lead.z;
     }
 };

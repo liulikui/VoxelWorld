@@ -367,12 +367,20 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
             const int finer = key.level - 1;
             const auto fineBox = box.expanded(splat(reaches[finer]));
             const auto centerBox = box.expanded(splat(reaches[0]));
+            const double spacing=std::ldexp(gridSpacing(densityShift),finer);
             for (std::size_t i : candidates[key.level]) {
                 const auto& source = sources[i];
                 if (source.minimumLod > finer) continue;
                 const int target = source.centerOnly && finer < levels - 1 ? 0 : finer;
                 if (target < source.minimumLod) continue;
-                if (overlaps(target == 0 ? centerBox : fineBox, footprints[i][target]))
+                bool requested=overlaps(target == 0 ? centerBox : fineBox, footprints[i][target]);
+                if (!requested && source.lookDetail && !source.centerOnly && spacing>=4 && spacing<=512 &&
+                    overlaps(box.expanded(splat(std::min(36000.0,spacing*236))),footprints[i][target])) {
+                    const double relief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
+                    const double reach=std::min(36000.0,spacing*(152+84*relief));
+                    requested=relief>0 && overlaps(box.expanded(splat(reach)),footprints[i][target]);
+                }
+                if (requested)
                     nearer.push_back(i);
             }
             if (!nearer.empty() || key.level > fallback) {

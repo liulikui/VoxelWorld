@@ -8,9 +8,17 @@ namespace voxel {
 
 enum class PlantKind {
     Grass, Meadow, Tussock, Clover, Carpet, Fern, Shrub, DryScrub, BerryShrub,
-    Broadleaf, Birch, Pine, Shale, Pebbles, Boulder, Count
+    Broadleaf, Birch, Pine, Shale, Pebbles, Boulder,
+    Silvergrass, Rush, Lupine, Goldenrod, Iris, Maple, Willow, Count
 };
 constexpr unsigned plantKinds = unsigned(PlantKind::Count);
+constexpr bool ecologyTree(PlantKind kind) {
+    return (kind>=PlantKind::Broadleaf && kind<=PlantKind::Pine) || kind==PlantKind::Maple || kind==PlantKind::Willow;
+}
+constexpr bool ecologyHerb(PlantKind kind) {
+    return kind<=PlantKind::Carpet || (kind>=PlantKind::Silvergrass && kind<=PlantKind::Iris);
+}
+constexpr Vec meadowPatchAxis{.083,-.037,.061}, meadowPatchAcross{-.041,.062,.028};
 constexpr unsigned ecologyTiers = 3;
 constexpr float ecologyFadeSeconds = 2.1f;
 constexpr std::array ecologyFocusRanges{1075.0, 590.0, 345.0, 560.0, 76.0};

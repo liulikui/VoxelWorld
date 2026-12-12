@@ -136,6 +136,9 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
     const double u0 = edge(key.u, width), u1 = edge(key.u + 1, width);
     const double v0 = edge(key.v, width), v1 = edge(key.v + 1, width);
     const Vec center = tileCenter(key, width);
+    const Vec patchOrigin = center*planetRadius;
+    const double patchPhase = std::remainder(dot(patchOrigin,meadowPatchAxis),tau);
+    const double patchAcross = std::remainder(dot(patchOrigin,meadowPatchAcross),tau);
     const int axis = key.face / 2;
     const double areaScale = std::pow(std::abs(center[axis]), 3) * (u1 - u0) * (v1 - v0) / (width * width);
     constexpr int grids[]{9, 16, 48, 25, 49};
@@ -150,6 +153,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                                            v0 + (v1 - v0) * (y + 0.12 + 0.76 * rand01(hash ^ 113)) / n);
             const auto surface = planet.sampleSurface(dir, 0, carpet);
             const auto climate = planet.climate(dir, surface.elevation);
+            const auto elevation = vegetationElevationBands(climate,surface.elevation);
             const double patch = planet.vegetationClustering(dir);
             const double plant = smooth(-4, 6, climate.temperature);
             const double fertile = smooth(0.27, 0.62, climate.moisture);
@@ -164,31 +168,64 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                 kind = climate.temperature < 9 + 6 * r ? PlantKind::Pine :
                             r < 0.39 ? PlantKind::Birch : PlantKind::Broadleaf;
                 size = 0.64 + 0.86 * r;
+                if (climate.temperature>7 && climate.moisture<.63 && r<.29) {
+                    kind=PlantKind::Maple;
+                    probability=std::max(probability,.29*smooth(.425,.52,climate.moisture)*smooth(.51,.78,patch));
+                    size=.84+1.23*r;
+                } else if (climate.temperature>11 && climate.moisture>.62 && r>.77) {
+                    kind=PlantKind::Willow;
+                    size=.72+.53*r;
+                }
+                probability *= elevation.tree;
             } else if (family == 1) {
                 probability = (0.68 * fertile * plant + 0.27 * dry * (0.3 + 0.7 * plant)) * smooth(0.23, 0.70, patch);
                 const double meadow = smooth(.27,.36,climate.moisture) * (1-smooth(.49,.59,climate.moisture)) * plant;
                 probability *= 1-meadow * (.98-.52*smooth(.64,.88,patch));
+                probability = (probability + .12*elevation.scree*fertile*patch)*elevation.shrub;
                 kind = dry > 0.6 ? PlantKind::DryScrub : fertile > 0.75 && r < 0.35 ? PlantKind::Fern :
                     r < 0.58 ? PlantKind::BerryShrub : PlantKind::Shrub;
                 size = 0.49 + 0.95 * r;
             } else if (family == 2) {
-                probability = plant * smooth(.25, .40, climate.moisture) * (.70 + .30 * smooth(.10,.83,patch));
+                probability = plant * elevation.grass * smooth(.25, .40, climate.moisture) * (.70 + .30 * smooth(.10,.83,patch));
                 kind = r < .10 ? PlantKind::Meadow : r < .23 ? PlantKind::Clover :
                        r < .47 ? PlantKind::Tussock : PlantKind::Grass;
                 size = .64 + .85 * r;
             } else if (carpet) {
-                probability = plant * smooth(.27,.36,climate.moisture) * (.92 + .08 * patch);
+                probability = plant * elevation.grass * smooth(.27,.36,climate.moisture) * (.92 + .08 * patch);
                 kind = PlantKind::Carpet;
                 size = (.77 + .52 * r) * (.85 + .32 * patch);
             } else {
-                probability = (0.055 + 0.81 * dry * rocky + 0.12 * (1 - plant) + 0.045 * dry) * (0.38 + 0.62 * patch);
-                kind = r < 0.12 ? PlantKind::Boulder : r < 0.41 ? PlantKind::Shale : PlantKind::Pebbles;
+                probability = (0.055 + 0.81 * dry * rocky + 0.12 * (1 - plant) + 0.045 * dry) * (0.38 + 0.62 * patch) +
+                              elevation.scree*(.43+.17*rocky);
+                probability *= elevation.stone;
+                kind = r < 0.12 ? PlantKind::Boulder : r < .41-.17*elevation.scree ? PlantKind::Shale : PlantKind::Pebbles;
                 size = 0.48 + 1.10 * r;
             }
             if (rand01(hash ^ 12457) > probability) continue;
+            if (family == 2) {
+                const Vec offset = (dir-center)*planetRadius;
+                const double along = patchPhase + dot(offset,meadowPatchAxis);
+                const double across = patchAcross + dot(offset,meadowPatchAcross);
+                const double drift = .58*std::sin(along+.8*std::sin(across)) + .42*std::cos(across);
+                const double seedMix = rand01(hash ^ 29305);
+                const double wet = climate.moisture;
+                if (seedMix < .76*smooth(.15,.56,drift)*smooth(.32,.40,wet)*(1-smooth(.57,.67,wet))) {
+                    kind = PlantKind::Silvergrass;
+                    size = (.70+.44*r) * (.92+.19*patch);
+                } else if (seedMix < .68*smooth(.12,.49,-drift)*smooth(.36,.43,wet)) {
+                    kind = wet > .58 ? PlantKind::Iris : PlantKind::Lupine;
+                    size = .67+.56*r;
+                } else if (seedMix < .13 + .41*smooth(.66,1.0,patch)) {
+                    kind = wet > .61 ? PlantKind::Rush : PlantKind::Goldenrod;
+                    size = .65+.54*r;
+                }
+            }
             const double sink = family == 0 ? 0.36 : family == 3 ? 0.07 : 0.085;
-            const auto normal = family == 0 ? dir : carpet ? surface.normal : planet.sampleSurface(dir).normal;
-            if (family != 3 && dot(normal, dir) < 0.68) continue;
+            const auto normal = carpet ? surface.normal : planet.sampleSurface(dir).normal;
+            const double slope = dot(normal,dir);
+            const double support = family == 0 ? smooth(.69,.89,slope) : family == 3 ? smooth(.45,.67,slope) :
+                                   family == 1 ? smooth(.56,.76,slope) : smooth(.67,.86,slope);
+            if (rand01(hash ^ 17829)>support) continue;
             const Vec up = family == 0 ? dir : unit(dir * 0.54 + normal * 0.46, dir);
             result.push_back(pack(dir * (planetRadius + surface.elevation - sink), up, kind, size,
                                   tau * rand01(hash ^ 7719), 0.78 + 0.38 * rand01(hash ^ 195)));

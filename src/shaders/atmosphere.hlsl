@@ -10,7 +10,7 @@ cbuffer Camera : register(b0) {
     float4 shadowSettings; // enabled, inverse resolution, normal bias multiplier
     float4 renderParams; // width, height, exposure multiplier, tone mapper
     float4 scatteringParams; // Rayleigh strength, Mie strength, Mie anisotropy
-    float4 terrainParams; // preset, texture seed, minimum terrain elevation
+    float4 terrainParams; // preset, texture seed, minimum terrain elevation, eye altitude
     float4 cloudLayer; // inner/outer radius, coverage, extinction per meter
     float4 cloudShape; // weather and formation scales (meters), detail and self-shadow strengths
     float4 cloudRender; // enabled, primary steps, half-resolution width/height
@@ -36,13 +36,38 @@ cbuffer Camera : register(b0) {
     int4 macroCell;
     int4 detailCell;
     float4 ecologyParams; // time, fade seconds, candidate count, species count
-    float4 ecologyWind; // time, previous time, strength
+    float4 ecologyWind; // time, previous time, strength, contact shadows enabled
     float4 ecologyField; // projected bins per axis, bin width, near blend, far limit
     float4 ecologyFieldRows[3];
     float4 meadowPhase;
+    float4 alpineRows[3]; // canyon-local axes and camera origin on each axis
+    float4 alpineFog; // fog density, canyon phase, time, orographic cloud strength
+    float4 alpineProfile; // horizontal scale squared, valley datum, meander amplitude
 };
-cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; };
+cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);
+
+void clipTerrainTransition(float2 pixel) {
+    [branch] if (terrainTransition!=0) {
+        const float pattern=frac(52.9829189*frac(dot(floor(pixel),float2(.06711056,.00583715))));
+        const float progress=float(terrainTransition&65535u)/65535.0;
+        clip((terrainTransition&0x80000000u)!=0 ? pattern-progress : progress-pattern);
+    }
+}
+
+void terrainDepthPS(float4 pixel : SV_Position) { clipTerrainTransition(pixel.xy); }
+
+float orographicCloud(float3 position) {
+    [branch] if (alpineFog.w<=0) return 0;
+    const float3 d=(position-planetEyeHi.xyz)-planetEyeLo.xyz;
+    const float x=dot(d,alpineRows[0].xyz)+alpineRows[0].w;
+    const float y=dot(d,alpineRows[1].xyz)+alpineRows[1].w;
+    // Local upslope banks use the existing cloud density and lighting model.
+    const float2 a=float2((x+4100)/9900,(y-2900+.24*x)/4850);
+    const float2 b=float2((x-4200)/7430,(y-10500-.23*x)/5820);
+    const float bank=max(1-smoothstep(.20,1.24,dot(a,a)),.93*(1-smoothstep(.16,1.14,dot(b,b))));
+    return saturate(bank*alpineFog.w*(.90+.12*sin(x*.00073+y*.0011)));
+}
 
 // Rodrigues' formula as a displacement to retain small wind movements when
 // adding them to a camera-relative sample position.

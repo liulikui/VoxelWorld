@@ -288,9 +288,20 @@ bool Planet::mayContainSurface(Box box) const {
     if (minimumRadius <= 0) return true;
     // Conservative interval from the same analytical gradient bound used by
     // certifyUniform. No corner-only test: small craters must not disappear.
-    const double variation = radius * (1 + 12 * planetRadius / minimumRadius) + 0.01;
+    const double variation = sdfVariation(center,radius);
     const double margin = std::max(16.0, 2 * (box.hi.x - box.lo.x) / fineCells);
     return std::abs(sdf(center)) <= variation + margin;
+}
+
+double Planet::sdfVariation(Vec center,double radius) const {
+    const double centerRadius=length(center), minimumRadius=centerRadius-radius;
+    if (minimumRadius<=0) return std::numeric_limits<double>::infinity();
+    // Normalization expands a world-space interval on the reference sphere.
+    // Use the wider derivative bound for any interval that could touch a gorge.
+    const double angularReach=radius*planetRadius/minimumRadius;
+    const bool alpine=preset_==TerrainPreset::Ecology &&
+        (angularReach>62000 || alpineRegionNear(center/centerRadius,48900+angularReach));
+    return radius*(1+(alpine?28:12)*planetRadius/minimumRadius)+.01;
 }
 
 Vec Planet::invokerDirection(int index, double frame) const {
@@ -513,21 +524,11 @@ int boundaryLod(const Chunk& chunk, int x, int y, int z) {
     return lod;
 }
 
-double sdfVariation(Vec center, double radius) {
-    // All presets have a relief-gradient bound below 12 m/m on the reference
-    // sphere (Classic's maximum bowl/rim slopes and three waves total < 6).
-    // Along a segment inside this box,
-    // normalization can amplify that bound by at most R / minRadius.
-    const double minimumRadius = length(center) - radius;
-    if (minimumRadius <= 0) return std::numeric_limits<double>::infinity();
-    return radius * (1 + 12 * planetRadius / minimumRadius) + 0.01;
-}
-
 bool certifyUniform(const Planet& planet, Vec center, double radius, double sign, double margin,
                     int subdivisions, double& closest) {
     const double distance = sign * planet.sdf(center);
     if (distance <= margin) return false;
-    const double variation = sdfVariation(center, radius);
+    const double variation = planet.sdfVariation(center, radius);
     if (distance - variation > margin) {
         closest = std::min(closest, distance - variation);
         return true;
@@ -817,7 +818,7 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
         auto& centerSample = samples[sampleIndex(count, x + middle, y + middle, z + middle)];
         const float value = std::isfinite(centerSample) ? centerSample : planet.sdf(center);
         const double radius = std::sqrt(3.0) * half * chunk.spacing;
-        if (std::abs(value) > sdfVariation(center, radius) + sampleError) {
+        if (std::abs(value) > planet.sdfVariation(center, radius) + sampleError) {
             const auto sign = std::copysign(std::numeric_limits<float>::infinity(), value);
             for (int pz = z; pz <= z + span; ++pz) for (int py = y; py <= y + span; ++py) {
                 auto i = sampleIndex(count, x, py, pz);
