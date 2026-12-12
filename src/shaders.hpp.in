@@ -36,6 +36,9 @@ R"voxelshader(
 @VOXEL_DEFERRED_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_ECOLOGY_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_ATLAS_GRAPH_SHADER@
 )voxelshader"
 R"voxelshader(

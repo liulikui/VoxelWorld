@@ -35,6 +35,7 @@ cbuffer Camera : register(b0) {
     float4 macroPhase;
     int4 macroCell;
     int4 detailCell;
+    float4 ecologyParams; // time, fade seconds, candidate count, species count
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

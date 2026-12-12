@@ -169,13 +169,14 @@ const char* name(TerrainPreset preset) {
     switch (preset) {
         case TerrainPreset::Mars: return "mars";
         case TerrainPreset::Volcanic: return "volcanic";
+        case TerrainPreset::Ecology: return "ecology";
         default: return "classic";
     }
 }
 
 TerrainPreset parseTerrainPreset(std::string_view value) {
     for (const auto preset : terrainPresets) if (value == name(preset)) return preset;
-    throw std::invalid_argument("Choose classic, mars or volcanic for --terrain");
+    throw std::invalid_argument("Choose classic, mars, volcanic or ecology for --terrain");
 }
 
 Planet::Planet(std::uint64_t seed, TerrainPreset preset) : preset_(preset) {
@@ -293,8 +294,19 @@ bool Planet::mayContainSurface(Box box) const {
 }
 
 Vec Planet::invokerDirection(int index, double frame) const {
-    const Vec axis = preset_ == TerrainPreset::Classic ? craters_[std::size_t(index) % craters_.size()].axis
-                                                       : impacts_[std::size_t(index) % impacts_.size()].axis;
+    Vec axis;
+    if (preset_ == TerrainPreset::Ecology) {
+        if (index >= 0 && std::size_t(index) < ecologySites_.size()) axis = ecologySites_[std::size_t(index)];
+        else {
+            const double z = 2 * std::fmod(std::abs(double(index)) * 0.75487766625, 1.0) - 1;
+            const double a = double(index) * 2.39996322973;
+            const double radius = std::sqrt(1 - z * z);
+            axis = {radius * std::cos(a), radius * std::sin(a), z};
+        }
+    } else {
+        axis = preset_ == TerrainPreset::Classic ? craters_[std::size_t(index) % craters_.size()].axis
+                                                  : impacts_[std::size_t(index) % impacts_.size()].axis;
+    }
     const Vec reference = std::abs(axis.z) < 0.9 ? Vec{0, 0, 1} : Vec{0, 1, 0};
     const Vec tangent = unit(cross(reference, axis));
     const double angle = (0.07 * 25600.0 / planetRadius)
@@ -958,7 +970,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     }
     // Only immutable, full fields may supply old samples. OpenVDB's live
     // accessor caches traversal state and is used by collision on the main thread.
-    const bool narrowBand = adaptive && planet.preset() == TerrainPreset::Mars;
+    const bool narrowBand = adaptive && (planet.preset() == TerrainPreset::Mars || planet.preset() == TerrainPreset::Ecology);
     const bool scom = method == Method::Dag && encoding == DagEncoding::Scomdag;
     const bool hasPriorField = previous && previous->key == key && previous->field &&
         (previous->surfaceBounds || (narrowBand && isSampledDagField(*previous->field)));

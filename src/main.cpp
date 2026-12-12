@@ -62,7 +62,7 @@ void help() {
               << "  [--cast-span M] (near-cast workload scale in meters; defaults to the LOD0 side)\n"
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
-              << "  [--terrain classic|mars|volcanic]\n"
+              << "  [--terrain classic|mars|volcanic|ecology]\n"
               << "  [--model-scene FILE] [--nav-from X Y Z --nav-to X Y Z --nav-spacing M]\n"
               << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";

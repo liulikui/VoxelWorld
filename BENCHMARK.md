@@ -2,6 +2,50 @@
 
 [2 m 到 0.0625 m 的 RayCast、ShapeCast 与内存对照](CAST_BENCHMARK.md)
 
+## 生态星球的植被实例与 GPU 剔除
+
+独立 `ecology` 预设，种子 42。DX12 硬件输出视口为 1920×773。选五处地貌落点，各拍一张原生截图并从 GPU 间接参数缓冲读回数量。CPU 候选包括当前全部驻留瓦片以及尚在淡出的瓦片。近景和远景提交在 LOD 交叠带可以包含同一个实例。
+
+| 地貌 | 地表海拔（m） | 纬度（°） | 温度（°C） | 相对湿度（%） | CPU 候选（实例） | GPU 近景提交（实例） | GPU 远景提交（实例） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 草原 | 241 | 36.97 | 11.62 | 44.97 | 89,102 | 191 | 1,422 |
+| 森林 | −350 | 18.93 | 25.76 | 70.03 | 120,440 | 394 | 2,857 |
+| 雪地 | 2,694 | 44.42 | −7.68 | 24.45 | 69,711 | 58 | 456 |
+| 荒漠 | 130 | 3.53 | 25.59 | 20.13 | 68,484 | 11 | 284 |
+| 戈壁 | 1,242 | −6.09 | 18.09 | 20.78 | 83,275 | 180 | 1,766 |
+
+CPU 后台生成按种子寻址的瓦片并保留淡出数据，实例快照只在瓦片集合或过渡状态变化时上传。GPU 先做粗距离拒绝，再用分量拆分的世界坐标处理近处实例。计算着色器把实例 ID 压入近景、远景和近场阴影的命令区，通过 `ExecuteIndirect` 实例化绘制。森林截帧的两级主视图提交合计 3,251 次，占候选数的约 2.7%。[瓦片生成和流送](src/ecology.cpp) · [GPU 剔除和渐隐](src/shaders/ecology.hlsl)
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-ecology results-ecology-views --clipmap off --voxel-density 0.5 --lod0-range 64 --invokers 5
+```
+
+
+### 64 个 Invoker 同时移动
+
+Intel Core i7-13700KF、RTX 4070 Ti SUPER，Windows x64 Release，DX12 视口 1920×773，关闭 VSync，记录提交帧率。两轮用同一生态星球、同一轨迹、自适应 SVDAG、0.0625 m 地形采样间隔，LOD0 每边 128 单元。云、大气、阴影和 TAA 均开启。两轮从 LOD0 与完整范围双 64/64 开始，以 1.5 m/s 同步移动 600 个模拟步，结束时恢复双 64/64。
+
+| 指标 | 生态地表，关闭植物和碎石实例 | 生态地表，开启实例 |
+| --- | ---: | ---: |
+| 平均提交帧率（FPS） | 137.79 | 133.09 |
+| 帧时间 P50 / P95（ms） | 7.06 / 8.51 | 7.25 / 9.05 |
+| 总 GPU 帧时间 P95（ms） | 5.69 | 5.76 |
+| 绘制调用 P95（ms） | 7.54 | 7.91 |
+| 有变更地形批次更新时间 P95（ms） | 2,548.81 | 2,666.91 |
+| 进程峰值工作集（MiB） | 14,584.6 | 14,634.9 |
+| 回放移动期间峰值生态候选（实例） | 0 | 199,522 |
+| 移动期间最低实际 LOD0 覆盖（Invoker） | 28/64 | 27/64 |
+
+开启实例后提交帧率相差约 3.4%。两轮各发布 4 个有地形变更的批次，重建了 37,394 和 37,870 个地形块。15 m 的移动使生态瓦片增至 811 个，保留带在这个距离内仍保留原瓦片。离开保留带后的渐退和释放由 `voxel_ecology` 单独验证。逐帧与流送记录保存在 `results-ecology-64-terrain` 与 `results-ecology-64-plants`。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+$scene = @('--terrain','ecology','--clipmap','off','--seed','42','--invokers','64','--voxel-density','0.0625','--lod0-range','128','--no-vsync')
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-ecology-64-plants'))
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-ecology-64-terrain','--no-ecology-objects'))
+```
+
+
 ## 火星 64 个 Invoker 的 HashDAG 流式加载
 
 Windows x64 Release，Core i7-13700KF，火星，种子 42。CPU 测试从 2 个 Invoker 增加到 64 个，无相机绑定。设置为 **0.0625 m** 采样间距和 **128 单元每边**，LOD0 名义边长 8 m。全员 LOD0 就绪前，每批将所有点沿各自切线推进 0.5 m。就绪后，每批移动 6 m。测试逐点检查实际 LOD0 网格接地、字段 RayCast 以及最终布局的 2:1 接缝。

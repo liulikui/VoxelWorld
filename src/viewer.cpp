@@ -45,7 +45,7 @@ constexpr double defaultSurfaceDistance = 12.0;
 constexpr double defaultFollowDistance = 6.0;
 constexpr std::array<Method, 4> methods{Method::Mesh, Method::Grid, Method::Dag, Method::Vdb};
 constexpr std::array<const wchar_t*, 4> methodLabels{L"Mesh BVH", L"VoxelField", L"HashDAG", L"OpenVDB"};
-constexpr std::array terrainLabels{L"Classic", L"Mars Craters", L"Volcanic Highlands"};
+constexpr std::array terrainLabels{L"Classic", L"Mars Craters", L"Volcanic Highlands", L"Ecology"};
 static_assert(terrainLabels.size() == terrainPresets.size());
 
 Key terrainPage(Key chunk) {
@@ -76,6 +76,7 @@ struct Options {
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
+    bool ecologyCaptures{}, ecologyObjects{true};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -101,6 +102,7 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
         settings.cloudThicknessKm = 24;
         settings.cloudCoverage = 0.35;
     }
+    if (preset == TerrainPreset::Ecology) settings.cloudCoverage = 0.44;
     return settings;
 }
 
@@ -213,6 +215,11 @@ Options readOptions() {
         else if (option == L"--capture-cloud-flight") { result.captures = next(); result.cloudFlightCaptures = true; }
         else if (option == L"--capture-lod-ranges") { result.captures = next(); result.lodRangeCaptures = true; }
         else if (option == L"--capture-invokers") { result.captures = next(); result.invokerCaptures = true; }
+        else if (option == L"--capture-ecology") {
+            result.captures = next();
+            result.ecologyCaptures = true;
+        }
+        else if (option == L"--no-ecology-objects") result.ecologyObjects = false;
         else if (option == L"--capture-invoker-stress") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = true;
         }
@@ -306,6 +313,10 @@ Options readOptions() {
     }
     // Resolve terrain defaults after parsing so explicit flags win regardless
     // of whether they appear before or after --terrain.
+    if (result.ecologyCaptures) {
+        result.terrain = TerrainPreset::Ecology;
+        result.invoker.count = std::max(int(biomes.size()), result.invoker.count);
+    }
     const auto defaults = defaultRenderSettings(result.terrain);
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
         if (!renderOverrides[field]) result.render.*terrainRenderFields[field] = defaults.*terrainRenderFields[field];
@@ -411,6 +422,7 @@ class App {
 public:
     explicit App(Options options) : opts_(std::move(options)), planet_(opts_.seed, opts_.terrain), method_(opts_.method),
                                     lod0Cells_(opts_.lod0Cells) {
+        if (opts_.terrain == TerrainPreset::Ecology) surface_ = true;
         if (opts_.modelSpacing > opts_.modelCoarsestSpacing) throw std::invalid_argument("Invalid model voxel LOD range");
         if (!opts_.modelScene.empty() && std::filesystem::exists(opts_.modelScene)) {
             modelInstances_ = loadModelScene(opts_.modelScene);
@@ -418,6 +430,7 @@ public:
         }
     }
     ~App() {
+        ecology_.reset();
         world_.reset();
         renderer_.reset();
         if (IsWindow(window_)) DestroyWindow(window_);
@@ -488,6 +501,7 @@ public:
     }
 
     int run() {
+        if (opts_.ecologyCaptures) return captureEcology();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
         if(opts_.surfaceCaptures)return captureSurfaces();
         if(opts_.materialCaptures)return captureMaterials();
@@ -730,7 +744,7 @@ private:
         invokerLodSources_.resize(std::size_t(count));
         invokerGround_.resize(std::size_t(count));
         for (std::size_t i = previous; i < invokers_.size(); ++i) {
-            const Vec direction = initialInvokerDirection(i, opts_.seed);
+            const Vec direction = spawnDirection(i);
             invokers_[i] = direction * planetRadius;
             invokerLodSources_[i] = planet_.surface(direction);
             invokerGround_[i] = {};
@@ -757,8 +771,17 @@ private:
         updateFooter();
     }
 
+    Vec spawnDirection(std::size_t index) const {
+        return opts_.terrain == TerrainPreset::Ecology ? planet_.invokerDirection(int(index), 0)
+                                                      : initialInvokerDirection(index, opts_.seed);
+    }
+
     void rebuild() {
         cameraTerrain_={};++cameraTerrainRevision_;
+        ecology_.reset();
+        renderer_->setEcology(nullptr);
+        if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects)
+            ecology_ = std::make_unique<EcologyStream>(planet_, opts_.seed);
         world_.reset();
         clipmapPositions_.clear();
         clipmapForecast_ = {};
@@ -777,7 +800,7 @@ private:
         invokerGround_.assign(invokers_.size(), InvokerGround{});
         movingInvokerCount_ = 0;
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
-            const Vec direction = initialInvokerDirection(i, opts_.seed);
+            const Vec direction = spawnDirection(i);
             invokers_[i] = direction * planetRadius;
             invokerLodSources_[i] = planet_.surface(direction);
             invokerRoutes_[i].reset(invokers_[i], int(i));
@@ -977,6 +1000,13 @@ private:
 
     void drawTerrain(const Camera& view, const std::vector<Vertex>& objects,
                      const std::filesystem::path& capture = {}, bool inspectPipeline = false) {
+        if (ecology_) {
+            std::optional<Vec> cameraSurface;
+            if (std::abs(length(view.eye) - planetRadius) < 5000 && planet_.sdf(view.eye) < 480)
+                cameraSurface = view.eye;
+            if (const auto next = ecology_->update(invokerLodSources_, cameraSurface))
+                renderer_->setEcology(next.get());
+        }
         // World workers only read terrainPages_/chunks. Residency changes the
         // renderer and this separate set, so camera teleport works even while
         // the next CPU generation is still building.
@@ -1060,6 +1090,7 @@ private:
         prepared.bounds = {splat(infinity), splat(-infinity)};
         prepared.vertices.reserve(page.triangles * 3);
         const bool classic = planet_.preset() == TerrainPreset::Classic;
+        const bool ecology = planet_.preset() == TerrainPreset::Ecology;
         const double geologyHalfRange = planet_.preset() == TerrainPreset::Mars ? 4700 : 4500;
         struct CachedVertex { const Chunk* chunk{}; Vec position; GpuVertex vertex; };
         std::array<CachedVertex, 256> cache{};
@@ -1079,6 +1110,11 @@ private:
                     if (reliefDetail > 0) normal = unit(up + (sample.normal - up) * reliefDetail, up);
                     elevation = classic ? sample.elevation * reliefDetail : sample.elevation;
                     craterMaterial = sample.craterMaterial;
+                }
+                if (ecology) {
+                    const auto weather = planet_.climate(up, elevation);
+                    return packVertex(vertex(point, normal,
+                        color({(weather.temperature + 25) / 55, weather.moisture, weather.rock}, chunk.lod)));
                 }
                 const double height = std::clamp(classic ? (elevation + 660) / 850 :
                     (elevation + geologyHalfRange) / (2 * geologyHalfRange), 0.0, 1.0);
@@ -1231,7 +1267,7 @@ private:
         const auto textureSeed = std::uint32_t((opts_.seed ^ (opts_.seed >> 32)) % 1021);
         if (freeView_) {
             return {flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
-                    lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_};
+                    lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(flight_.position())};
         }
         const Vec target = invokerGround_[selected_].ready ? invokers_[selected_] : invokerLodSources_[selected_];
         const Vec radial = unit(target);
@@ -1261,7 +1297,67 @@ private:
         }
         const Vec forward = unit(center - eye), right = unit(cross(forward, nominalUp), basis[0]);
         return {eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
-                lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_};
+                lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(eye)};
+    }
+
+    Vec sunlightAt(Vec point) const {
+        if (opts_.terrain != TerrainPreset::Ecology) return {0.45, 0.25, 0.86};
+        const auto axes = frameAt(unit(point));
+        return unit(axes[2] * 0.78 - axes[0] * 0.37 + axes[1] * 0.41);
+    }
+
+    Camera ecologyView(Biome biome) const {
+        const auto direction = planet_.ecologySite(biome);
+        const auto axes = frameAt(direction);
+        const Vec ground = planet_.surface(direction);
+        const double height = biome == Biome::Forest ? 3.6 : biome == Biome::Snow ? 5.0 : 2.2;
+        const Vec eye = ground + direction * height;
+        Vec facing = unit(axes[0] + axes[1] * .24);
+        if (biome == Biome::Snow || biome == Biome::Desert) {
+            double best = -std::numeric_limits<double>::infinity();
+            for (int i = 0; i < 12; ++i) {
+                const double angle = i * pi / 6;
+                const Vec tangent = axes[0] * std::cos(angle) + axes[1] * std::sin(angle);
+                const double distance = biome == Biome::Snow ? 940 : 480;
+                const auto nearby = unit(ground + tangent * distance);
+                const auto distantHeight = planet_.elevation(nearby);
+                if (distantHeight > best) { best = distantHeight; facing = tangent; }
+            }
+        }
+        const Vec forward = unit(facing - direction * .10);
+        const Vec right = unit(cross(forward, direction));
+        auto view = camera();
+        view.eye = eye; view.forward = forward; view.right = right; view.up = cross(right, forward);
+        view.nearPlane = .05;
+        view.sunDirection = sunlightAt(eye);
+        return view;
+    }
+
+    int captureEcology() {
+        std::filesystem::create_directories(opts_.captures);
+        std::ofstream report(opts_.captures / "ecology-views.csv");
+        report << "biome,elevation_m,latitude_deg,temperature_c,moisture,rock,active_tiles,candidates,near_instances,far_instances,shadow_instances\n";
+        for (const auto biome : biomes) {
+            const auto view = ecologyView(biome);
+            const auto begins = Clock::now();
+            do {
+                drawTerrain(view, {});
+                if (milliseconds(begins) > 30000) throw std::runtime_error("Ecology capture streaming timed out");
+            } while (milliseconds(begins) < 2350 || (ecology_ && (!ecology_->snapshot() || !ecology_->snapshot()->activeTiles)));
+            drawTerrain(view, {}, opts_.captures / (std::string(name(biome)) + ".bmp"));
+            const auto stats = renderer_->ecologyDrawStats();
+            const auto dir = planet_.ecologySite(biome);
+            const double height = planet_.elevation(dir);
+            const auto climate = planet_.climate(dir, height);
+            if (climate.biome() != biome || stats.nearInstances + stats.farInstances > stats.candidates * 2)
+                throw std::runtime_error("Invalid ecology capture biome or indirect count");
+            const auto* snapshot = ecology_ ? ecology_->snapshot() : nullptr;
+            report << name(biome) << ',' << height << ',' << std::asin(dir.z) * 180 / pi << ','
+                   << climate.temperature << ',' << climate.moisture << ',' << climate.rock << ','
+                   << (snapshot ? snapshot->activeTiles : 0) << ',' << stats.candidates << ','
+                   << stats.nearInstances << ',' << stats.farInstances << ',' << stats.shadowInstances << '\n';
+        }
+        return 0;
     }
 
     Vec cloudFlightTarget(const RenderSettings& settings) const {
@@ -2045,7 +2141,7 @@ private:
     }
 
     int captureInvokerStress() {
-        selectCaptureItem(TerrainStyle, int(TerrainPreset::Mars));
+        if (opts_.terrain != TerrainPreset::Ecology) selectCaptureItem(TerrainStyle, int(TerrainPreset::Mars));
         // A detached near-surface view exercises GPU page residency without
         // making camera attachment responsible for any actor's CPU requests.
         const Vec cameraGround = invokerLodSources_.front(), cameraUp = unit(cameraGround);
@@ -2103,12 +2199,13 @@ private:
         std::ofstream progress(opts_.captures / "stress-progress.csv");
         progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges,"
                     "voxel_mib,mesh_aabb_mib,cpu_mesh_mib,collision_mib,metadata_mib,gpu_process_mib,"
-                    "sample_dag_bytes,world_dag_bytes,world_dag_branches\n";
+                    "sample_dag_bytes,world_dag_bytes,world_dag_branches,ecology_tiles,ecology_fading_tiles,ecology_instances\n";
         const auto checkpoint = [&](const char* phase, double elapsed) {
             PROCESS_MEMORY_COUNTERS_EX memory{};
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
             const auto terrain = world_->terrainMemory();
             const auto* dag = world_->terrainDag();
+            const auto* vegetation = ecology_ ? ecology_->snapshot() : nullptr;
             const auto gpu = renderer_->gpuMemoryInfo();
             constexpr double mib = 1024.0 * 1024.0;
             const bool simulating = (opts_.invokerMovingLoadCaptures && std::strcmp(phase, "warmup") == 0) ||
@@ -2119,7 +2216,9 @@ private:
                      << terrain.fields / mib << ',' << terrain.meshAabb / mib << ',' << terrain.meshes / mib << ','
                      << terrain.physics / mib << ',' << terrain.metadata / mib << ',' << gpu.usage / mib
                      << ',' << (dag ? dag->fieldBytes() : 0) << ',' << (dag ? dag->indexBytes() : 0)
-                     << ',' << (dag ? dag->branchCount() : 0) << '\n';
+                     << ',' << (dag ? dag->branchCount() : 0)
+                     << ',' << (vegetation ? vegetation->activeTiles : 0) << ',' << (vegetation ? vegetation->fadingTiles : 0)
+                     << ',' << (vegetation ? vegetation->instances.size() : 0) << '\n';
             progress.flush();
         };
         checkpoint("before_warmup", 0);
@@ -2279,6 +2378,7 @@ private:
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
         measureStressModelCasts(modelPlacements);
         const auto finalModels = modelStats();
+        const auto* ecology = ecology_ ? ecology_->snapshot() : nullptr;
         const auto sdf = world_->sdfThreadStatus();
         std::ofstream report(opts_.captures / "stress-validation.txt");
         report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
@@ -2303,6 +2403,9 @@ private:
                << "\nwarmup_model_resident=" << warmupModels.first << "\nwarmup_model_voxel_bytes=" << warmupModels.second
                << "\nfinal_model_resident=" << finalModels.first << "\nfinal_model_voxel_bytes=" << finalModels.second
                << "\nmodel_prepare_p95_ms=" << percentile(modelPrepareTimes, 0.95)
+               << "\necology_tiles=" << (ecology ? ecology->activeTiles : 0)
+               << "\necology_fading_tiles=" << (ecology ? ecology->fadingTiles : 0)
+               << "\necology_instances=" << (ecology ? ecology->instances.size() : 0)
                << "\nframe_p50_ms=" << percentile(frameTimes, 0.5) << "\nframe_p95_ms=" << percentile(frameTimes, 0.95)
                << "\ntick_p95_ms=" << percentile(tickTimes, 0.95) << "\nchanged_update_p95_ms=" << percentile(updateTimes, 0.95)
                << "\nfinal_lod0_ready=" << fineCount() << "\ntriangles=" << triangles_
@@ -2716,6 +2819,7 @@ private:
                     Planet next(opts_.seed, preset);
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
+                    ecology_.reset();
                     world_.reset();
                     planet_ = std::move(next);
                     opts_.terrain = preset;
@@ -2723,6 +2827,7 @@ private:
                     const auto defaults = defaultRenderSettings(preset);
                     for (const auto field : terrainRenderFields) opts_.render.*field = defaults.*field;
                     freeView_ = false;
+                    if (preset == TerrainPreset::Ecology) surface_ = true;
                     rebuild();
                 }
             }
@@ -2943,6 +3048,22 @@ private:
     }
 
     bool key(WPARAM code, bool first) {
+        if (first && opts_.terrain == TerrainPreset::Ecology && code >= '1' && code <= '5' &&
+            (GetKeyState(VK_CONTROL) & 0x8000)) {
+            const auto biome = biomes[std::size_t(code - '1')];
+            const auto view = ecologyView(biome);
+            const auto ground = planet_.surface(planet_.ecologySite(biome));
+            detachInvoker();
+            invokers_[selected_] = invokerLodSources_[selected_] = ground;
+            invokerGround_[selected_] = {};
+            invokerRoutes_[selected_].reset(ground, int(selected_));
+            returning_[selected_] = false;
+            freeView_ = true;
+            flight_.reset(view.eye, view.forward, unit(ground));
+            requestTerrainUpdate(view.eye);
+            renderer_->resetTemporalHistory();
+            return true;
+        }
         if (first && ((code >= VK_F5 && code <= VK_F12) || code == VK_DELETE ||
                       (code == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)))) {
             modelCommand(code);
@@ -3255,6 +3376,17 @@ private:
             if (world_->modelsPending()) overview << L" | Pending";
             if (!modelStatus_.empty()) overview << L" | " << modelStatus_;
         }
+        if (opts_.terrain == TerrainPreset::Ecology) {
+            const Vec site = unit(camera().eye);
+            const double height = planet_.elevation(site);
+            const auto weather = planet_.climate(site, height);
+            const std::string biome = name(weather.biome());
+            const auto* ec = ecology_ ? ecology_->snapshot() : nullptr;
+            overview << L"\r\n" << std::wstring(biome.begin(), biome.end()) << L" | "
+                     << weather.temperature << L" C | Elevation " << height << L" m | Moisture " << weather.moisture * 100
+                     << L"% | Ecology " << (ec ? ec->activeTiles : 0) << L" tiles / "
+                     << (ec ? ec->instances.size() : 0) << L" instances";
+        }
         footerPages_[FooterOverview] = overview.str();
 
         std::wostringstream lodInfo;
@@ -3320,6 +3452,7 @@ private:
                      << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
                      << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
+        if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi";
         controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
@@ -3556,7 +3689,8 @@ private:
     }
 
     Options opts_;
-    std::array<std::vector<SurfaceMaterialEdit>,3> materialPaint_;
+    std::array<std::vector<SurfaceMaterialEdit>, terrainPresets.size()> materialPaint_;
+    std::unique_ptr<EcologyStream> ecology_;
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};

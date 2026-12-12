@@ -42,10 +42,34 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
     float3 normal=normalize(lerp(radial,normalData.xyz,detail));
     float roughness=normalData.w,footprint=metersPerPixel/max(0.24,dot(normal,-normalize(relative)));
     float3 albedo;
-    if(terrainParams.x>0.5 && sunlight.w<0.5)
+    if(terrainParams.x>2.5 && sunlight.w<0.5) {
+        const float warm = source.r * 55 - 25;
+        const float wet = source.g, rocky = source.b;
+        const float plants = smoothstep(.26,.51,wet) * smoothstep(-3,6,warm);
+        const float trees = smoothstep(.50,.70,wet) * smoothstep(0,12,warm);
+        const float snow = 1 - smoothstep(-6, 4, warm);
+        const float macro = lerp(.5, surfaceNoise3(relative,1), 1-smoothstep(12,68,footprint));
+        const float chip = smoothstep(.31,.72,rocky + (macro-.5)*.24);
+        const float3 sand = lerp(float3(.47,.30,.129), float3(.58,.398,.198), macro);
+        const float3 gravel = lerp(float3(.285,.244,.183), float3(.39,.328,.241), macro);
+        const float3 growth = lerp(float3(.231,.356,.085), float3(.111,.227,.071), trees);
+        const float slope = 1-saturate(dot(normal,radial));
+        const float cover = snow * (1 - smoothstep(.13,.49,slope) * (.60 + .30 * chip));
+        albedo = lerp(lerp(sand,gravel,chip), growth * lerp(.83,1.11,macro), plants);
+        albedo = lerp(albedo, lerp(float3(.61,.72,.82),float3(.83,.89,.92),macro),cover);
+        roughness = lerp(.91,.82,cover);
+        // Reuse material gradients and grain while retaining the biome palette.
+        if(materialMode.x>=0.5 && detail>0.01) {
+            const MaterialDetail grain = readMaterialDetail(relative,normal,derivativeX,derivativeY,screenPixel);
+            const float tone = dot(grain.color.rgb,float3(.299,.587,.114))-.5;
+            albedo *= 1 + tone * lerp(.62,.22,cover) * detail;
+            const float3 gradient = grain.gradient * materialDetail.y * lerp(.32,.13,cover) * detail;
+            normal = normalize(normal - (gradient-normal*dot(normal,gradient)));
+        }
+    } else if(terrainParams.x>0.5 && sunlight.w<0.5)
         albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);
     else albedo=terrainAlbedo(code,source.rg,detail);
-    if(sunlight.w<0.5)applyMaterialDetail(relative,derivativeX,derivativeY,screenPixel,albedo,normal,roughness);
+    if(sunlight.w<0.5 && terrainParams.x<2.5)applyMaterialDetail(relative,derivativeX,derivativeY,screenPixel,albedo,normal,roughness);
     result.color=float4(albedo,source.a);result.normal=float4(normal,roughness);return result;
 }
 MaterialTargets evaluateMaterial(float2 screenPixel) {

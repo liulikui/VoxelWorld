@@ -139,6 +139,31 @@ void Planet::buildGeology(std::uint64_t seed) {
         return Vec{radial * std::cos(angle), radial * std::sin(angle), z};
     };
     const bool mars = preset_ == TerrainPreset::Mars;
+    if (preset_ == TerrainPreset::Ecology) {
+        noise_.resize(cellCount);
+        for (auto& value : noise_) value = float(random() * 2 - 1);
+        std::array<double, biomes.size()> scores{};
+        scores.fill(-1e9);
+        for (int i = 0; i < 8192; ++i) {
+            const Vec axis = direction();
+            const auto surface = sampleSurface(axis);
+            const auto weather = climate(axis, surface.elevation);
+            const auto biome = weather.biome();
+            const auto j = std::size_t(biome);
+            const double target = biome == Biome::Forest ? 0.70 : biome == Biome::Grassland ? 0.45 : 0.20;
+            const double dryness = biome == Biome::Snow ? std::abs(weather.temperature + 8) / 35
+                                                        : std::abs(weather.moisture - target);
+            const double alpine = biome == Biome::Snow ? 0.46 * std::clamp(surface.elevation / 2400, 0.0, 1.0) : 0;
+            const double desertWarmth = biome == Biome::Desert ? 0.22 * std::clamp(weather.temperature / 21, 0.0, 1.0) : 0;
+            const double score = dot(surface.normal, axis) * 2 - dryness + alpine + desertWarmth -
+                (biome == Biome::Gobi ? std::abs(weather.rock - 0.8) : 0);
+            if (score > scores[j]) {
+                scores[j] = score;
+                ecologySites_[j] = axis;
+            }
+        }
+        return;
+    }
     craterSeed_ = craterHash(std::uint32_t(seed) ^ craterHash(std::uint32_t(seed >> 32)));
     const auto add = [&](Vec axis, double radius, double depth, double rim, double peak) {
         // Store the angular chord in unit-sphere coordinates. The transverse
@@ -240,7 +265,7 @@ double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
                                        (int(origin.z) + dz) & (cells - 1))]);
     };
     struct Lattice { std::uint64_t generation{}; Vec origin; std::array<double, 8> values; };
-    static thread_local std::array<Lattice, 6> lattices{};
+    static thread_local std::array<Lattice, 9> lattices{};
     auto& lattice = lattices[layer];
     if (lattice.generation != geologyGeneration_ || lattice.origin.x != origin.x ||
         lattice.origin.y != origin.y || lattice.origin.z != origin.z) {
@@ -281,6 +306,13 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
         }
         return (crest * crest * crest - 0.35) * amplitude;
     };
+    if (preset_ == TerrainPreset::Ecology) {
+        return 520 + layer(0, 10, {13, 27, 31}, 1120) + ridge(1, 37, {51, 27, 4}, 2250)
+             + layer(2, planetRadius / 14700, {16, 31, 27}, 390)
+             + layer(3, planetRadius / 2550, {42, 13, 93}, 152)
+             + layer(4, planetRadius / 330, {91, 19, 57}, 26)
+             + layer(5, planetRadius / 82, {23, 12, 78}, 2.8);
+    }
     const bool mars = preset_ == TerrainPreset::Mars;
     double relief;
     if (mars) {
@@ -354,5 +386,44 @@ double Planet::sampleGeology(Vec d, Vec& gradient, double* craterMaterial, doubl
 
 template double Planet::sampleGeology<false>(Vec, Vec&, double*, double) const;
 template double Planet::sampleGeology<true>(Vec, Vec&, double*, double) const;
+
+const char* name(Biome biome) {
+    switch (biome) {
+        case Biome::Forest: return "forest";
+        case Biome::Snow: return "snow";
+        case Biome::Desert: return "desert";
+        case Biome::Gobi: return "gobi";
+        default: return "grassland";
+    }
+}
+
+Biome EcologyClimate::biome() const {
+    if (temperature < 0) return Biome::Snow;
+    if (moisture >= 0.56 && temperature > 3) return Biome::Forest;
+    if (moisture >= 0.33) return Biome::Grassland;
+    return rock > 0.54 ? Biome::Gobi : Biome::Desert;
+}
+
+EcologyClimate Planet::climate(Vec direction, double height) const {
+    if (preset_ != TerrainPreset::Ecology) return {};
+    Vec unused;
+    const auto lat = std::asin(std::clamp(std::abs(direction.z), 0.0, 1.0)) / (3.141592653589793 / 2);
+    const auto broad = geologyNoise<false>(direction * 8.7 + Vec{13,47,5}, unused, 6);
+    const auto local = geologyNoise<false>(direction * (planetRadius / 56000) + Vec{43,10,23}, unused, 7);
+    const double heat = 29 - 51 * std::pow(lat, 1.31) - 0.0064 * height + 3 * broad;
+    const double wet = 0.52 + 0.48 * broad + 0.20 * local - 0.00015 * (height - 300)
+                      - 0.12 * std::exp(-std::pow((lat - 0.31) / 0.13, 2));
+    const double stone = 0.51 + 0.31 * local + 0.26 * geologyNoise<false>(
+        direction * (planetRadius / 6700) + Vec{7,23,29}, unused, 8);
+    return {heat, std::clamp(wet, 0.0, 1.0), std::clamp(stone, 0.0, 1.0)};
+}
+
+double Planet::vegetationClustering(Vec direction) const {
+    if (preset_ != TerrainPreset::Ecology) return 0;
+    Vec unused;
+    const auto broad = geologyNoise<false>(direction * (planetRadius / 62) + Vec{3,53,11}, unused, 7);
+    const auto pockets = geologyNoise<false>(direction * (planetRadius / 19) + Vec{41,8,21}, unused, 8);
+    return std::clamp(0.52 + broad * 0.73 + pockets * 0.29, 0.0, 1.0);
+}
 
 }  // namespace voxel

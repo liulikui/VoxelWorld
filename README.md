@@ -360,6 +360,25 @@ F11 分两次拾取起终点，显示 30 m 内的区域寻路预览，F12 清除
 .\build-windows-native\Release\voxel_world.exe --terrain mars --voxel-density 0.0625 --model-scene mars.vmodels --nav-from $startX $startY $startZ --nav-to $goalX $goalY $goalZ --out results-nav
 ```
 
+### 生态星球
+
+在 Terrain 下拉菜单中选择 `Ecology`。它与 Classic、Mars Craters 和 Volcanic Highlands 共用 6,371 km 半径，使用独立的高度、气候和实例规则。纬度和海拔影响温度，湿度随海拔降低并叠加种子决定的区域差异。地表以连续的温度、湿度和碎石比例混合色彩，形成草原、森林、雪地、荒漠和戈壁。Overview 显示当前位置的地貌、海拔、温度、相对湿度和实例数。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --clipmap off --voxel-density 0.5 --invokers 5
+```
+
+`Ctrl+1` 到 `Ctrl+5` 将当前 Invoker 和观察视角带到草原、森林、雪地、荒漠和戈壁的种子落点。草簇、花草、蕨类、两种灌木、阔叶树、针叶树和三种碎石模型均由代码生成，拥有近景和远景网格。多个尺度的空间噪声控制成片树林、灌木丛和碎石斑块。每个表面瓦片由种子和空间键确定，离开后释放，回来时在相同位置重建。CPU 后台根据 Invoker 位置维护瓦片，近地相机会补充观察范围。生态实例用于渲染，模型摆放与带实例 ID 的碰撞可继续使用已有的模型功能。
+
+DX12 计算着色器做距离和视锥剔除，把可见实例写入近景、远景及近场阴影桶，再用 `ExecuteIndirect` 实例绘制。模型网格只上传一次，实例缓冲按流送快照更新。树木最远约 372 m，草与花簇约 118 m，蕨类与灌木约 218 m，石块约 205 m。入驻与退场用约 1.45 秒的连续曲线，LOD 过渡和距离边缘用与物体坐标绑定的抖动实现渐隐。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-ecology results-ecology-views --clipmap off --voxel-density 0.5 --lod0-range 64 --invokers 5
+```
+
+原生截图回放输出五种地貌及 `ecology-views.csv`，后者包括海拔、纬度、气候值以及 GPU 写入的间接绘制实例数。压测可用 `--no-ecology-objects` 关闭生态实例，保留同一套生态地形和材质作对照。
+
+
 ### LOD 范围
 
 点击 `LOD ranges...`，填写 **LOD0 cells / edge**。默认 **128**，有效值为 32 至 4,194,304 的整数 2 的幂。这个值表示每条边的单元数，既不是米数，也不是半径。最小值对应一个 32³ 的存储块。

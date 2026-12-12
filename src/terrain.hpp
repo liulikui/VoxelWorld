@@ -59,13 +59,14 @@ bool clip(Box box, Vec start, Vec delta, double& first, double& last);
 
 // World distances are meters. CPU positions, directions and transforms use Vec/double.
 constexpr double planetRadius = 6371000.0;
-enum class TerrainPreset { Classic, Mars, Volcanic };
-constexpr std::array terrainPresets{TerrainPreset::Classic, TerrainPreset::Mars, TerrainPreset::Volcanic};
+enum class TerrainPreset { Classic, Mars, Volcanic, Ecology };
+constexpr std::array terrainPresets{TerrainPreset::Classic, TerrainPreset::Mars, TerrainPreset::Volcanic, TerrainPreset::Ecology};
 struct TerrainElevationRange { double lower, upper; };
 constexpr TerrainElevationRange elevationRange(TerrainPreset preset) {
     switch (preset) {
         case TerrainPreset::Mars: return {-4700, 3400};
         case TerrainPreset::Volcanic: return {-4000, 5200};
+        case TerrainPreset::Ecology: return {-2000, 3900};
         default: return {-1000, 1000};
     }
 }
@@ -131,6 +132,13 @@ Box bounds(Key key);
 bool intersectsPlanetShell(Key key, TerrainElevationRange range = elevationRange(TerrainPreset::Classic));
 
 struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial; };
+enum class Biome { Grassland, Forest, Snow, Desert, Gobi };
+constexpr std::array biomes{Biome::Grassland, Biome::Forest, Biome::Snow, Biome::Desert, Biome::Gobi};
+const char* name(Biome biome);
+struct EcologyClimate {
+    double temperature, moisture, rock;
+    Biome biome() const;
+};
 
 class Planet {
 public:
@@ -139,6 +147,9 @@ public:
     TerrainElevationRange elevationRange() const { return voxel::elevationRange(preset_); }
     double elevation(Vec direction) const;
     PlanetSurfaceSample sampleSurface(Vec direction, double spacing = 0, bool sampleNormal = true) const;
+    EcologyClimate climate(Vec direction, double elevation) const;
+    double vegetationClustering(Vec direction) const;
+    Vec ecologySite(Biome biome) const { return ecologySites_[std::size_t(biome)]; }
     float sdf(Vec p) const;
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
@@ -159,6 +170,7 @@ private:
     std::vector<float> noise_;
     std::uint32_t craterSeed_{};
     std::uint64_t geologyGeneration_{};
+    std::array<Vec, biomes.size()> ecologySites_{};
 };
 
 

@@ -2,6 +2,7 @@
 
 #include "render_coordinates.hpp"
 #include "render_settings.hpp"
+#include "ecology.hpp"
 
 #include <windows.h>
 
@@ -19,6 +20,10 @@ struct Camera {
     std::uint32_t terrainSeed{};
     double timeSeconds{};
     Vec sunDirection{0.45, 0.25, 0.86};
+};
+
+struct EcologyDrawStats {
+    std::size_t candidates{}, nearInstances{}, farInstances{}, shadowInstances{};
 };
 
 struct RenderDiagnostics {
@@ -69,6 +74,8 @@ public:
     // must not publish any pending replacement terrain/collision generation.
     void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
     void setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices);
+    void setEcology(const EcologySnapshot* ecology);
+    EcologyDrawStats ecologyDrawStats() const;
     bool terrainUploadsReady() const;
     void publishTerrainPages();
     void setClipmapLines(const std::vector<Vertex>& lines);
