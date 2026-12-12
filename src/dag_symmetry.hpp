@@ -7,11 +7,16 @@ namespace voxel::dag {
 
 using Ref = std::uint32_t;
 using Children = std::array<Ref, 8>;
+constexpr unsigned transformShift = 24;
+constexpr Ref transformBits = Ref(63) << transformShift;
+constexpr Ref cubeIndexBits = (Ref(1) << transformShift) - 1;
 constexpr unsigned mirrorShift = 27;
 constexpr Ref mirrorBits = Ref(7) << mirrorShift;
 constexpr Ref indexBits = (Ref(1) << mirrorShift) - 1;
 
-inline unsigned mirror(Ref ref) { return (ref >> mirrorShift) & 7u; }
+inline unsigned transform(Ref ref) { return (ref & transformBits) >> transformShift; }
+inline unsigned mirror(Ref ref) { return (ref & mirrorBits) >> mirrorShift; }
+inline Ref withTransform(Ref ref, unsigned orientation) { return ref | (Ref(orientation) << transformShift); }
 inline Ref withMirror(Ref ref, unsigned flip) { return ref | (Ref(flip) << mirrorShift); }
 
 // Reduce equivalent edge orientations of a symmetric child to their least mask.

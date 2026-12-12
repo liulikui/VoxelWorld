@@ -23,6 +23,17 @@ void verifyMarsNarrowBand() {
         auto full = buildChunk(planet, layout.leaves(), key, Method::Dag, false, fullStats);
         auto sparse = buildChunk(planet, layout.leaves(), key, Method::Dag, false, sparseStats, nullptr, 0, &layout);
         if (!sparseStats.deferredSamples) continue;
+        BuildStats scomStats;
+        auto scom = buildChunk(planet, layout.leaves(), key, Method::Dag, false, scomStats, nullptr, 0, &layout,
+                               nullptr, DagEncoding::Scomdag);
+        if (scom->mesh.size() != sparse->mesh.size()) throw std::runtime_error("SCom changed the Mars mesh topology");
+        for (int z = 0; z <= sparse->cells; ++z) for (int y = 0; y <= sparse->cells; ++y)
+            for (int x = 0; x <= sparse->cells; ++x) {
+                const bool face = x == 0 || y == 0 || z == 0 || x == sparse->cells || y == sparse->cells || z == sparse->cells;
+                const float a = sparse->field->get(x, y, z), b = scom->field->get(x, y, z);
+                if (std::abs(a - b) > scomDistanceStep + 1e-7f || (a < 0) != (b < 0) || (face && a != b))
+                    throw std::runtime_error("SCom exceeded the SDF error bound or changed a face sample");
+            }
         deferred += sparseStats.deferredSamples;
         if (full->mesh.size() != sparse->mesh.size() ||
             (!full->mesh.empty() && std::memcmp(full->mesh.data(), sparse->mesh.data(), full->mesh.size() * sizeof(Triangle))))
@@ -99,6 +110,7 @@ void verifyMirrorWorldIndex() {
     std::size_t bytes = 0;
     const TerrainDag plain(layout, live, staged, bytes);
     const TerrainDag symmetric(layout, live, staged, bytes, DagEncoding::Ssvdag);
+    const TerrainDag scom(layout, live, staged, bytes, DagEncoding::Scomdag);
     if (symmetric.branchCount() >= plain.branchCount()) throw std::runtime_error("Mirrored world branches did not merge");
     for (int i = 0; i < 16; ++i) {
         const Vec up = initialInvokerDirection(std::size_t(i), 42);
@@ -110,6 +122,41 @@ void verifyMirrorWorldIndex() {
             actual.push_back(key);
         });
         if (expected.empty() || expected != actual) throw std::runtime_error("Reflection changed world leaf traversal");
+        actual.clear();
+        scom.trace(from, to, {}, [&](Key key, const Storage& field) {
+            if (&field != live.at(key)->field.get()) throw std::runtime_error("Cube transform changed a world field binding");
+            actual.push_back(key);
+        });
+        if (expected != actual) throw std::runtime_error("Cube transform changed world leaf traversal");
+    }
+}
+
+void verifyScomTiles() {
+    for (unsigned a = 0; a < 48; ++a) for (unsigned b = 0; b < 48; ++b) for (unsigned i = 0; i < 8; ++i)
+        if (dag::cube.octant[dag::cube.compose[a][b]][i] != dag::cube.octant[a][dag::cube.octant[b][i]])
+            throw std::runtime_error("Invalid composition for SCom transforms");
+
+    const Planet planet(42, TerrainPreset::Mars);
+    const Vec origin = planet.surface(initialInvokerDirection(0, 42));
+    constexpr int count = 16;
+    std::vector<float> values;
+    for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) for (int x = 0; x < count; ++x) {
+        const int octant = (x & 1) + 2 * (y & 1) + 4 * (z & 1);
+        const int tile = (x / 2) + 8 * (y / 2) + 64 * (z / 2);
+        const int i = dag::cube.octant[tile % 48][octant];
+        const float infinity = std::numeric_limits<float>::infinity();
+        const auto code = (i * i + 7 * i) + (tile % 89) - 90;
+        values.push_back(i == 0 ? infinity : i == 2 ? -infinity : code * scomDistanceStep);
+    }
+    const auto plain = makeStorage(Method::Dag, count, values, false, 0.0625, origin, &planet);
+    const auto scom = makeStorage(Method::Dag, count, values, false, 0.0625, origin, &planet, DagEncoding::Scomdag);
+    if (scom->relativeTileCount() != 1 || scom->bytes() >= plain->bytes())
+        throw std::runtime_error("Offset and orientation equivalents did not share a terminal SCom tile");
+    for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) for (int x = 0; x < count; ++x) {
+        if (scom->get(x,y,z) != plain->get(x,y,z)) throw std::runtime_error("SCom changed the reconstructed sample");
+        if (x + 1 < count && y + 1 < count && z + 1 < count &&
+            scom->corners({x,y,z}) != plain->corners({x,y,z}))
+            throw std::runtime_error("SCom changed sample order across rotated nodes");
     }
 }
 
@@ -188,6 +235,7 @@ int main(int argc, char** argv) {
         verifyMarsNarrowBand();
         verifyMirrorDag();
         verifyMirrorWorldIndex();
+        verifyScomTiles();
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

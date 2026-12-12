@@ -164,8 +164,23 @@ private:
 
 enum class Method { Mesh, Grid, Dag, Vdb };
 const char* name(Method method);
-enum class DagEncoding { Svdag, Ssvdag };
-inline const char* name(DagEncoding encoding) { return encoding == DagEncoding::Ssvdag ? "ssvdag" : "svdag"; }
+enum class DagEncoding { Svdag, Ssvdag, Scomdag };
+inline const char* name(DagEncoding encoding) {
+    switch (encoding) {
+        case DagEncoding::Svdag: return "svdag";
+        case DagEncoding::Ssvdag: return "ssvdag";
+        case DagEncoding::Scomdag: return "scomdag";
+    }
+    return "unknown";
+}
+constexpr float scomDistanceStep = 1.0f / 2048;
+// Use one world-space lattice at every LOD so cached samples can be reused
+// directly. Leave zero and sign classification intact.
+inline float scomDistance(float value) {
+    if (value == 0 || !(std::abs(value) <= 1.0f)) return value;
+    const auto code = std::max(1, int(std::abs(value) / scomDistanceStep + 0.5f));
+    return std::copysign(code * scomDistanceStep, value);
+}
 
 class Storage {
 public:
@@ -175,6 +190,7 @@ public:
     virtual float cachedSample(int x, int y, int z) const { return get(x, y, z); }
     virtual std::array<float, 8> corners(Key index) const;
     virtual std::size_t bytes() const = 0;
+    virtual std::size_t relativeTileCount() const { return 0; }
 };
 std::unique_ptr<Storage> makeStorage(Method method, int count, const std::vector<float>& values,
                                      bool morton, double spacing, Vec origin, const Planet* deferred = nullptr,

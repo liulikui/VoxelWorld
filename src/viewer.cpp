@@ -230,7 +230,8 @@ Options readOptions() {
         else if (option == L"--dag-encoding") {
             const auto mode = next();
             if (mode == L"ssvdag") result.dagEncoding = DagEncoding::Ssvdag;
-            else if (mode != L"svdag") throw std::invalid_argument("--dag-encoding requires svdag or ssvdag");
+            else if (mode == L"scomdag") result.dagEncoding = DagEncoding::Scomdag;
+            else if (mode != L"svdag") throw std::invalid_argument("--dag-encoding requires svdag, ssvdag or scomdag");
         }
         else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
@@ -3083,7 +3084,8 @@ private:
     }
 
     std::wstring terrainModeLabel() const {
-        const wchar_t* dagMode = opts_.dagEncoding == DagEncoding::Ssvdag ? L"SSVDAG" : L"SVDAG";
+        const wchar_t* dagMode = opts_.dagEncoding == DagEncoding::Scomdag ? L"SCom DAG" :
+                                 opts_.dagEncoding == DagEncoding::Ssvdag ? L"SSVDAG" : L"SVDAG";
         if (!world_->clipmapEnabled()) return std::wstring(L"Adaptive HashDAG / ") + dagMode;
         if (methods[method_] == Method::Dag) return std::wstring(dagMode) + L" + 3D Clipmap";
         return std::wstring(methodLabels[method_]) + L" + 3D Clipmap";

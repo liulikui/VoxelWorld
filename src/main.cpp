@@ -38,7 +38,7 @@ struct Options {
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
     std::optional<bool> clipmap;
     std::optional<double> castSpan;
-    bool compareTerrain{}, compareMesh{}, residentCasts{};
+    bool compareTerrain{}, compareMesh{}, residentCasts{}, residentDagCasts{};
     fs::path output{"results"};
 };
 
@@ -50,8 +50,9 @@ void help() {
               << "  [--clipmap on|off] [--compare-terrain] (Grid + Clipmap vs adaptive HashDAG)\n"
               << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
               << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
-              << "  [--dag-encoding svdag|ssvdag] (HashDAG node deduplication mode)\n"
+              << "  [--dag-encoding svdag|ssvdag|scomdag] (HashDAG encoding, SCom uses bounded SDF quantization)\n"
               << "  [--resident-dag-moves N] (measure N deterministic cruise updates after a fully resident DAG snapshot)\n"
+              << "  [--resident-dag-casts] (time --queries per cast type after each published move)\n"
               << "  [--cast-span M] (near-cast workload scale in meters; defaults to the LOD0 side)\n"
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
@@ -108,10 +109,12 @@ Options options(int argc, char** argv) {
         else if (arg == "--compare-casts") { opts.compareTerrain = true; opts.compareMesh = true; }
         else if (arg == "--resident-casts") { opts.residentCasts = true; opts.global = true; }
         else if (arg == "--resident-dag-moves") opts.residentDagMoves = bounded(1, 100);
+        else if (arg == "--resident-dag-casts") opts.residentDagCasts = true;
         else if (arg == "--dag-encoding") {
             const auto mode = next();
             if (mode == "ssvdag") opts.dagEncoding = DagEncoding::Ssvdag;
-            else if (mode != "svdag") throw std::invalid_argument("--dag-encoding requires svdag or ssvdag");
+            else if (mode == "scomdag") opts.dagEncoding = DagEncoding::Scomdag;
+            else if (mode != "svdag") throw std::invalid_argument("--dag-encoding requires svdag, ssvdag or scomdag");
         }
         else if (arg == "--cast-span") {
             opts.castSpan = parseInvokerNumber(next());
@@ -132,6 +135,8 @@ Options options(int argc, char** argv) {
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
+    if (opts.residentDagCasts && !opts.residentDagMoves)
+        throw std::invalid_argument("--resident-dag-casts requires --resident-dag-moves");
     if (opts.residentDagMoves) {
         if (opts.compareTerrain || opts.residentCasts || opts.clipmap.value_or(false))
             throw std::invalid_argument("--resident-dag-moves requires the adaptive HashDAG");
@@ -150,6 +155,7 @@ Options options(int argc, char** argv) {
 }
 
 struct Query { int kind; Vec from, to; Shape shape; int scenario{-1}; };
+constexpr const char* queryNames[] = {"ray", "sphere", "capsule", "box"};
 
 constexpr const char* capsuleCases[] = {"tilted", "grazing", "cross_chunk", "clear_miss", "initial_overlap"};
 
@@ -337,10 +343,16 @@ void runResidentDagMoves(const Options& opts) {
     const InvokerSettings movement;
     const Vec camera = replayCamera(invokers.front(), 0);
     constexpr double moveSeconds = 4;
+    const double castSpan = opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity);
+    std::ofstream casts;
+    if (opts.residentDagCasts) {
+        casts = createFile(opts.output / "resident-dag-casts.csv");
+        casts << "move,case,query,elapsed_us,state,initial,hit_distance_m\n" << std::setprecision(12);
+    }
     auto out = createFile(opts.output / "resident-dag-moves.csv");
     out << "encoding,move,simulated_s,update_ms,select_ms,sample_cpu_ms,storage_cpu_ms,mesh_cpu_ms,dag_index_ms,"
            "physics_ms,built,removed,lod0_ready,full_ranges,chunks,layout_hash,triangles,terrain_bytes,voxel_bytes,"
-           "sample_dag_bytes,world_dag_bytes,world_dag_branches,mesh_bytes,physics_bytes,metadata_bytes,staged_bytes\n";
+           "sample_dag_bytes,world_dag_bytes,world_dag_branches,mesh_bytes,physics_bytes,metadata_bytes,staged_bytes,relative_tiles\n";
     out << std::fixed << std::setprecision(6);
     for (int move = 0; move <= opts.residentDagMoves; ++move) {
         if (move) for (std::size_t i = 0; i < invokers.size(); ++i) {
@@ -375,9 +387,39 @@ void runResidentDagMoves(const Options& opts) {
             << ',' << invokers.size() << ',' << ranges << ',' << world.chunks.size() << ',' << hash << ',' << triangles
             << ',' << memory.total() << ',' << memory.fields << ',' << dag->fieldBytes() << ',' << dag->indexBytes()
             << ',' << dag->branchCount() << ',' << memory.meshes << ',' << memory.physics << ',' << memory.metadata
-            << ',' << stats.stagingBytes << std::endl;
+            << ',' << stats.stagingBytes << ',' << dag->relativeTileCount() << std::endl;
         std::cout << name(opts.dagEncoding) << " move=" << move << " LOD0/full=" << ranges << '/' << ranges
                   << " update_ms=" << stats.updateMs << std::endl;
+        if (casts.is_open()) {
+            if (!move) {
+                for (int pass = 0; pass < opts.warmup; ++pass)
+                    for (const auto& q : queries(planet, invokers, std::min(opts.queries, 128), pass, opts.seed,
+                                                 false, castSpan, &invokers, true)) {
+                        if (q.kind == 0) world.physics.ray(q.from, q.to);
+                        else world.physics.sweep(q.shape, q.from, q.to);
+                    }
+                continue;
+            }
+            std::array<int, 4> cases{};
+            const auto workload = queries(planet, invokers, opts.queries, move, opts.seed, false, castSpan, &invokers, true);
+            std::vector<std::pair<Hit, double>> timings;
+            timings.reserve(workload.size());
+            for (const auto& q : workload) {
+                const auto start = Clock::now();
+                const Hit hit = q.kind == 0 ? world.physics.ray(q.from, q.to) : world.physics.sweep(q.shape, q.from, q.to);
+                const double elapsed = milliseconds(start) * 1000;
+                timings.emplace_back(hit, elapsed);
+            }
+            for (std::size_t i = 0; i < workload.size(); ++i) {
+                const auto& q = workload[i];
+                const auto& [hit, elapsed] = timings[i];
+                casts << move << ',' << cases[q.kind]++ << ',' << queryNames[q.kind] << ',' << elapsed << ','
+                      << int(hit.state) << ',' << hit.initial << ',';
+                if (hit.state == Hit::State::Contact) casts << hit.fraction * length(q.to - q.from);
+                casts << '\n';
+            }
+            casts.flush();
+        }
     }
 }
 
@@ -511,13 +553,12 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     std::cout << name(method) << " initial " << initial.updateMs << " ms, step P95 " << percentile(steps, 0.95)
               << " ms, peak collision " << (double(peakCollision) / 1048576) << " MiB, max contacts "
               << maxContacts << ", below analytic surface " << below << '\n';
-    constexpr const char* labels[] = {"ray", "sphere", "capsule", "box"};
     for (int i = 0; i < 4; ++i) {
         auto& m = metrics.types[i];
         if (m.durations.empty()) continue;
         std::sort(m.durations.begin(), m.durations.end());
         const Agreement comparison = meshReference ? agreement(meshReference->types[i], m) : Agreement{};
-        summary << name(method) << ',' << labels[i] << ',' << (method == Method::Grid && opts.morton ? "morton" : "default")
+        summary << name(method) << ',' << queryNames[i] << ',' << (method == Method::Grid && opts.morton ? "morton" : "default")
                 << ',' << opts.seed << ',' << opts.frames << ',' << opts.invokers << ',' << opts.bodies << ',' << opts.global
                 << ',' << opts.warmup << ',' << opts.streamEvery << ',' << m.results.size() << ',' << m.hits << ','
                 << m.initial << ',' << m.unresolved << ',';
@@ -549,7 +590,7 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
         if (fieldReference) summary << stateDifferent << ',' << initialDifferent << ',' << maxPairedDistance;
         else summary << ",,";
         summary << '\n';
-        std::cout << "  " << labels[i] << " P95 " << percentile(m.durations, 0.95) << " us, hits "
+        std::cout << "  " << queryNames[i] << " P95 " << percentile(m.durations, 0.95) << " us, hits "
                   << m.hits << ", unresolved " << m.unresolved;
         if (meshReference) std::cout << ", mismatches " << comparison.mismatch << ", paired P95 error " << comparison.p95Distance << " m";
         std::cout << '\n';
@@ -1572,6 +1613,8 @@ int main(int argc, char** argv) {
                  << "terrain=" << name(opts.terrain) << '\n'
                  << "dag_encoding=" << name(opts.dagEncoding) << '\n'
                  << "resident_dag_moves=" << opts.residentDagMoves << '\n'
+                 << "resident_dag_casts=" << opts.residentDagCasts << '\n'
+                 << "seed=" << opts.seed << '\n'
                  << "resident_casts=" << opts.residentCasts << '\n'
                  << "near_cast_span_m=" << opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity) << '\n'
                  << "compare_mesh_bvh=" << opts.compareMesh << '\n'

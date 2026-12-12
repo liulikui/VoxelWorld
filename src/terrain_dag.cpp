@@ -18,7 +18,7 @@ Key TerrainDag::childKey(Key parent, int octant) {
 
 TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks& staged,
                        std::size_t& stagedFieldBytes, DagEncoding encoding)
-    : densityShift_(layout.densityShift_) {
+    : densityShift_(layout.densityShift_), cube_(encoding == DagEncoding::Scomdag) {
     struct FieldHash {
         std::size_t operator()(const Storage* field) const { return dagFieldHash(*field); }
     };
@@ -40,9 +40,11 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
     const auto internField = [&](const std::shared_ptr<const Storage>& field) {
         const auto [it, inserted] = fieldIds.try_emplace(field.get(), NodeId(fields_.size()));
         if (inserted) {
-            if (fields_.size() > dag::indexBits) throw std::length_error("Too many world DAG fields");
+            if (fields_.size() > (cube_ ? dag::cubeIndexBits : dag::indexBits))
+                throw std::length_error("Too many world DAG fields");
             fields_.push_back(field);
             fieldBytes_ += field->bytes();
+            if (cube_) relativeTiles_ += field->relativeTileCount();
         }
         return it->second;
     };
@@ -77,17 +79,33 @@ TerrainDag::TerrainDag(const AdaptiveLayout& layout, const Chunks& live, Chunks&
     // The planner allocates each group of children after its parent. Pack
     // the existing topology bottom-up so equal branches share an ID.
     std::vector<std::uint8_t> branchSymmetries;
+    std::vector<dag::CubeSymmetries> cubeSymmetries;
     const auto reflectChild = [&](NodeId child, unsigned flip) {
         // A world leaf is an opaque field reference. Its samples use the
         // leaf's world coordinates regardless of which index branch led here.
         if (child & leafTag) return child;
         return dag::reflected(child, flip, branchSymmetries[child & dag::indexBits]);
     };
+    const auto transformChild = [&](NodeId child, unsigned inverse) {
+        if (child & leafTag) return child;
+        return dag::reoriented(child, inverse, cubeSymmetries[child & dag::cubeIndexBits]);
+    };
     for (std::size_t index = packed.size(); index-- > 0;) {
         const auto first = layout.firstChild_[index];
         if (!first) continue;
         Children children{};
         std::copy_n(packed.begin() + first, children.size(), children.begin());
+        if (cube_) {
+            const auto canonical = dag::canonicalCube(children, transformChild);
+            const auto [it, inserted] = branchIds.try_emplace(canonical.children, NodeId(branches_.size()));
+            if (inserted) {
+                if (branches_.size() > dag::cubeIndexBits) throw std::length_error("Too many world DAG branches");
+                branches_.push_back(canonical.children);
+                cubeSymmetries.push_back(canonical.symmetries);
+            }
+            packed[index] = dag::withTransform(it->second, canonical.orientation);
+            continue;
+        }
         const auto canonical = encoding == DagEncoding::Ssvdag ? dag::canonicalize(children, reflectChild)
                                                                : dag::Canonical{children, 0, 1};
         const auto [it, inserted] = branchIds.try_emplace(canonical.children, NodeId(branches_.size()));

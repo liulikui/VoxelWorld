@@ -794,7 +794,8 @@ std::size_t sampleIndex(int count, int x, int y, int z) {
     return (std::size_t(z) * count + y) * count + x;
 }
 
-std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::vector<float>& samples) {
+std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::vector<float>& samples,
+                                 double sampleError) {
     const int count = chunk.cells + 1;
     std::size_t deferred = 0;
     const auto visit = [&](const auto& self, int x, int y, int z, int span) -> void {
@@ -804,7 +805,7 @@ std::size_t deferInactiveSamples(const Planet& planet, const Chunk& chunk, std::
         auto& centerSample = samples[sampleIndex(count, x + middle, y + middle, z + middle)];
         const float value = std::isfinite(centerSample) ? centerSample : planet.sdf(center);
         const double radius = std::sqrt(3.0) * half * chunk.spacing;
-        if (std::abs(value) > sdfVariation(center, radius)) {
+        if (std::abs(value) > sdfVariation(center, radius) + sampleError) {
             const auto sign = std::copysign(std::numeric_limits<float>::infinity(), value);
             for (int pz = z; pz <= z + span; ++pz) for (int py = y; py <= y + span; ++py) {
                 auto i = sampleIndex(count, x, py, pz);
@@ -958,6 +959,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     // Only immutable, full fields may supply old samples. OpenVDB's live
     // accessor caches traversal state and is used by collision on the main thread.
     const bool narrowBand = adaptive && planet.preset() == TerrainPreset::Mars;
+    const bool scom = method == Method::Dag && encoding == DagEncoding::Scomdag;
     const bool hasPriorField = previous && previous->key == key && previous->field &&
         (previous->surfaceBounds || (narrowBand && isSampledDagField(*previous->field)));
     const int priorStride = hasPriorField && method != Method::Vdb ? 1 << previous->lod : 0;
@@ -971,18 +973,26 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     const auto reusedLodSamples = tryLodReuse ? reuseInteriorDagSamples(*previousDag, *chunk, samples, deferred, narrowBand) : 0;
     stats.reusedLodSamples += reusedLodSamples;
     const bool reuseCertifiedInterior = narrowBand && priorStride == stride;
-    if (narrowBand && !reuseCertifiedInterior) deferred += deferInactiveSamples(planet, *chunk, samples);
+    if (narrowBand && !reuseCertifiedInterior)
+        deferred += deferInactiveSamples(planet, *chunk, samples, scom ? scomDistanceStep : 0);
     const bool hasPrefilledSamples = narrowBand || reusedLodSamples;
     const bool reuseAdaptiveBoundary = adaptive && priorStride == stride;
+    const auto interiorSample = [cells](int x, int y, int z) {
+        return x > 0 && x < cells && y > 0 && y < cells && z > 0 && z < cells;
+    };
     const auto exactSample = [&](int x, int y, int z) {
-        return planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing);
+        const float value = planet.sdf(box.lo + Vec{double(x), double(y), double(z)} * chunk->spacing);
+        return scom && interiorSample(x, y, z) ? scomDistance(value) : value;
     };
     auto destination = samples.begin();
     for (int z = 0; z < count; ++z) for (int y = 0; y < count; ++y) {
         for (int x = 0; x < count; ++x, ++destination) {
-            const bool onBoundary = x == 0 || y == 0 || z == 0 || x == cells || y == cells || z == cells;
+            const bool onBoundary = !interiorSample(x, y, z);
             const bool prefilled = hasPrefilledSamples && !std::isnan(*destination);
-            if (prefilled && !(onBoundary && hasCoarserEdge)) continue;
+            if (prefilled && !(onBoundary && hasCoarserEdge)) {
+                if (scom && !onBoundary) *destination = scomDistance(*destination);
+                continue;
+            }
             const int coarsest = onBoundary && hasCoarserEdge ? boundaryLod(*chunk, x, y, z) : lod;
             if (coarsest != lod) {
                 // A coarse seam can cross the zero set even if the analytic
@@ -1000,7 +1010,7 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
                     if (narrowBand) ++deferred;
                     else { *destination = exactSample(x, y, z); continue; }
                 }
-                *destination = cached;
+                *destination = scom && !onBoundary ? scomDistance(cached) : cached;
             } else if (adaptive && onBoundary) {
                 *destination = boundary.raw({key.x * fineCells + x * stride, key.y * fineCells + y * stride,
                                              key.z * fineCells + z * stride});
