@@ -20,10 +20,11 @@ struct Camera {
     std::uint32_t terrainSeed{};
     double timeSeconds{};
     Vec sunDirection{0.45, 0.25, 0.86};
+    std::optional<float> foliageTime;
 };
 
 struct EcologyDrawStats {
-    std::size_t candidates{}, nearInstances{}, farInstances{}, shadowInstances{};
+    std::size_t candidates{}, nearInstances{}, middleInstances{}, farInstances{}, shadowInstances{}, distanceCasters{};
 };
 
 struct RenderDiagnostics {

@@ -62,6 +62,7 @@ struct RenderSettings {
     double cloudHistoryWeight{0.92}, cloudDepthThreshold{0.2}, cloudRayJitter{0.85};
     double exposureEV{};
     ToneMapping toneMapping{ToneMapping::Aces};
+    bool ecologyWind{true}, ecologyDistanceShadows{true};
 };
 
 struct AtmosphereDimensions { double thickness, rayleighScale, mieScale; };

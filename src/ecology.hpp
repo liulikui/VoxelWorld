@@ -6,9 +6,14 @@
 
 namespace voxel {
 
-enum class PlantKind { Grass, Meadow, Fern, Shrub, DryScrub, Broadleaf, Pine, Shale, Pebbles, Boulder, Count };
+enum class PlantKind {
+    Grass, Meadow, Tussock, Clover, Carpet, Fern, Shrub, DryScrub, BerryShrub,
+    Broadleaf, Birch, Pine, Shale, Pebbles, Boulder, Count
+};
 constexpr unsigned plantKinds = unsigned(PlantKind::Count);
-constexpr float ecologyFadeSeconds = 1.45f;
+constexpr unsigned ecologyTiers = 3;
+constexpr float ecologyFadeSeconds = 2.1f;
+constexpr std::array ecologyFocusRanges{1075.0, 590.0, 345.0, 560.0, 76.0};
 
 struct EcologyTileKey {
     int face, u, v;
@@ -37,7 +42,8 @@ float ecologyTime();
 float ecologyVisibility(const EcologyGpuInstance& instance, float time);
 EcologyTileKey ecologyTileAt(Vec direction);
 Vec ecologyTileCenter(EcologyTileKey key);
-std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key);
+std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
+                                                   unsigned families = 15);
 
 class EcologyStream {
 public:

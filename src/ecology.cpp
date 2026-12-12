@@ -10,7 +10,8 @@ namespace voxel {
 namespace {
 
 constexpr double tileSize = 80;
-constexpr double cameraRadius = 372;
+constexpr double carpetTileSize = 20;
+constexpr unsigned carpetFamily = 4;
 constexpr double tau = 6.283185307179586;
 constexpr std::size_t maxResidentTiles = 768;
 
@@ -34,9 +35,13 @@ Vec onFace(int face, double u, double v) {
     return unit(direction);
 }
 
-double edge(int index) { return std::clamp(index * tileSize, -planetRadius, planetRadius); }
-int indexAt(double coordinate) {
-    return int(std::floor(std::clamp(coordinate, -planetRadius, std::nextafter(planetRadius, 0.0)) / tileSize));
+double edge(int index, double width) { return std::clamp(index * width, -planetRadius, planetRadius); }
+int indexAt(double coordinate, double width) {
+    return int(std::floor(std::clamp(coordinate, -planetRadius, std::nextafter(planetRadius, 0.0)) / width));
+}
+Vec tileCenter(EcologyTileKey key, double width) {
+    return onFace(key.face, (edge(key.u, width) + edge(key.u + 1, width)) / 2,
+                            (edge(key.v, width) + edge(key.v + 1, width)) / 2);
 }
 
 std::uint64_t tileHash(std::uint64_t seed, EcologyTileKey key) {
@@ -61,7 +66,8 @@ EcologyGpuInstance pack(Vec position, Vec up, PlantKind kind, double size, doubl
 }
 
 struct NearbyTile { EcologyTileKey key; double distance; };
-std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double radius) {
+std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double radius,
+                                     std::size_t limit = maxResidentTiles, double width = tileSize) {
     std::map<EcologyTileKey, double> closest;
     for (const Vec dir : directions) {
         const auto components = abs(dir);
@@ -69,16 +75,16 @@ std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double 
         for (int axis = 0; axis < 3; ++axis) {
             const auto projection = components[axis];
             // A center can cross a cube seam inside this radius.
-            if (major - projection > (radius + 2 * tileSize) * 2 / planetRadius) continue;
+            if (major - projection > (radius + 2 * width) * 2 / planetRadius) continue;
             const int face = axis * 2 + (dir[axis] < 0);
             const double u = dir[(axis + 1) % 3] * planetRadius / projection;
             const double v = dir[(axis + 2) % 3] * planetRadius / projection;
-            const double extent = 3 * (radius + tileSize);
-            for (int y = indexAt(v - extent); y <= indexAt(v + extent); ++y)
-                for (int x = indexAt(u - extent); x <= indexAt(u + extent); ++x) {
+            const double extent = 3 * (radius + width);
+            for (int y = indexAt(v - extent, width); y <= indexAt(v + extent, width); ++y)
+                for (int x = indexAt(u - extent, width); x <= indexAt(u + extent, width); ++x) {
                     const EcologyTileKey key{face, x, y};
-                    const double distance = length(ecologyTileCenter(key) - dir) * planetRadius;
-                    if (distance > radius + tileSize * 0.55) continue;
+                    const double distance = length(tileCenter(key, width) - dir) * planetRadius;
+                    if (distance > radius + width * 0.55) continue;
                     auto [it, inserted] = closest.try_emplace(key, distance);
                     if (!inserted) it->second = std::min(it->second, distance);
                 }
@@ -90,9 +96,9 @@ std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double 
     const auto nearer = [](const NearbyTile& a, const NearbyTile& b) {
         return a.distance == b.distance ? a.key < b.key : a.distance < b.distance;
     };
-    if (result.size() > maxResidentTiles) {
-        std::nth_element(result.begin(), result.begin() + maxResidentTiles, result.end(), nearer);
-        result.resize(maxResidentTiles);
+    if (result.size() > limit) {
+        std::nth_element(result.begin(), result.begin() + limit, result.end(), nearer);
+        result.resize(limit);
     }
     std::sort(result.begin(), result.end(), nearer);
     return result;
@@ -114,30 +120,35 @@ EcologyTileKey ecologyTileAt(Vec d) {
     const auto weight = abs(d);
     const int axis = weight.x >= weight.y && weight.x >= weight.z ? 0 : weight.y >= weight.z ? 1 : 2;
     const auto scale = planetRadius / weight[axis];
-    return {axis * 2 + (d[axis] < 0), indexAt(d[(axis + 1) % 3] * scale), indexAt(d[(axis + 2) % 3] * scale)};
+    return {axis * 2 + (d[axis] < 0), indexAt(d[(axis + 1) % 3] * scale, tileSize),
+            indexAt(d[(axis + 2) % 3] * scale, tileSize)};
 }
 
 Vec ecologyTileCenter(EcologyTileKey key) {
-    return onFace(key.face, (edge(key.u) + edge(key.u + 1)) / 2, (edge(key.v) + edge(key.v + 1)) / 2);
+    return tileCenter(key, tileSize);
 }
 
-std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key) {
+static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
+                                                    unsigned families, double width) {
     std::vector<EcologyGpuInstance> result;
     if (planet.preset() != TerrainPreset::Ecology) return result;
     const auto root = tileHash(seed, key);
-    const double u0 = edge(key.u), u1 = edge(key.u + 1), v0 = edge(key.v), v1 = edge(key.v + 1);
-    const Vec center = ecologyTileCenter(key);
+    const double u0 = edge(key.u, width), u1 = edge(key.u + 1, width);
+    const double v0 = edge(key.v, width), v1 = edge(key.v + 1, width);
+    const Vec center = tileCenter(key, width);
     const int axis = key.face / 2;
-    const double areaScale = std::pow(std::abs(center[axis]), 3) * (u1 - u0) * (v1 - v0) / (tileSize * tileSize);
-    constexpr int grids[]{8, 13, 39, 21};
+    const double areaScale = std::pow(std::abs(center[axis]), 3) * (u1 - u0) * (v1 - v0) / (width * width);
+    constexpr int grids[]{9, 16, 48, 25, 49};
     for (unsigned family = 0; family < std::size(grids); ++family) {
-        const int n = grids[family];
+        if (!(families & (1u << family))) continue;
+        const bool carpet = family == carpetFamily;
+        const int n = carpet ? int(grids[family] * width / carpetTileSize) : grids[family];
         for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
-            const auto hash = mix(root ^ (std::uint64_t(family * 2048 + y * n + x) * 0x9e3779b97f4a7c15ULL));
+            const auto hash = mix(root ^ (std::uint64_t(family * 8192 + y * n + x) * 0x9e3779b97f4a7c15ULL));
             if (rand01(hash ^ 4369) > areaScale) continue;
             const Vec dir = onFace(key.face, u0 + (u1 - u0) * (x + 0.12 + 0.76 * rand01(hash ^ 93)) / n,
                                            v0 + (v1 - v0) * (y + 0.12 + 0.76 * rand01(hash ^ 113)) / n);
-            const auto surface = planet.sampleSurface(dir, 0, false);
+            const auto surface = planet.sampleSurface(dir, 0, carpet);
             const auto climate = planet.climate(dir, surface.elevation);
             const double patch = planet.vegetationClustering(dir);
             const double plant = smooth(-4, 6, climate.temperature);
@@ -150,25 +161,34 @@ std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::u
             if (family == 0) {
                 const double canopy = smooth(0.48, 0.73, climate.moisture) * smooth(-7, 9, climate.temperature);
                 probability = canopy * smooth(0.29, 0.81, patch) * 0.95;
-                kind = climate.temperature < 10 + 6 * r ? PlantKind::Pine : PlantKind::Broadleaf;
+                kind = climate.temperature < 9 + 6 * r ? PlantKind::Pine :
+                            r < 0.39 ? PlantKind::Birch : PlantKind::Broadleaf;
                 size = 0.64 + 0.86 * r;
             } else if (family == 1) {
-                probability = (0.62 * fertile * plant + 0.27 * dry * (0.3 + 0.7 * plant)) * smooth(0.23, 0.70, patch);
-                kind = dry > 0.6 ? PlantKind::DryScrub : fertile > 0.75 && r < 0.47 ? PlantKind::Fern : PlantKind::Shrub;
+                probability = (0.68 * fertile * plant + 0.27 * dry * (0.3 + 0.7 * plant)) * smooth(0.23, 0.70, patch);
+                const double meadow = smooth(.27,.36,climate.moisture) * (1-smooth(.49,.59,climate.moisture)) * plant;
+                probability *= 1-meadow * (.98-.52*smooth(.64,.88,patch));
+                kind = dry > 0.6 ? PlantKind::DryScrub : fertile > 0.75 && r < 0.35 ? PlantKind::Fern :
+                    r < 0.58 ? PlantKind::BerryShrub : PlantKind::Shrub;
                 size = 0.49 + 0.95 * r;
             } else if (family == 2) {
-                probability = plant * fertile * (0.28 + 0.72 * smooth(0.12, 0.82, patch));
-                kind = r < 0.16 ? PlantKind::Meadow : PlantKind::Grass;
-                size = 0.55 + 0.82 * r;
+                probability = plant * smooth(.25, .40, climate.moisture) * (.70 + .30 * smooth(.10,.83,patch));
+                kind = r < .10 ? PlantKind::Meadow : r < .23 ? PlantKind::Clover :
+                       r < .47 ? PlantKind::Tussock : PlantKind::Grass;
+                size = .64 + .85 * r;
+            } else if (carpet) {
+                probability = plant * smooth(.27,.36,climate.moisture) * (.92 + .08 * patch);
+                kind = PlantKind::Carpet;
+                size = (.77 + .52 * r) * (.85 + .32 * patch);
             } else {
-                probability = (0.025 + 0.78 * dry * rocky + 0.12 * (1 - plant) + 0.045 * dry) * (0.38 + 0.62 * patch);
+                probability = (0.055 + 0.81 * dry * rocky + 0.12 * (1 - plant) + 0.045 * dry) * (0.38 + 0.62 * patch);
                 kind = r < 0.12 ? PlantKind::Boulder : r < 0.41 ? PlantKind::Shale : PlantKind::Pebbles;
                 size = 0.48 + 1.10 * r;
             }
             if (rand01(hash ^ 12457) > probability) continue;
             const double sink = family == 0 ? 0.36 : family == 3 ? 0.07 : 0.085;
-            const auto normal = family == 0 ? dir : planet.sampleSurface(dir).normal;
-            if (family < 3 && dot(normal, dir) < 0.68) continue;
+            const auto normal = family == 0 ? dir : carpet ? surface.normal : planet.sampleSurface(dir).normal;
+            if (family != 3 && dot(normal, dir) < 0.68) continue;
             const Vec up = family == 0 ? dir : unit(dir * 0.54 + normal * 0.46, dir);
             result.push_back(pack(dir * (planetRadius + surface.elevation - sink), up, kind, size,
                                   tau * rand01(hash ^ 7719), 0.78 + 0.38 * rand01(hash ^ 195)));
@@ -177,12 +197,18 @@ std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::u
     return result;
 }
 
+std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::uint64_t seed, EcologyTileKey key,
+                                                  unsigned families) {
+    return generateTile(planet, seed, key, families, tileSize);
+}
+
 struct EcologyStream::State {
+    using Layer = std::pair<EcologyTileKey, unsigned>;
     struct Tile {
         std::vector<EcologyGpuInstance> instances;
         float transition{}, from{}, to{1};
     };
-    std::map<EcologyTileKey, Tile> tiles;
+    std::map<Layer, Tile> tiles;
     std::vector<Vec> previousDirections;
     std::optional<Vec> previousCamera;
 
@@ -204,29 +230,34 @@ struct EcologyStream::State {
         previousDirections = directions;
         previousCamera = camera;
         const double radius = std::clamp(236.0 * std::sqrt(3.0 / std::max<std::size_t>(1, directions.size())), 76.0, 290.0);
-        auto plan = desiredTiles(directions, radius);
-        if (camera) {
-            const auto focus = desiredTiles({*camera}, cameraRadius);
-            plan.insert(plan.begin(), focus.begin(), focus.end());
-        }
-        std::set<EcologyTileKey> wanted;
-        std::vector<EcologyTileKey> missing;
-        for (const auto& t : plan) {
-            if (wanted.size() >= maxResidentTiles) break;
-            if (!wanted.insert(t.key).second) continue;
-            if (!tiles.count(t.key)) missing.push_back(t.key);
+        const auto plan = desiredTiles(directions, radius);
+        std::set<Layer> wanted;
+        std::vector<Layer> missing;
+        const auto request = [&](const std::vector<NearbyTile>& region, unsigned family) {
+            for (const auto& t : region) {
+                const Layer key{t.key, family};
+                if (wanted.insert(key).second && !tiles.count(key)) missing.push_back(key);
+            }
+        };
+        for (unsigned family = 0; family < ecologyFocusRanges.size(); ++family) {
+            const bool carpet = family == carpetFamily;
+            if (!carpet) request(plan, family);
+            if (camera) request(desiredTiles({*camera}, ecologyFocusRanges[family], family == 0 ? 2800 : 950,
+                                             carpet ? carpetTileSize : tileSize), family);
         }
         bool changed = !missing.empty();
-        std::vector<std::pair<EcologyTileKey, bool>> retarget;
+        std::vector<std::pair<Layer, bool>> retarget;
         for (auto it = tiles.begin(); it != tiles.end();) {
             const auto key = it->first;
             auto& tile = it->second;
-            const auto center = ecologyTileCenter(key);
-            const bool insideGuard = tiles.size() + missing.size() <= maxResidentTiles + 96 &&
-                ((camera && length(*camera - center) * planetRadius <= cameraRadius + 0.95 * tileSize) ||
-                 std::any_of(directions.begin(), directions.end(), [&](Vec source) {
+            const bool carpet = key.second == carpetFamily;
+            const double width = carpet ? carpetTileSize : tileSize;
+            const auto center = tileCenter(key.first, width);
+            const bool insideGuard = tiles.size() + missing.size() <= wanted.size() + 240 &&
+                ((camera && length(*camera - center) * planetRadius <= ecologyFocusRanges[key.second] + 0.95 * width) ||
+                 (!carpet && std::any_of(directions.begin(), directions.end(), [&](Vec source) {
                     return length(source - center) * planetRadius <= radius + 0.95 * tileSize;
-                 }));
+                 })));
             const bool target = wanted.count(key) || (tile.to > 0 && insideGuard);
             if (target != bool(tile.to)) {
                 retarget.emplace_back(key, target);
@@ -243,7 +274,9 @@ struct EcologyStream::State {
             tbb::task_arena arena(4);
             arena.execute([&] {
                 tbb::parallel_for(std::size_t(0), missing.size(), [&](std::size_t i) {
-                    generated[i].instances = generateEcologyTile(planet, seed, missing[i]);
+                    const auto [tile, family] = missing[i];
+                    generated[i].instances = generateTile(planet, seed, tile, 1u << family,
+                                                          family == carpetFamily ? carpetTileSize : tileSize);
                 });
             });
         }
@@ -256,15 +289,18 @@ struct EcologyStream::State {
             tile.to = target ? 1.0f : 0.0f;
         }
         for (std::size_t i = 0; i < missing.size(); ++i) {
-            generated[i].transition = ready + float(.22 * rand01(tileHash(seed, missing[i])));
+            generated[i].transition = ready + float(.22 * rand01(tileHash(seed, missing[i].first) + missing[i].second));
             tiles.emplace(missing[i], std::move(generated[i]));
         }
         auto result = std::make_shared<EcologySnapshot>();
+        std::set<std::pair<bool, EcologyTileKey>> active, fading;
         for (const auto& [key, tile] : tiles) {
-            if (tile.to) ++result->activeTiles;
-            else ++result->fadingTiles;
+            if (tile.to) active.emplace(key.second == carpetFamily, key.first);
+            else fading.emplace(key.second == carpetFamily, key.first);
             for (const auto& item : tile.instances) ++result->counts[item.kind];
         }
+        result->activeTiles = active.size();
+        result->fadingTiles = fading.size();
         std::array<std::size_t, plantKinds> offsets{};
         std::size_t total = 0;
         for (unsigned i = 0; i < plantKinds; ++i) {

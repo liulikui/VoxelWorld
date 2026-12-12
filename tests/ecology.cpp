@@ -1,4 +1,6 @@
 #include "ecology.hpp"
+#include "ecology_mesh.hpp"
+#include "ecology_shadow.hpp"
 
 #include <cstring>
 #include <iostream>
@@ -13,6 +15,36 @@ void check(bool condition, const char* error) {
 }
 Vec position(const EcologyGpuInstance& p) {
     return {double(p.hi[0]) + p.lo[0], double(p.hi[1]) + p.lo[1], double(p.hi[2]) + p.lo[2]};
+}
+
+void checkSolidGrass(const EcologyMeshes& meshes, EcologyMeshRange range) {
+    using Point = std::array<float,3>;
+    std::map<std::pair<Point,Point>, int> edges;
+    double volume = 0;
+    for (unsigned index=range.first; index<range.first+range.count; index+=3) {
+        std::array<Point,3> points;
+        for (unsigned corner=0; corner<3; ++corner) {
+            const auto& vertex = meshes.vertices.at(index+corner);
+            check(vertex.surfaceAndPivot >> 16 == unsigned(EcologySurface::Flat), "grass uses solid geometry at every LOD");
+            std::copy_n(vertex.position,3,points[corner].begin());
+        }
+        const auto vec = [](Point p) { return Vec{p[0],p[1],p[2]}; };
+        const auto [a,b,c] = points;
+        check(length(cross(vec(b)-vec(a),vec(c)-vec(a))) > 1e-8, "grass has no collapsed faces");
+        volume += dot(vec(a),cross(vec(b),vec(c))) / 6;
+        for (unsigned corner=0; corner<3; ++corner) {
+            const auto [lo,hi] = std::minmax(points[corner],points[(corner+1)%3]);
+            ++edges[{lo,hi}];
+        }
+    }
+    for (const auto& [edge,count] : edges) if (count != 2) {
+        const auto [a,b] = edge;
+        std::cerr << "range " << range.first << " edge " << a[0] << ',' << a[1] << ',' << a[2] << " to "
+                  << b[0] << ',' << b[1] << ',' << b[2] << " count " << count << " volume " << volume << '\n';
+        break;
+    }
+    check(volume > 0 && std::all_of(edges.begin(),edges.end(),[](const auto& edge) { return edge.second == 2; }),
+          "grass meshes are watertight and enclose volume");
 }
 }
 
@@ -70,17 +102,54 @@ int main() {
         const auto& appearing = initial->instances.front();
         check(ecologyVisibility(appearing, appearing.transition) == 0 &&
               std::abs(ecologyVisibility(appearing, appearing.transition + ecologyFadeSeconds / 2) - .5f) < .001f &&
-              ecologyVisibility(appearing, appearing.transition + 2) == 1, "continuous smooth entry");
+              ecologyVisibility(appearing, appearing.transition + ecologyFadeSeconds + .1f) == 1, "continuous smooth entry");
         // Let the arrival complete so the retiring set begins from full coverage.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1550));
+        std::this_thread::sleep_for(std::chrono::duration<float>(ecologyFadeSeconds + .30f));
         const auto transitional = wait(nextSite, [](const auto& s) { return s.fadingTiles && s.activeTiles; });
         const auto fading = std::find_if(transitional->instances.begin(), transitional->instances.end(),
                                         [](const auto& p) { return p.to == 0; });
         check(fading != transitional->instances.end() && ecologyVisibility(*fading, fading->transition) > .99 &&
-              ecologyVisibility(*fading, fading->transition + 2) == 0, "smooth retirement preserves coverage");
+              ecologyVisibility(*fading, fading->transition + ecologyFadeSeconds + .1f) == 0, "smooth retirement preserves coverage");
         const auto final = wait(nextSite, [](const auto& s) { return s.activeTiles && !s.fadingTiles; });
         for (const auto& p : final->instances)
             check(length(position(p) - nextSite) < 450, "departed region no longer occupies the instance snapshot");
+        const auto meshes = makeEcologyMeshes();
+        for (unsigned kind=0; kind<=unsigned(PlantKind::Carpet); ++kind) {
+            check(meshes.ranges[kind].count > meshes.ranges[plantKinds+kind].count &&
+                  meshes.ranges[plantKinds+kind].count > meshes.ranges[2*plantKinds+kind].count,
+                  "grass mesh complexity reduces at both LOD transitions");
+            for (unsigned tier=0; tier<ecologyTiers; ++tier) checkSolidGrass(meshes,meshes.ranges[tier*plantKinds+kind]);
+        }
+        const auto tree = unsigned(PlantKind::Broadleaf);
+        check(meshes.ranges[tree].count > meshes.ranges[plantKinds+tree].count &&
+              meshes.ranges[plantKinds+tree].count > meshes.ranges[2*plantKinds+tree].count,
+              "tree has three distinct geometric LODs");
+        unsigned maxDepth = 0;
+        for (unsigned i=1;i<meshes.pivots.size();++i) {
+            check(meshes.pivots[i].parent < i, "pivot hierarchy is acyclic");
+            unsigned depth = 0;
+            for (unsigned node=i;node;node=meshes.pivots[node].parent) ++depth;
+            maxDepth = std::max(maxDepth,depth);
+        }
+        check(maxDepth >= 3 && maxDepth <= 4, "tree vertices inherit trunk, branch and leaf motion");
+        for (const auto& v : meshes.vertices)
+            check((v.surfaceAndPivot & 65535) < meshes.pivots.size() &&
+                  (v.surfaceAndPivot >> 16) < unsigned(EcologySurface::Count), "vertex references valid foliage data");
+        const auto textures = makeEcologyTextures();
+        const auto& leaves = textures[unsigned(EcologySurface::Foliage)-1].front().pixels;
+        unsigned transparent=0, opaque=0;
+        for (std::size_t i=3;i<leaves.size();i+=4) { transparent += leaves[i]<12; opaque += leaves[i]>240; }
+        check(transparent > 128 && opaque > 128, "leaf texture has actual holes and solid foliage");
+        EcologyGpuInstance oak{};
+        oak.kind=tree; oak.hi[2]=float(planetRadius); oak.up[2]=oak.scale=oak.from=oak.to=1;
+        const Vec receiver{0,0,planetRadius};
+        const auto field=makeEcologyShadowField({oak}, receiver, {0,0,1});
+        constexpr unsigned center=ecologyShadowBinsPerAxis/2;
+        const auto cell=field.bins[center*ecologyShadowBinsPerAxis+center];
+        check(field.proxies.size()==2 && cell.count==2 && field.indices[cell.offset] < field.proxies.size(),
+              "distant-tree distance proxies overlap the receiver's sun ray");
+        check(field.bins.front().count==0 && makeEcologyShadowField({oak},receiver+Vec{2000,0,0},{0,0,1}).proxies.empty(),
+              "shadow field excludes unrelated cells and out-of-range casters");
         std::cout << "Ecology: five biomes, elevation and latitude, deterministic tiles, streaming retirement and fades passed.\n";
         return 0;
     } catch (const std::exception& error) {

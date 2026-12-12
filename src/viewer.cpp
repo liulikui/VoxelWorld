@@ -24,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace voxel {
@@ -76,7 +77,7 @@ struct Options {
     bool warp{}, morton{}, cloudCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool invokerLod0Captures{};
-    bool ecologyCaptures{}, ecologyObjects{true};
+    bool ecologyCaptures{}, meadowCaptures{}, ecologyObjects{true};
     int clipmapCaptureCount{};
     double voxelDensity{1};
     std::uint32_t lod0Cells{defaultLod0Cells};
@@ -102,7 +103,10 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
         settings.cloudThicknessKm = 24;
         settings.cloudCoverage = 0.35;
     }
-    if (preset == TerrainPreset::Ecology) settings.cloudCoverage = 0.44;
+    if (preset == TerrainPreset::Ecology) {
+        settings.cloudCoverage = 0.44;
+        settings.shadowResolution = 4096;
+    }
     return settings;
 }
 
@@ -112,6 +116,7 @@ Options readOptions() {
     if (!args) throw std::runtime_error("Could not read the command line");
     Options result;
     std::array<bool, terrainRenderFields.size()> renderOverrides{};
+    bool shadowResolutionOverride = false;
     for (int i = 1; i < count; ++i) {
         const std::wstring option = args.get()[i];
         auto next = [&] {
@@ -196,6 +201,7 @@ Options readOptions() {
             if (resolution > shadowResolutions.back() || !validShadowResolution(int(resolution)))
                 throw std::invalid_argument("--shadow-resolution requires 1024, 2048 or 4096");
             result.render.shadowResolution = int(resolution);
+            shadowResolutionOverride = true;
         } else if (option == L"--tone-map") {
             const auto value = next();
             if (value == L"aces") result.render.toneMapping = ToneMapping::Aces;
@@ -219,7 +225,13 @@ Options readOptions() {
             result.captures = next();
             result.ecologyCaptures = true;
         }
+        else if (option == L"--capture-meadow") {
+            result.captures = next();
+            result.meadowCaptures = true;
+        }
         else if (option == L"--no-ecology-objects") result.ecologyObjects = false;
+        else if (option == L"--no-ecology-wind") result.render.ecologyWind = false;
+        else if (option == L"--no-ecology-distance-shadows") result.render.ecologyDistanceShadows = false;
         else if (option == L"--capture-invoker-stress") {
             result.captures = next(); result.clipmapCaptures = result.invokerStressCaptures = true;
         }
@@ -313,11 +325,12 @@ Options readOptions() {
     }
     // Resolve terrain defaults after parsing so explicit flags win regardless
     // of whether they appear before or after --terrain.
-    if (result.ecologyCaptures) {
+    if (result.ecologyCaptures || result.meadowCaptures) {
         result.terrain = TerrainPreset::Ecology;
         result.invoker.count = std::max(int(biomes.size()), result.invoker.count);
     }
     const auto defaults = defaultRenderSettings(result.terrain);
+    if (!shadowResolutionOverride) result.render.shadowResolution = defaults.shadowResolution;
     for (std::size_t field = 0; field < terrainRenderFields.size(); ++field)
         if (!renderOverrides[field]) result.render.*terrainRenderFields[field] = defaults.*terrainRenderFields[field];
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
@@ -423,6 +436,7 @@ public:
     explicit App(Options options) : opts_(std::move(options)), planet_(opts_.seed, opts_.terrain), method_(opts_.method),
                                     lod0Cells_(opts_.lod0Cells) {
         if (opts_.terrain == TerrainPreset::Ecology) surface_ = true;
+        else standardShadowResolution_ = opts_.render.shadowResolution;
         if (opts_.modelSpacing > opts_.modelCoarsestSpacing) throw std::invalid_argument("Invalid model voxel LOD range");
         if (!opts_.modelScene.empty() && std::filesystem::exists(opts_.modelScene)) {
             modelInstances_ = loadModelScene(opts_.modelScene);
@@ -501,6 +515,7 @@ public:
     }
 
     int run() {
+        if (opts_.meadowCaptures) return captureMeadow();
         if (opts_.ecologyCaptures) return captureEcology();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
         if(opts_.surfaceCaptures)return captureSurfaces();
@@ -1333,10 +1348,56 @@ private:
         return view;
     }
 
+    int captureMeadow() {
+        if (!ecology_) throw std::runtime_error("Meadow capture needs ecology instances");
+        std::filesystem::create_directories(opts_.captures);
+        auto view = ecologyView(Biome::Grassland);
+        const auto start = Clock::now();
+        const EcologySnapshot* observed = nullptr;
+        float settled = 0;
+        do {
+            drawTerrain(view, {});
+            const auto* current = ecology_->snapshot();
+            if (current && current != observed) {
+                observed = current;
+                for (const auto& item : current->instances)
+                    settled = std::max(settled, item.transition + ecologyFadeSeconds);
+            }
+            if (milliseconds(start) > 30000) throw std::runtime_error("Meadow capture streaming timed out");
+        } while (!observed || ecologyTime() < settled);
+        if (!observed->counts[unsigned(PlantKind::Carpet)]) throw std::runtime_error("Meadow did not load dense grass");
+
+        std::ofstream times(opts_.captures / "meadow-frames.csv");
+        times << "frame,wall_ms,gpu_ms\n";
+        renderer_->setFramePipelining(true);
+        for (int frame=0; frame<240; ++frame) {
+            const auto begins = Clock::now();
+            drawTerrain(view, {});
+            times << frame << ',' << milliseconds(begins) << ',' << renderer_->materialGpuTiming().totalMs << '\n';
+        }
+        drawTerrain(view, {}, opts_.captures / "meadow-ground.bmp", true);
+        const Vec radial = unit(view.eye);
+        view.eye = view.eye + radial*3.2;
+        view.forward = unit(view.forward-radial*.18);
+        view.up = cross(view.right,view.forward);
+        view.settings.taaJitter = 0;
+        view.foliageTime = 0.0f;
+        renderer_->resetTemporalHistory();
+        drawTerrain(view, {});
+        for (int frame=0; frame<48; ++frame) {
+            view.foliageTime = float(frame)/12;
+            std::ostringstream label;
+            label << "wave-" << std::setw(2) << std::setfill('0') << frame << ".bmp";
+            drawTerrain(view, {}, opts_.captures / label.str());
+        }
+        return 0;
+    }
+
     int captureEcology() {
         std::filesystem::create_directories(opts_.captures);
         std::ofstream report(opts_.captures / "ecology-views.csv");
-        report << "biome,elevation_m,latitude_deg,temperature_c,moisture,rock,active_tiles,candidates,near_instances,far_instances,shadow_instances\n";
+        report << "biome,elevation_m,latitude_deg,temperature_c,moisture,rock,active_tiles,candidates,near_instances,middle_instances,"
+                  "far_instances,shadow_instances,distance_casters,shadow_resolution\n";
         for (const auto biome : biomes) {
             const auto view = ecologyView(biome);
             const auto begins = Clock::now();
@@ -1349,13 +1410,34 @@ private:
             const auto dir = planet_.ecologySite(biome);
             const double height = planet_.elevation(dir);
             const auto climate = planet_.climate(dir, height);
-            if (climate.biome() != biome || stats.nearInstances + stats.farInstances > stats.candidates * 2)
+            if (climate.biome() != biome || stats.nearInstances + stats.middleInstances + stats.farInstances > stats.candidates * 2)
                 throw std::runtime_error("Invalid ecology capture biome or indirect count");
             const auto* snapshot = ecology_ ? ecology_->snapshot() : nullptr;
             report << name(biome) << ',' << height << ',' << std::asin(dir.z) * 180 / pi << ','
                    << climate.temperature << ',' << climate.moisture << ',' << climate.rock << ','
                    << (snapshot ? snapshot->activeTiles : 0) << ',' << stats.candidates << ','
-                   << stats.nearInstances << ',' << stats.farInstances << ',' << stats.shadowInstances << '\n';
+                   << stats.nearInstances << ',' << stats.middleInstances << ',' << stats.farInstances << ','
+                   << stats.shadowInstances << ',' << stats.distanceCasters << ',' << opts_.render.shadowResolution << '\n';
+            if ((biome == Biome::Forest || biome == Biome::Grassland) && ecology_) {
+                // Camera stays fixed between these probes. The delay gives
+                // foliage visibly different poses for the velocity readback.
+                auto windView = view;
+                windView.settings.taaJitter = 0;
+                drawTerrain(windView, {});
+                std::this_thread::sleep_for(std::chrono::milliseconds(180));
+                const auto label = std::string(name(biome));
+                drawTerrain(windView, {}, opts_.captures / (label + "-wind.bmp"), true);
+                windView.settings.ecologyWind = false;
+                drawTerrain(windView, {});
+                drawTerrain(windView, {}, opts_.captures / (label + "-still.bmp"), true);
+                if (biome == Biome::Forest && view.settings.ecologyDistanceShadows && view.settings.shadowsEnabled) {
+                    windView.settings.taaEnabled = false;
+                    windView.settings.cloudsEnabled = false;
+                    drawTerrain(windView, {}, opts_.captures / "forest-distance-on.bmp");
+                    windView.settings.ecologyDistanceShadows = false;
+                    drawTerrain(windView, {}, opts_.captures / "forest-distance-off.bmp");
+                }
+            }
         }
         return 0;
     }
@@ -2816,6 +2898,8 @@ private:
             if (selected >= 0 && selected < LRESULT(terrainPresets.size())) {
                 const auto preset = terrainPresets[std::size_t(selected)];
                 if (preset != opts_.terrain) {
+                    const bool wasEcology = opts_.terrain == TerrainPreset::Ecology;
+                    if (preset == TerrainPreset::Ecology) standardShadowResolution_ = opts_.render.shadowResolution;
                     Planet next(opts_.seed, preset);
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
@@ -2826,6 +2910,8 @@ private:
                     renderer_->setMaterialEdits(materialPaint_[std::size_t(preset)]);
                     const auto defaults = defaultRenderSettings(preset);
                     for (const auto field : terrainRenderFields) opts_.render.*field = defaults.*field;
+                    if (preset == TerrainPreset::Ecology) opts_.render.shadowResolution = defaults.shadowResolution;
+                    else if (wasEcology) opts_.render.shadowResolution = standardShadowResolution_;
                     freeView_ = false;
                     if (preset == TerrainPreset::Ecology) surface_ = true;
                     rebuild();
@@ -3691,6 +3777,7 @@ private:
     Options opts_;
     std::array<std::vector<SurfaceMaterialEdit>, terrainPresets.size()> materialPaint_;
     std::unique_ptr<EcologyStream> ecology_;
+    int standardShadowResolution_{shadowResolutions.front()};
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;
     std::uint64_t cameraTerrainRevision_{};

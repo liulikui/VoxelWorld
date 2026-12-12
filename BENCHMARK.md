@@ -4,6 +4,64 @@
 
 ## 生态星球的植被实例与 GPU 剔除
 
+### 连续草原与行进草浪
+
+湿暖平缓地带约 80 根近景草叶/平方米。高密草层分为 20 m 瓦片，随视点流送。草簇的三档模型均为封闭网格，近景用带厚度的弯曲叶片，中远景减少叶片和截面。GPU 继续用 `ExecuteIndirect` 提交实例，基础草簇在约 305 m 内逐渐交接到连续的草甸地表材质。风场使用双精度世界相位驱动约 33 m 波长的行进阵风，近处草叶变形和远处地表明暗共用风场。[草叶模型](src/ecology_mesh.cpp) · [草层流送](src/ecology.cpp) · [阵风函数](src/shaders/ecology_meadow.hlsli)
+
+Windows x64 Release，原生 DX12，Core i7-13700KF、RTX 4070 Ti SUPER，种子 42，1920×773，关闭 VSync。草原眼高镜头在实例淡入后独立计时 240 帧。该探针使用 5 个 Invoker、0.5 m 地形间隔及 64 个 LOD0 单元/边。64 Invoker 移动回放使用自适应 SVDAG 和 0.0625 m 间隔，关闭 Clipmap，128 个 LOD0 单元/边。两组均开启植被风动、三档网格、4096 × 4096 CSM 及远景阴影。
+
+| 64 个 Invoker 同步移动 | 平均提交帧率（FPS） | 帧时间 P50 / P95（ms） | 总 GPU 帧时间 P95（ms） | 峰值生态候选（实例） |
+| --- | ---: | ---: | ---: | ---: |
+| 上一版草甸 | 116.29 | 8.40 / 9.38 | 6.71 | 602,123 |
+| 高密度三维草原 | 104.33 | 9.39 / 10.39 | 7.80 | 728,156 |
+
+移动回放从 LOD0 与完整范围双 64/64 开始，64 个 Invoker 以 1.5 m/s 同时移动 600 个模拟步。新版运动期间实际 LOD0 覆盖最低为 28/64，回放收尾时恢复双 64/64。`results-meadow-64` 保留逐帧记录和流送检查点。
+
+草原眼高镜头平均提交 159.33 FPS，帧时间 P50 / P95 为 6.25 / 6.94 ms，总 GPU 帧时间 P95 为 5.73 ms。`results-meadow-final` 保留逐帧数据、近地截图以及按 12 帧每秒采样的 4 秒草浪。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--capture-meadow','results-meadow-final','--clipmap','off','--invokers','5','--voxel-density','0.5','--lod0-range','64','--no-vsync')
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--terrain','ecology','--clipmap','off','--dag-encoding','svdag','--seed','42','--invokers','64','--voxel-density','0.0625','--lod0-range','128','--no-vsync','--capture-invoker-stress','results-meadow-64')
+```
+
+### 上一版草甸、分层风动与远景阴影
+
+在同一颗 Ecology 上拆分树林、灌木、基础草地、石块和近场草毯的流送。按品种保留近、中、远三套网格，远景阴影在光照二维网格中索引树冠、灌木和大石的解析距离代理。光照着色时计算遮挡物到接收点投向太阳的射线的最短有符号距离，用随距离增宽的半影估算可见度。[群落与流送](src/ecology.cpp) · [模型和枢轴生成](src/ecology_mesh.cpp) · [远影分桶](src/ecology_shadow.cpp)
+
+种子 42，固定镜头，硬件 DX12，1920×773。间隔约 180 ms 采集有风运动向量，再暂停风动采集静止对照，两种探针都关闭 TAA 抖动。树叶和分枝将自身枢轴之上的变换应用到当前和上一帧姿态。下表的位移是检测到的最大屏幕位移，表示探针所用的时间间隔。[风动分层参考](https://dev.epicgames.com/documentation/unreal-engine/pivot-painter-tool-2-0-in-unreal-engine)
+
+| 地貌探针 | 纬度（°） | 近景提交（实例） | 中景提交（实例） | 远景提交（实例） | 有风最大运动（px） | 静止最大运动（px） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 草甸 | 36.97 | 2,711 | 13,979 | 32,833 | 6.82 | 0.0027 |
+| 森林 | 18.93 | 2,598 | 16,376 | 38,862 | 9.66 | 0.0027 |
+
+森林用同一相机和静止植被拍摄远影开启与关闭两帧，四级 CSM 均为 4096 × 4096。专门关闭云与 TAA 后，两帧有 2,639 个像素的任一 8 位 RGB 通道差值大于 5。原生截图、运动向量摘要和阴影对照保存在 `results-ecology-pivot-field-views`。
+
+64 个 Invoker 在生态星球上以 1.5 m/s 同时移动。近地固定镜头，Core i7-13700KF、RTX 4070 Ti SUPER，Windows x64 Release，SVDAG，关闭 Clipmap，0.0625 m 间隔、LOD0 每边 128 单元，1920×773，关闭 VSync。开启风动、三档植被、4096 × 4096 CSM 和远景距离场阴影。自双 64/64 预热就绪后计时 600 个模拟步。
+
+| 指标 | 上一版草甸 |
+| --- | ---: |
+| 平均提交帧率（FPS） | 116.29 |
+| 帧时间 P50 / P95（ms） | 8.40 / 9.38 |
+| 总 GPU 帧时间 P95（ms） | 6.71 |
+| 移动中峰值生态候选（实例） | 602,123 |
+| 移动中最低实际 LOD0 覆盖（Invoker） | 31/64 |
+
+计时结束后恢复双 64/64。下面命令复现新版视图与高精度回放，原始记录位于输出目录。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--capture-ecology','results-ecology-pivot-field-views','--clipmap','off','--invokers','5','--voxel-density','0.5','--lod0-range','64')
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--terrain','ecology','--clipmap','off','--invokers','64','--voxel-density','0.0625','--lod0-range','128','--no-vsync','--capture-invoker-stress','results-ecology-pivot-field-64')
+```
+
+另用 5 个 Invoker 以 32 m/s 沿大圆推进，最短位移为 319.87 m，单次移动观察到最多 76 个瓦片同时淡退。该回放采用 0.5 m 地形间隔，平均提交帧率 123.74 FPS，帧时间 P95 为 11.59 ms。瓦片完成淡出后释放的行为由 `voxel_ecology` 验证，原生回放数据位于 `results-ecology-pivot-field-fast-stream`。
+
+### 初版参考
+
+以下两组数据记录于提交 `2b8191c`。
+
 独立 `ecology` 预设，种子 42。DX12 硬件输出视口为 1920×773。选五处地貌落点，各拍一张原生截图并从 GPU 间接参数缓冲读回数量。CPU 候选包括当前全部驻留瓦片以及尚在淡出的瓦片。近景和远景提交在 LOD 交叠带可以包含同一个实例。
 
 | 地貌 | 地表海拔（m） | 纬度（°） | 温度（°C） | 相对湿度（%） | CPU 候选（实例） | GPU 近景提交（实例） | GPU 远景提交（实例） |

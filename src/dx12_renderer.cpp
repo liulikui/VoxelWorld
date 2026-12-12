@@ -7,6 +7,7 @@
 #include "atlas_layout.hpp"
 #include "temporal_math.hpp"
 #include "ecology_mesh.hpp"
+#include "ecology_shadow.hpp"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -45,15 +46,19 @@ struct FrameConstants {
     float macroPhase[4]{}; int macroCell[4]{};
     int detailCell[4]{};
     float ecology[4]{};
+    float wind[4]{};
+    float ecologyField[4]{}, ecologyFieldRows[3][4]{};
+    float meadowPhase[4]{};
 };
-static_assert(sizeof(FrameConstants) == 244 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 268 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
     D3D12_DRAW_ARGUMENTS draw;
 };
 static_assert(sizeof(EcologyDrawCommand) == 24);
-constexpr UINT ecologyCommandCount = 3 * plantKinds;
+constexpr UINT ecologyCommandCount = (ecologyTiers + 1) * plantKinds;
+constexpr UINT ecologyVisibleStride = 8 * sizeof(float);
 
 struct RelativeBounds {
     Vec center, extent;
@@ -491,25 +496,32 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines() {
-        D3D12_DESCRIPTOR_RANGE ranges[3]{};
+        D3D12_DESCRIPTOR_RANGE ranges[4]{};
         ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
         ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=3;
         ranges[1].BaseShaderRegister=30;ranges[1].OffsetInDescriptorsFromTableStart=30;
         ranges[2].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[2].NumDescriptors=1;
         ranges[2].OffsetInDescriptorsFromTableStart=40;
-        D3D12_ROOT_PARAMETER parameters[9]{};
+        ranges[3].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[3].NumDescriptors=1;
+        ranges[3].BaseShaderRegister=36;ranges[3].OffsetInDescriptorsFromTableStart=36;
+        D3D12_ROOT_PARAMETER parameters[13]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         parameters[1].Constants.ShaderRegister = 1; parameters[1].Constants.Num32BitValues = 4;
         parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameters[2].DescriptorTable.NumDescriptorRanges = 3; parameters[2].DescriptorTable.pDescriptorRanges = ranges;
+        parameters[2].DescriptorTable.NumDescriptorRanges = UINT(std::size(ranges)); parameters[2].DescriptorTable.pDescriptorRanges = ranges;
         parameters[3].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[3].Descriptor.ShaderRegister=29;
         parameters[4].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;parameters[4].Descriptor.ShaderRegister=2;
         parameters[5].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[5].Descriptor.ShaderRegister=34;
         parameters[6].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[6].Descriptor.ShaderRegister=35;
         parameters[7].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;parameters[7].Descriptor.ShaderRegister=1;
         parameters[8].ParameterType=D3D12_ROOT_PARAMETER_TYPE_UAV;parameters[8].Descriptor.ShaderRegister=2;
+        parameters[9].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;parameters[9].Descriptor.ShaderRegister=37;
+        for (unsigned i=0;i<3;++i) {
+            parameters[10+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+            parameters[10+i].Descriptor.ShaderRegister=40+i;
+        }
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -631,6 +643,13 @@ struct Dx12Renderer::Impl {
     }
 
     void createEcologyPipelines() {
+        static constexpr D3D12_INPUT_ELEMENT_DESC inputs[] = {
+            {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,24,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"COLOR",0,pixelFormat,0,32,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+            {"BLENDINDICES",0,DXGI_FORMAT_R32_UINT,0,36,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}
+        };
         const auto cs = compile("ecologyCullCS", "cs_5_0");
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
         compute.pRootSignature = root.Get();
@@ -639,6 +658,7 @@ struct Dx12Renderer::Impl {
         const auto build = [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* vertex, const char* pixel,
                                ComPtr<ID3D12PipelineState>& pipeline) {
             const auto vs = compile(vertex, "vs_5_0"), ps = compile(pixel, "ps_5_0");
+            desc.InputLayout = {inputs, UINT(std::size(inputs))};
             desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
             desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
             require(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create ecology draw pipeline");
@@ -658,6 +678,13 @@ struct Dx12Renderer::Impl {
         const auto meshes = makeEcologyMeshes();
         ecologyRanges = meshes.ranges;
         upload(ecologyGeometry, meshes.vertices);
+        writeEcologyUpload(ecologyPivots, meshes.pivots.data(), UINT64(meshes.pivots.size()) * sizeof(EcologyPivot));
+        const auto textures = makeEcologyTextures();
+        std::vector<TextureUploadSource> sources;
+        for (const auto& layer : textures) for (const auto& mip : layer)
+            sources.push_back({mip.edge,mip.edge,1,&mip.pixels});
+        uploadColorTexture(ecologyAlbedo, sources, textures[0][0].edge, textures[0][0].edge, unsigned(textures.size()),
+                           unsigned(textures[0].size()), false, 36);
     }
 
     void ecologyBuffer(ComPtr<ID3D12Resource>& resource, UINT64 size, D3D12_HEAP_TYPE type,
@@ -670,6 +697,16 @@ struct Dx12Renderer::Impl {
             IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())), "Allocate ecology buffer");
     }
 
+    void writeEcologyUpload(ComPtr<ID3D12Resource>& destination, const void* source, UINT64 size) {
+        ecologyBuffer(destination, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mapped = nullptr;
+        const D3D12_RANGE noReads{0,0};
+        require(destination->Map(0, &noReads, &mapped), "Map ecology upload");
+        std::memcpy(mapped, source, std::size_t(size));
+        const D3D12_RANGE written{0, SIZE_T(size)};
+        destination->Unmap(0, &written);
+    }
+
     void uploadEcology(const EcologySnapshot* snapshot) {
         completeFrame();
         if (!snapshot || snapshot->instances.empty()) {
@@ -678,34 +715,34 @@ struct Dx12Renderer::Impl {
             ecologyReadStats = {};
             ecologyInput.Reset(); ecologyStaging.Reset(); ecologyVisible.Reset();
             ecologyArgs.Reset(); ecologyTemplate.Reset();
+            std::vector<EcologyGpuInstance>().swap(ecologyCasters);
+            ecologyField = {};
+            for (auto& buffer : ecologyFieldBuffers) buffer.Reset();
+            ecologyFieldDirty = true;
             return;
         }
         if (!ecologyCull) createEcologyPipelines();
         ecologyCount = UINT(snapshot->instances.size());
         const UINT64 bytes = UINT64(ecologyCount) * sizeof(EcologyGpuInstance);
-        const auto write = [&](ComPtr<ID3D12Resource>& destination, const void* source, UINT64 size) {
-            ecologyBuffer(destination, size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-            void* mapped = nullptr;
-            const D3D12_RANGE noReads{0,0};
-            require(destination->Map(0, &noReads, &mapped), "Map ecology upload");
-            std::memcpy(mapped, source, std::size_t(size));
-            const D3D12_RANGE written{0, SIZE_T(size)};
-            destination->Unmap(0, &written);
-        };
-        write(ecologyStaging, snapshot->instances.data(), bytes);
+        writeEcologyUpload(ecologyStaging, snapshot->instances.data(), bytes);
+        ecologyCasters.clear();
+        std::copy_if(snapshot->instances.begin(), snapshot->instances.end(), std::back_inserter(ecologyCasters),
+                     ecologyDistanceCaster);
+        ecologyFieldDirty = true;
         ecologyBuffer(ecologyInput, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ecologyBuffer(ecologyVisible, UINT64(ecologyCount) * 3 * sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT,
+        ecologyBuffer(ecologyVisible, UINT64(ecologyCount) * (ecologyTiers + 1) * ecologyVisibleStride, D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         std::array<EcologyDrawCommand, ecologyCommandCount> commands{};
-        for (UINT tier = 0; tier < 3; ++tier) {
+        for (UINT tier = 0; tier <= ecologyTiers; ++tier) {
             UINT base = tier * ecologyCount;
             for (UINT kind = 0; kind < plantKinds; ++kind) {
-                const auto range = ecologyRanges[std::min(tier, 1u) * plantKinds + kind];
+                const UINT detail = tier < ecologyTiers ? tier : 1;
+                const auto range = ecologyRanges[detail * plantKinds + kind];
                 commands[tier * plantKinds + kind] = {base, tier, {range.count, 0, range.first, 0}};
                 base += snapshot->counts[kind];
             }
         }
-        write(ecologyTemplate, commands.data(), sizeof(commands));
+        writeEcologyUpload(ecologyTemplate, commands.data(), sizeof(commands));
         ecologyBuffer(ecologyArgs, sizeof(commands), D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ecologyUploadPending = true;
@@ -733,13 +770,40 @@ struct Dx12Renderer::Impl {
         transition(*list.Get(), ecologyVisible.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
+    void prepareEcologyShadow(const Camera& camera, Vec sun, FrameConstants& frame) {
+        if (!camera.settings.ecologyDistanceShadows || frame.shadow[0] < .5f || ecologyCasters.empty()) return;
+        if (ecologyFieldDirty || length(camera.eye - ecologyField.origin) > 36 ||
+            dot(sun, ecologyField.axes[2]) < .99999) {
+            ecologyField = makeEcologyShadowField(ecologyCasters, camera.eye, sun);
+            ecologyFieldDirty = false;
+            if (!ecologyField.proxies.empty()) {
+                writeEcologyUpload(ecologyFieldBuffers[0], ecologyField.proxies.data(),
+                                  UINT64(ecologyField.proxies.size()) * sizeof(EcologyShadowProxy));
+                writeEcologyUpload(ecologyFieldBuffers[1], ecologyField.bins.data(),
+                                  UINT64(ecologyField.bins.size()) * sizeof(EcologyShadowBin));
+                writeEcologyUpload(ecologyFieldBuffers[2], ecologyField.indices.data(),
+                                  UINT64(ecologyField.indices.size()) * sizeof(std::uint32_t));
+            }
+        }
+        if (ecologyField.proxies.empty()) return;
+        frame.ecologyField[0] = float(ecologyShadowBinsPerAxis);
+        frame.ecologyField[1] = float(ecologyShadowBinSize);
+        frame.ecologyField[2] = ecologyShadowNear;
+        frame.ecologyField[3] = ecologyShadowFar;
+        for (unsigned row=0;row<3;++row) {
+            for (int c=0;c<3;++c) frame.ecologyFieldRows[row][c] = float(ecologyField.axes[row][c]);
+            frame.ecologyFieldRows[row][3] = float(dot(camera.eye - ecologyField.origin,ecologyField.axes[row]));
+        }
+    }
+
     void drawEcology(bool shadowPass) {
         list->SetPipelineState(shadowPass ? ecologyShadow.Get() : ecologyDraw.Get());
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
         list->IASetVertexBuffers(0, 1, &ecologyGeometry.view);
-        list->ExecuteIndirect(ecologySignature.Get(), shadowPass ? plantKinds : 2 * plantKinds, ecologyArgs.Get(),
-                              shadowPass ? UINT64(2 * plantKinds) * sizeof(EcologyDrawCommand) : 0, nullptr, 0);
+        list->ExecuteIndirect(ecologySignature.Get(), shadowPass ? plantKinds : ecologyTiers * plantKinds, ecologyArgs.Get(),
+                              shadowPass ? UINT64(ecologyTiers * plantKinds) * sizeof(EcologyDrawCommand) : 0, nullptr, 0);
     }
 
     void wait() {
@@ -784,7 +848,7 @@ struct Dx12Renderer::Impl {
         void* pointer = nullptr;
         const D3D12_RANGE noReads{0, 0};
         require(result.resource->Map(0, &noReads, &pointer), "Map vertex buffer");
-        if constexpr (std::is_same_v<VertexType, GpuVertex>) {
+        if constexpr (std::is_same_v<VertexType, GpuVertex> || std::is_same_v<VertexType, EcologyVertex>) {
             std::memcpy(pointer, vertices.data(), SIZE_T(size));
         } else {
             auto* packed = static_cast<GpuVertex*>(pointer);
@@ -1094,11 +1158,18 @@ struct Dx12Renderer::Impl {
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
         const bool drawPlants = camera.terrain == TerrainPreset::Ecology && ecologyCount != 0;
-        if (drawPlants) {
+        if (camera.terrain == TerrainPreset::Ecology) {
             frame.ecology[0] = ecologyTime();
             frame.ecology[1] = ecologyFadeSeconds;
             frame.ecology[2] = float(ecologyCount);
             frame.ecology[3] = float(plantKinds);
+            frame.wind[0] = camera.foliageTime.value_or(frame.ecology[0]);
+            frame.wind[1] = validHistory ? lastEcologyTime : frame.wind[0];
+            frame.wind[2] = settings.ecologyWind ? 1.0f : 0.0f;
+            constexpr double tau = 6.283185307179586;
+            // Match the world-space frequency vectors in ecology_meadow.hlsli.
+            frame.meadowPhase[0] = float(std::remainder(dot(planetEye, {.1482,.0437,.1064}), tau));
+            frame.meadowPhase[1] = float(std::remainder(dot(planetEye, {-.04002,.0552,.0138}), tau));
         }
         const Vec sun = unit(camera.sunDirection);
         const auto ex = splitDouble(camera.eye.x), ey = splitDouble(camera.eye.y), ez = splitDouble(camera.eye.z);
@@ -1130,6 +1201,7 @@ struct Dx12Renderer::Impl {
         frame.shadow[0] = settings.shadowsEnabled && csm.enabled ? 1.0f : 0.0f;
         frame.shadow[1] = 1.0f / shadowResolution;
         frame.shadow[2] = float(settings.shadowNormalBias);
+        if (drawPlants) prepareEcologyShadow(camera, sun, frame);
         frame.render[0] = float(width); frame.render[1] = float(height);
         frame.render[2] = float(std::exp2(settings.exposureEV));
         frame.render[3] = float(settings.toneMapping);
@@ -1217,6 +1289,8 @@ struct Dx12Renderer::Impl {
         list->SetGraphicsRootSignature(root.Get());
         ID3D12DescriptorHeap* heaps[]{srv.Get()}; list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
+        for (unsigned i=0;i<3;++i) list->SetGraphicsRootShaderResourceView(10+i,
+            frame.ecologyField[0] > 0 ? ecologyFieldBuffers[i]->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRoot32BitConstant(1, 0, 0);
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
         list->SetGraphicsRootDescriptorTable(2, srv->GetGPUDescriptorHandleForHeapStart());
@@ -1418,6 +1492,7 @@ struct Dx12Renderer::Impl {
         require(presented, "Present frame");
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
+        lastEcologyTime = frame.wind[0];
         historyValid = settings.taaEnabled; ++temporalFrame;
         if (screenshot.resource) {
             void* bytes = nullptr; require(screenshot.resource->Map(0, nullptr, &bytes), "Read screenshot");
@@ -1430,11 +1505,13 @@ struct Dx12Renderer::Impl {
             void* data = nullptr;
             require(ecologyReadback->Map(0, &range, &data), "Read ecology draw counts");
             const auto* draws = static_cast<const EcologyDrawCommand*>(data);
-            ecologyReadStats = {ecologyCount, 0, 0, 0};
+            ecologyReadStats = {ecologyCount};
+            ecologyReadStats.distanceCasters = frame.ecologyField[0] > 0 ? ecologyField.proxies.size() : 0;
             for (unsigned i = 0; i < plantKinds; ++i) {
                 ecologyReadStats.nearInstances += draws[i].draw.InstanceCount;
-                ecologyReadStats.farInstances += draws[plantKinds + i].draw.InstanceCount;
-                ecologyReadStats.shadowInstances += draws[2 * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.middleInstances += draws[plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.farInstances += draws[2 * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.shadowInstances += draws[ecologyTiers * plantKinds + i].draw.InstanceCount;
             }
             ecologyReadback->Unmap(0, &noWrites);
         } else if (!capture.empty()) ecologyReadStats = {};
@@ -1492,12 +1569,18 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyShadow;
     ComPtr<ID3D12CommandSignature> ecologySignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
+    ComPtr<ID3D12Resource> ecologyAlbedo, ecologyPivots;
+    std::array<ComPtr<ID3D12Resource>,3> ecologyFieldBuffers;
+    std::vector<EcologyGpuInstance> ecologyCasters;
+    EcologyShadowField ecologyField;
+    bool ecologyFieldDirty{true};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC ecologyDrawDescription{}, ecologyShadowDescription{};
-    std::array<EcologyMeshRange, 2 * plantKinds> ecologyRanges{};
+    std::array<EcologyMeshRange, ecologyTiers * plantKinds> ecologyRanges{};
     Upload ecologyGeometry;
     UINT ecologyCount{};
     bool ecologyUploadPending{};
     EcologyDrawStats ecologyReadStats{};
+    float lastEcologyTime{};
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;

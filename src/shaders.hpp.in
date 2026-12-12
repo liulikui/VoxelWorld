@@ -33,6 +33,9 @@ R"voxelshader(
 @VOXEL_CLOUD_COMPOSITE_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_MEADOW_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_DEFERRED_SHADER@
 )voxelshader"
 R"voxelshader(

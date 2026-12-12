@@ -1,12 +1,11 @@
 // Included inside Dx12Renderer::Impl; resources follow the renderer's frame fence.
-void createTerrainMaterials() {
-    struct Source { unsigned width,height,depth;const std::vector<std::uint8_t>* bytes; };
-    auto uploadTexture=[&](ComPtr<ID3D12Resource>& destination,const std::vector<Source>& sources,
-                           unsigned width,unsigned height,unsigned depth,unsigned mipCount,bool volume,unsigned slot) {
-        auto desc=buffer(width);desc.Dimension=volume?D3D12_RESOURCE_DIMENSION_TEXTURE3D:D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Height=height;desc.DepthOrArraySize=UINT16(depth);desc.MipLevels=UINT16(mipCount);
+struct TextureUploadSource { unsigned width,height,depth;const std::vector<std::uint8_t>* bytes; };
+UINT64 uploadColorTexture(ComPtr<ID3D12Resource>& destination,const std::vector<TextureUploadSource>& sources,
+                       unsigned textureWidth,unsigned textureHeight,unsigned layers,unsigned mipCount,bool volume,unsigned slot) {
+        auto desc=buffer(textureWidth);desc.Dimension=volume?D3D12_RESOURCE_DIMENSION_TEXTURE3D:D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Height=textureHeight;desc.DepthOrArraySize=UINT16(layers);desc.MipLevels=UINT16(mipCount);
         desc.Format=pixelFormat;desc.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        terrainMaterialBytes+=device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
+        const auto allocation = device->GetResourceAllocationInfo(0,1,&desc).SizeInBytes;
         const auto properties=heap(D3D12_HEAP_TYPE_DEFAULT);
         require(device->CreateCommittedResource(&properties,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr,IID_PPV_ARGS(&destination)),"Create terrain material texture");
@@ -31,20 +30,26 @@ void createTerrainMaterials() {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};view.Format=pixelFormat;view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.ViewDimension=volume?D3D12_SRV_DIMENSION_TEXTURE3D:D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
         if(volume)view.Texture3D.MipLevels=mipCount;
-        else {view.Texture2DArray.MipLevels=mipCount;view.Texture2DArray.ArraySize=depth;}
+        else {view.Texture2DArray.MipLevels=mipCount;view.Texture2DArray.ArraySize=layers;}
         device->CreateShaderResourceView(destination.Get(),&view,shaderView(slot));
+        return allocation;
+}
+void createTerrainMaterials() {
+    const auto uploadTexture=[&](ComPtr<ID3D12Resource>& destination,const std::vector<TextureUploadSource>& sources,
+                                  unsigned width,unsigned height,unsigned depth,unsigned mipCount,bool volume,unsigned slot) {
+        terrainMaterialBytes += uploadColorTexture(destination,sources,width,height,depth,mipCount,volume,slot);
     };
     const auto legacy=makeTerrainMaterial(false),solid=makeTerrainMaterial(true);
     const auto library=makeSurfaceLibrary();
     for(unsigned channel=0;channel<2;++channel) {
-        std::vector<Source> array;
+        std::vector<TextureUploadSource> array;
         for(const auto& mip:legacy)array.push_back({mip.edge,mip.edge,1,channel?&mip.gradient:&mip.color});
         for(const auto& layer:library)for(const auto& mip:layer.mips)array.push_back({mip.edge,mip.edge,1,channel?&mip.gradient:&mip.color});
         uploadTexture(terrainMaterials[channel],array,legacy[0].edge,legacy[0].edge,surfaceLayerCount+1,unsigned(legacy.size()),false,18+channel);
         array.clear();for(const auto& mip:solid)array.push_back({mip.edge,mip.edge,mip.depth,channel?&mip.gradient:&mip.color});
         uploadTexture(terrainMaterials[2+channel],array,solid[0].edge,solid[0].edge,solid[0].depth,unsigned(solid.size()),true,20+channel);
     }
-    std::vector<Source> array;
+    std::vector<TextureUploadSource> array;
     for(const auto& layer:library)for(std::size_t level=0;level<layer.mips.size();++level)
         array.push_back({layer.mips[level].edge,layer.mips[level].edge,1,&layer.gaussian[level]});
     uploadTexture(surfaceGaussian,array,legacy[0].edge,legacy[0].edge,surfaceLayerCount,unsigned(legacy.size()),false,30);
