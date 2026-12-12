@@ -79,6 +79,7 @@ struct Options {
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     DagEncoding dagEncoding{DagEncoding::Svdag};
+    int sdfThreads{};
     RenderSettings render;
     std::filesystem::path captures;
     std::filesystem::path streamProfile;
@@ -226,6 +227,11 @@ Options readOptions() {
             const auto mode = next();
             if (mode != L"on" && mode != L"off") throw std::invalid_argument("--clipmap requires on or off");
             result.clipmap = mode == L"on";
+        }
+        else if (option == L"--sdf-threads") {
+            const auto threads = integer();
+            if (threads > std::numeric_limits<int>::max()) throw std::invalid_argument("--sdf-threads is out of range");
+            result.sdfThreads = static_cast<int>(threads);
         }
         else if (option == L"--dag-encoding") {
             const auto mode = next();
@@ -754,7 +760,7 @@ private:
         world_ = std::make_unique<World>(planet_, methods[method_], opts_.morton, opts_.voxelDensity,
             [this](const Chunks& live, const Chunks& staged, const std::vector<Key>& removed) {
                 prepareTerrainPages(live, staged, removed);
-            }, opts_.dagEncoding);
+            }, opts_.dagEncoding, opts_.sdfThreads);
         world_->setClipmapEnabled(opts_.clipmap);
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
@@ -1079,6 +1085,7 @@ private:
             streamMs_ = stats.updateMs;
             streamBuilt_ = stats.build.built;
         }
+        if (stats.sdfWorkerPeak) lastSdfWorkerPeak_ = stats.sdfWorkerPeak;
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             groundOnTerrain(invokers_[i], invokerGround_[i]);
         }
@@ -1981,7 +1988,8 @@ private:
         checkpoint("before_warmup", 0);
         bool verifiedCenters = false;
         std::ofstream loadReport(opts_.captures / "load-publications.csv");
-        loadReport << "phase,elapsed_ms,centers,full_ranges,built,removed,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,storage_cpu_ms,physics_ms,reused_triangles,moved_sources,pending_sources\n";
+        loadReport << "phase,elapsed_ms,centers,full_ranges,built,removed,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,storage_cpu_ms,"
+                      "physics_ms,reused_triangles,moved_sources,pending_sources,sdf_worker_peak\n";
         const auto waitForTerrain = [&](const char* phase, bool refresh = false) {
             const auto start = Clock::now();
             double lastReport = -1000;
@@ -2003,7 +2011,7 @@ private:
                         << published->build.built << ',' << published->build.removed << ',' << published->updateMs << ','
                         << published->selectMs << ',' << published->build.sampleMs << ',' << published->build.meshMs << ','
                         << published->build.storageMs << ',' << published->physicsLoadMs << ',' << published->build.reusedTriangles
-                        << ',' << published->movedSources << ',' << published->pendingSources << '\n';
+                        << ',' << published->movedSources << ',' << published->pendingSources << ',' << published->sdfWorkerPeak << '\n';
                     loadReport.flush();
                     checkpoint(phase, milliseconds(start));
                     if (!verifiedCenters && fineCount() == invokers_.size()) {
@@ -2037,11 +2045,12 @@ private:
         std::ofstream frames(opts_.captures / "stress-frames.csv");
         frames << "frame,simulation_s,frame_ms,tick_ms,simulation_ticks,moving,invokers,lod0_ready,requested_lod0,update_pending,"
                   "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,moved_sources,pending_sources,"
-                  "physics_ms,navigation_ms,publication_ms,draw_ms,gpu_ms,present_ms,fence_wait_ms\n";
+                  "physics_ms,navigation_ms,publication_ms,draw_ms,gpu_ms,present_ms,fence_wait_ms,sdf_worker_peak\n";
         std::vector<double> frameTimes, tickTimes, updateTimes;
         std::size_t minReady = invokers_.size(), publications = 0, built = 0;
         constexpr int targetTicks = 600;
         int ticks = 0, frame = 0;
+        int movingSdfWorkerPeak = 0;
         double accumulator = dt;
         renderer_->setFramePipelining(true);
         auto previous = Clock::now();
@@ -2063,6 +2072,7 @@ private:
             const auto published = world_->pollUpdate([&] { return stagePreparedTerrain(false); });
             if (published) {
                 applyTerrain(*published, false);
+                movingSdfWorkerPeak = std::max(movingSdfWorkerPeak, published->sdfWorkerPeak);
                 if (published->build.built || published->build.removed) {
                     ++publications; built += published->build.built; updateTimes.push_back(published->updateMs);
                 }
@@ -2087,7 +2097,8 @@ private:
                    << (published ? published->build.sampleMs : 0) << ',' << (published ? published->build.meshMs : 0)
                    << ',' << (published ? published->movedSources : 0) << ',' << (published ? published->pendingSources : 0)
                    << ',' << physicsMs << ',' << tickMs - physicsMs << ',' << publicationMs << ',' << drawMs
-                   << ',' << renderTiming.totalMs << ',' << renderTiming.presentMs << ',' << renderTiming.fenceWaitMs << '\n';
+                   << ',' << renderTiming.totalMs << ',' << renderTiming.presentMs << ',' << renderTiming.fenceWaitMs
+                   << ',' << (published ? published->sdfWorkerPeak : 0) << '\n';
             if (frame % 60 == 0) { frames.flush(); checkpoint("moving", milliseconds(steadyStart)); }
         }
         frames.close();
@@ -2120,9 +2131,12 @@ private:
         };
         PROCESS_MEMORY_COUNTERS_EX memory{};
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+        const auto sdf = world_->sdfThreadStatus();
         std::ofstream report(opts_.captures / "stress-validation.txt");
         report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
                << "\ndag_encoding=" << name(opts_.dagEncoding)
+               << "\nsdf_threads_requested=" << sdf.requested << "\nsdf_threads_limit=" << sdf.limit
+               << "\nsdf_threads_available=" << sdf.available << "\nsdf_worker_peak_published_while_moving=" << movingSdfWorkerPeak
                << "\nclipmap=" << world_->clipmapEnabled() << "\nlod0_only=" << opts_.invokerLod0Captures
                << "\ninvokers=" << invokers_.size() << "\nattached=0\nrequested_lod0=" << invokers_.size()
                << "\nlod0_cells_per_edge=" << lod0Cells_ << "\nvoxel_spacing_m=" << opts_.voxelDensity
@@ -2132,6 +2146,7 @@ private:
                << "\nwarmup_ms=" << warmupMs << "\nwarmup_lod0_ready=" << invokers_.size()
                << "\nwarmup_full_ranges=" << warmupFullRanges
                << "\nsteady_simulation_s=" << ticks * dt << "\nsteady_wall_ms=" << steadyMs
+               << "\nsteady_frames=" << frame << "\nsteady_fps=" << frame * 1000.0 / steadyMs
                << "\nsteady_ticks=" << ticks << "\nall_ticks_moving=" << expectedMoving
                << "\nmin_surface_displacement_m=" << minDistance << "\nmin_lod0_ready_while_moving=" << minReady
                << "\nready_before_drain=" << readyBeforeDrain << "\ndrain_ms=" << drainMs
@@ -2146,7 +2161,7 @@ private:
                << "\nprivate_commit_mib=" << memory.PrivateUsage / (1024.0 * 1024.0)
                << "\nclouds=" << opts_.render.cloudsEnabled << "\natmosphere=" << opts_.render.atmosphereEnabled
                << "\nshadows=" << opts_.render.shadowsEnabled << "\ntaa=" << opts_.render.taaEnabled
-               << "\nvsync=" << opts_.render.vsyncEnabled
+               << "\nvsync=" << opts_.render.vsyncEnabled << "\nwarp=" << renderer_->isWarp()
                << "\nscenarios=passed\n";
         return 0;
     }
@@ -2901,6 +2916,13 @@ private:
             overview << (progress->uploading ? L"Uploading " : L"Building ") << progress->elapsedMs << L" ms";
         else overview << L"Idle";
         if (streamMs_ > 0) overview << L" | Last " << streamMs_ << L" ms (" << streamBuilt_ << L" built)";
+        const auto sdf = world_->sdfThreadStatus();
+        overview << L" | SDF build threads " << sdf.active << L"/" << sdf.limit << L" active (";
+        if (sdf.requested) overview << L"requested " << sdf.requested;
+        else overview << L"auto";
+        overview << L", " << sdf.available << L" available";
+        if (lastSdfWorkerPeak_) overview << L", last peak " << lastSdfWorkerPeak_;
+        overview << L")";
         overview << L"\r\nGeometry " << triangles_ << L" triangles | " << shapes_.size() << L" bodies | "
                  << std::defaultfloat << std::setprecision(6)
                  << L"Voxel step " << world_->voxelDensity() << L" m | LOD0 " << world_->lod0Cells()
@@ -3264,6 +3286,7 @@ private:
     POINT mouse_{};
     double simulationTime_{}, streamMs_{}, fps_{};
     int streamBuilt_{};
+    int lastSdfWorkerPeak_{};
     double yaw_{0.13}, pitch_{0.16}, orbitDistance_{2.5 * planetRadius}, bearing_{0.42}, elevation_{0.90}, surfaceDistance_{defaultSurfaceDistance};
     double followDistance_{defaultFollowDistance};
 };

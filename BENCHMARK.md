@@ -138,6 +138,25 @@ $scene = @('--clipmap','off','--terrain','mars','--invokers','64','--voxel-densi
 Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-mars-dag-64-fps-overlap-maximized'))
 ```
 
+### 当前 SVDAG 和自动采样线程复测
+
+Windows x64 Release，Core i7-13700KF（24 个逻辑线程）、RTX 4070 Ti SUPER，原生 Direct3D 12，视口 1920×773，显示器 60 Hz。火星种子 42，关闭 Clipmap，采用 SVDAG 和 0.0625 m 间隔，LOD0 每边 128 单元（8 m）。开启云、大气、阴影和 TAA，使用近地固定视角。两轮都从 LOD0 和完整范围各 64/64 开始，让所有 Invoker 以 1.5 m/s 同时移动 600 个模拟步。
+
+| VSync | 平均帧率（FPS） | 帧时间 P50（ms） | 帧时间 P95（ms） | 移动中 SDF 构建并发峰值（线程） | 移动中最低实际 LOD0 覆盖（Invoker） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 开（默认） | 59.77 | 16.58 | 18.40 | 16 | 31/64 |
+| 关 | 133.64 | 6.95 | 10.27 | 16 | 31/64 |
+
+平均 FPS 按移动计时段的总帧数和墙钟时间计算。移动结束后，两轮都重新验证了 64/64 的 LOD0 网格、碰撞和完整范围。`--sdf-threads` 默认为自动，在这台机器上的构建并发上限为 16，包含发起构建的线程。`stress-validation.txt` 记录上限、并发峰值和平均 FPS，`stress-frames.csv` 记录逐帧耗时以及该帧发布批次的并发峰值。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+$scene = @('--terrain','mars','--seed','42','--invokers','64','--voxel-density','0.0625','--lod0-range','128','--clipmap','off','--dag-encoding','svdag')
+foreach ($mode in 'vsync','no-vsync') {
+    Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @("--$mode",'--capture-invoker-stress',"results-mars64-sdf-threads-$mode"))
+}
+```
+
 ## 火星 64 个 Invoker 的 SVDAG 与 SSVDAG 对照
 
 原 HashDAG 在块内合并内容相同的 SDF 采样节点，在世界索引中合并子引用相同的分支，采用 SVDAG 式去重。新增的 SSVDAG 在这两层比较 X、Y、Z 的 8 种镜像组合，将等价节点合并到同一个代表。遍历沿子引用累积镜像标志，用原世界坐标求值延迟采样。节点引用固定为 32 位，镜像占用其中 3 位。世界索引的叶保留具体块的字段绑定。默认编码仍为 SVDAG，可用 `--dag-encoding ssvdag` 切换。[块内编码](src/storage.cpp) · [世界索引](src/terrain_dag.cpp) · [SSVDAG 论文](https://jcgt.org/published/0006/02/01/)

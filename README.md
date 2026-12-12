@@ -327,6 +327,17 @@ python scripts/validate-material-captures.py results-materials
 
 CLI 的 `settings.txt` 保存采样间隔、range 单元数、名义边长与半边长；OBJ 写入 `finest_spacing_m` 和 `lod0_cells_per_edge` 元数据。浏览器预览按实际米数显示，新打包脚本同时兼容旧版 50 米基准的 OBJ。
 
+### SDF 采样线程
+
+原生查看器和命令行都接受 `--sdf-threads N`。省略或填 `0` 时，使用 oneTBB 可用逻辑线程数的 75%（向下取整，范围 1–16）。显式设置正整数时，上限为 oneTBB 可用逻辑线程数。C++ 调用方可以通过 `World` 构造函数的最后一个参数传入相同设置。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain mars --clipmap off --invokers 64 --voxel-density 0.0625 --sdf-threads 8
+.\build-windows-native\Release\voxel_world.exe --terrain mars --resident-dag-moves 1 --sdf-threads 8
+```
+
+Overview 的 `SDF build threads` 显示实时活跃数量、有效上限、自动或手动设置、可用逻辑线程数以及最近一次已发布构建的并发峰值。该上限包含发起构建的线程，覆盖同一块任务内的 SDF 采样、字段存储、网格与碰撞数据准备。
+
 ### LOD 范围
 
 点击 `LOD ranges...`，填写 **LOD0 cells / edge**。默认 **128**，有效值为 32 至 4,194,304 的整数 2 的幂。这个值表示每条边的单元数，既不是米数，也不是半径。最小值对应一个 32³ 的存储块。

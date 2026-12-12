@@ -15,7 +15,12 @@ struct WorldStats {
     double retireMs{}, buildMs{}, prepareMs{}, dagIndexMs{};
     std::size_t windowVisits{}, changedOwners{}, stagingBytes{};
     std::size_t movedSources{}, pendingSources{};
+    int sdfWorkerPeak{};
     bool windowsChanged{};
+};
+
+struct SdfThreadStatus {
+    int requested{}, limit{}, available{}, active{};
 };
 
 struct ClipmapForecast {
@@ -79,7 +84,8 @@ class World {
 public:
     using TerrainPreparation = std::function<void(const Chunks& live, const Chunks& staged, const std::vector<Key>& removed)>;
     World(const Planet& planet, Method method, bool morton, double density = 1, TerrainPreparation prepareTerrain = {},
-          DagEncoding dagEncoding = DagEncoding::Svdag);
+          DagEncoding dagEncoding = DagEncoding::Svdag, int sdfThreads = 0);
+    SdfThreadStatus sdfThreadStatus() const;
     void setClipmapEnabled(bool enabled) { clipmapEnabled_ = enabled; }
     bool clipmapEnabled() const { return publishedClipmapEnabled_; }
     void setVoxelDensity(double density) { densityShift_ = voxelDensityShift(density); }
@@ -165,6 +171,8 @@ private:
     std::vector<Physics::Terrain> retiredColliders_;
     Clock::time_point updateStart_;
     std::atomic<bool> updateHasWork_{};
+    const SdfThreadStatus sdfThreads_;
+    std::atomic<int> activeSdfWorkers_{};
     std::optional<Batch> ready_;
     std::future<Batch> building_;
 };

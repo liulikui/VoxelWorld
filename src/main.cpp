@@ -34,6 +34,7 @@ struct Options {
     std::uint32_t lod0Cells{defaultLod0Cells};
     TerrainPreset terrain{TerrainPreset::Classic};
     DagEncoding dagEncoding{DagEncoding::Svdag};
+    int sdfThreads{};
     int residentDagMoves{};
     bool morton{}, global{}, obj{}, selfTest{}, selfTestGlobal{}, help{}, capsuleStress{};
     std::optional<bool> clipmap;
@@ -51,6 +52,7 @@ void help() {
               << "  [--compare-casts] (Mesh BVH and Grid + Clipmap vs adaptive HashDAG on the same inputs)\n"
               << "  [--resident-casts] (freeze viewer spawn points and measure casts after full LOD publication)\n"
               << "  [--dag-encoding svdag|ssvdag|scomdag] (HashDAG encoding, SCom uses bounded SDF quantization)\n"
+              << "  [--sdf-threads N] (parallel terrain build limit, 0 = auto)\n"
               << "  [--resident-dag-moves N] (measure N deterministic cruise updates after a fully resident DAG snapshot)\n"
               << "  [--resident-dag-casts] (time --queries per cast type after each published move)\n"
               << "  [--cast-span M] (near-cast workload scale in meters; defaults to the LOD0 side)\n"
@@ -110,6 +112,7 @@ Options options(int argc, char** argv) {
         else if (arg == "--resident-casts") { opts.residentCasts = true; opts.global = true; }
         else if (arg == "--resident-dag-moves") opts.residentDagMoves = bounded(1, 100);
         else if (arg == "--resident-dag-casts") opts.residentDagCasts = true;
+        else if (arg == "--sdf-threads") opts.sdfThreads = bounded(0, std::numeric_limits<int>::max());
         else if (arg == "--dag-encoding") {
             const auto mode = next();
             if (mode == "ssvdag") opts.dagEncoding = DagEncoding::Ssvdag;
@@ -330,7 +333,7 @@ Vec replayCamera(Vec target, int frame) {
 
 void runResidentDagMoves(const Options& opts) {
     const Planet planet(opts.seed, opts.terrain);
-    World world(planet, Method::Dag, opts.morton, opts.voxelDensity, {}, opts.dagEncoding);
+    World world(planet, Method::Dag, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
     world.setClipmapEnabled(false);
     world.setLod0Cells(opts.lod0Cells);
     std::vector<Vec> invokers(opts.invokers);
@@ -344,6 +347,9 @@ void runResidentDagMoves(const Options& opts) {
     const Vec camera = replayCamera(invokers.front(), 0);
     constexpr double moveSeconds = 4;
     const double castSpan = opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity);
+    const auto sdf = world.sdfThreadStatus();
+    std::cout << "SDF build threads: limit=" << sdf.limit << ", requested=" << sdf.requested
+              << " (0 = auto), available=" << sdf.available << std::endl;
     std::ofstream casts;
     if (opts.residentDagCasts) {
         casts = createFile(opts.output / "resident-dag-casts.csv");
@@ -352,7 +358,8 @@ void runResidentDagMoves(const Options& opts) {
     auto out = createFile(opts.output / "resident-dag-moves.csv");
     out << "encoding,move,simulated_s,update_ms,select_ms,sample_cpu_ms,storage_cpu_ms,mesh_cpu_ms,dag_index_ms,"
            "physics_ms,built,removed,lod0_ready,full_ranges,chunks,layout_hash,triangles,terrain_bytes,voxel_bytes,"
-           "sample_dag_bytes,world_dag_bytes,world_dag_branches,mesh_bytes,physics_bytes,metadata_bytes,staged_bytes,relative_tiles\n";
+           "sample_dag_bytes,world_dag_bytes,world_dag_branches,mesh_bytes,physics_bytes,metadata_bytes,staged_bytes,relative_tiles,"
+           "sdf_threads_limit,sdf_worker_peak\n";
     out << std::fixed << std::setprecision(6);
     for (int move = 0; move <= opts.residentDagMoves; ++move) {
         if (move) for (std::size_t i = 0; i < invokers.size(); ++i) {
@@ -387,7 +394,7 @@ void runResidentDagMoves(const Options& opts) {
             << ',' << invokers.size() << ',' << ranges << ',' << world.chunks.size() << ',' << hash << ',' << triangles
             << ',' << memory.total() << ',' << memory.fields << ',' << dag->fieldBytes() << ',' << dag->indexBytes()
             << ',' << dag->branchCount() << ',' << memory.meshes << ',' << memory.physics << ',' << memory.metadata
-            << ',' << stats.stagingBytes << ',' << dag->relativeTileCount() << std::endl;
+            << ',' << stats.stagingBytes << ',' << dag->relativeTileCount() << ',' << sdf.limit << ',' << stats.sdfWorkerPeak << std::endl;
         std::cout << name(opts.dagEncoding) << " move=" << move << " LOD0/full=" << ranges << '/' << ranges
                   << " update_ms=" << stats.updateMs << std::endl;
         if (casts.is_open()) {
@@ -431,7 +438,7 @@ struct QueryResults {
 QueryResults run(const Options& opts, Method method, std::ostream& frames, std::ostream& summary, std::ostream& streaming,
                  const QueryResults* meshReference, const QueryResults* fieldReference, std::ostream* capsuleReport) {
     Planet planet(opts.seed, opts.terrain);
-    World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding);
+    World world(planet, method, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
     const bool clipmap = opts.compareTerrain ? method != Method::Dag : opts.clipmap.value_or(true);
     world.setClipmapEnabled(clipmap);
     world.setLod0Cells(opts.lod0Cells);
@@ -1612,6 +1619,7 @@ int main(int argc, char** argv) {
                  << "planet_radius_m=" << planetRadius << '\n'
                  << "terrain=" << name(opts.terrain) << '\n'
                  << "dag_encoding=" << name(opts.dagEncoding) << '\n'
+                 << "sdf_threads_requested=" << opts.sdfThreads << '\n'
                  << "resident_dag_moves=" << opts.residentDagMoves << '\n'
                  << "resident_dag_casts=" << opts.residentDagCasts << '\n'
                  << "seed=" << opts.seed << '\n'

@@ -15,6 +15,23 @@ constexpr int radii[] = {1, 2, 3, 4};
 double anchorMargin(int densityShift) { return 0.125 * gridChunkSize(densityShift); }
 constexpr std::size_t mapNodeOverhead = 4 * sizeof(void*);
 
+SdfThreadStatus resolveSdfThreads(int requested) {
+    if (requested < 0) throw std::invalid_argument("SDF thread count must be nonnegative");
+    const int available = std::max(1, tbb::info::default_concurrency());
+    const int limit = requested ? std::min(requested, available) : std::clamp(available * 3 / 4, 1, 16);
+    return {requested, limit, available};
+}
+
+struct SdfBuildActivity {
+    explicit SdfBuildActivity(std::atomic<int>& active, std::atomic<int>& peak) : active_(active) {
+        const int count = active_.fetch_add(1, std::memory_order_relaxed) + 1;
+        int high = peak.load(std::memory_order_relaxed);
+        while (high < count && !peak.compare_exchange_weak(high, count, std::memory_order_relaxed)) {}
+    }
+    ~SdfBuildActivity() { active_.fetch_sub(1, std::memory_order_relaxed); }
+    std::atomic<int>& active_;
+};
+
 struct KeyBox { Key lo, hi; }; // Half-open in chunk coordinates.
 
 double lodAnchorStep(double radius, int lod, int densityShift) {
@@ -331,10 +348,16 @@ std::size_t Clipmap::bytes() const {
 }
 
 World::World(const Planet& planet, Method method, bool morton, double density, TerrainPreparation prepareTerrain,
-             DagEncoding dagEncoding)
+             DagEncoding dagEncoding, int sdfThreads)
     : physics(method, chunks), planet_(planet), method_(method), dagEncoding_(dagEncoding), morton_(morton),
       densityShift_(voxelDensityShift(density)), publishedDensityShift_(densityShift_),
-      prepareTerrain_(std::move(prepareTerrain)) {}
+      prepareTerrain_(std::move(prepareTerrain)), sdfThreads_(resolveSdfThreads(sdfThreads)) {}
+
+SdfThreadStatus World::sdfThreadStatus() const {
+    auto status = sdfThreads_;
+    status.active = activeSdfWorkers_.load(std::memory_order_relaxed);
+    return status;
+}
 
 void World::setLod0Cells(std::uint32_t cells) {
     if (!validLod0Cells(cells)) throw std::invalid_argument("LOD0 range must be a power-of-two cell count, at least 32");
@@ -631,10 +654,11 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
     const auto samplingEpoch = newTerrainSamplingEpoch();
     const Method previousMethod = publishedClipmapEnabled_ ? method_ : Method::Dag;
     const auto* previousDag = adaptive && batch.densityShift == publishedDensityShift_ ? dag_.get() : nullptr;
-    const int workers = std::clamp(tbb::info::default_concurrency() * 3 / 4, 1, 16);
-    tbb::task_arena arena(workers);
+    std::atomic<int> workerPeak{};
+    tbb::task_arena arena(sdfThreads_.limit);
     arena.execute([&] {
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, built.size(), 4), [&](const auto& range) {
+            const SdfBuildActivity activity(activeSdfWorkers_, workerPeak);
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
@@ -646,6 +670,7 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
             }
         });
     });
+    batch.stats.sdfWorkerPeak = workerPeak.load(std::memory_order_relaxed);
     for (auto& item : built) {
         auto& chunk = item.chunk;
         batch.stats.build.sampleMs += item.stats.sampleMs;
