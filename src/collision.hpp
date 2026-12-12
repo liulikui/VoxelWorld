@@ -23,6 +23,7 @@ struct Hit {
     double fraction{1};
     Vec position{}, normal{};
     bool initial{};
+    std::uint64_t instance{}; // Zero identifies terrain.
 };
 
 struct BodyPose {
@@ -32,11 +33,13 @@ struct BodyPose {
 
 using Chunks = std::map<Key, std::unique_ptr<Chunk>>;
 class TerrainDag;
+class ModelSnapshot;
 Hit triangleRay(const Triangle& triangle, Vec from, Vec to);
 Hit meshRay(const Chunks& chunks, Vec from, Vec to, Triangle* support = nullptr, Key* owner = nullptr,
             const TerrainDag* dag = nullptr);
 Hit fieldRay(const Chunks& chunks, Vec from, Vec to, const TerrainDag* dag = nullptr);
 Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const TerrainDag* dag = nullptr);
+Hit modelFieldCast(const std::vector<Chunk>& chunks, const Shape* shape, Vec from, Vec to, double tolerance);
 
 class Physics {
 public:
@@ -57,11 +60,15 @@ public:
     void step(double dt, bool radialGravity, Vec gravity = {0, 0, -9.81});
     Hit ray(Vec from, Vec to) const;
     Hit sweep(const Shape& shape, Vec from, Vec to) const;
+    Hit terrainRay(Vec from, Vec to) const;
     std::size_t terrainBytes() const;
     std::size_t meshAabbBytes() const;
 private:
     friend class World;
     void setTerrainSource(Method method, const TerrainDag* dag);
+    Hit terrainSweep(const Shape& shape, Vec from, Vec to) const;
+    void setModels(const ModelSnapshot* models) { models_ = models; }
+    const ModelSnapshot* models_{};
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

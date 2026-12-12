@@ -373,6 +373,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         // at publication and free them before the next background build.
         retiredColliders_.clear();
         retiredChunks_.clear();
+        retiredModels_.reset();
         const double retireMs = milliseconds(retirement);
         Batch batch{};
         batch.start = start;
@@ -433,6 +434,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             if (sameSettings && dagSources_ == nextSources) {
                 const auto preparation = Clock::now();
                 batch.stats.selectMs = milliseconds(batch.start);
+                prepareModels(batch, nullptr);
                 if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
                 batch.stats.prepareMs = milliseconds(preparation);
                 return batch;
@@ -453,6 +455,7 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
         }
         const auto preparation = Clock::now();
+        prepareModels(batch, layout);
         if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
         batch.stats.prepareMs = milliseconds(preparation);
         if (!clipmapEnabled) {
@@ -688,6 +691,46 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
     }
 }
 
+void World::setModelInstances(ModelInstances instances) {
+    std::set<InstanceId> ids;
+    for (const auto& instance : instances) {
+        if (!instance.id || !ids.insert(instance.id).second || !instance.asset || !instance.transform.valid())
+            throw std::invalid_argument("Invalid model instance");
+    }
+    std::atomic_store(&desiredModels_, std::make_shared<const ModelInstances>(std::move(instances)));
+}
+
+bool World::modelsPending() const {
+    const auto desired = std::atomic_load(&desiredModels_);
+    return desired && (!models_ || desired != models_->source());
+}
+
+void World::prepareModels(Batch& batch, const Layout* layout) {
+    const auto desired = std::atomic_load(&desiredModels_);
+    if (!desired || (models_ && models_->source() == desired && batch.staged.empty() && batch.remove.empty())) return;
+    if (desired->empty() && models_ && models_->source() == desired) return;
+    const auto start = Clock::now();
+    updateHasWork_.store(true, std::memory_order_relaxed);
+    const auto terrainSpacing = [&](Box box) -> std::optional<double> {
+        double best = std::numeric_limits<double>::infinity();
+        if (layout) {
+            for (const auto key : intersectingLeaves(*layout, box)) {
+                const auto staged = batch.staged.find(key);
+                if (staged != batch.staged.end()) best = std::min(best, staged->second->spacing);
+                else if (const auto live = chunks.find(key); live != chunks.end()) best = std::min(best, live->second->spacing);
+            }
+        } else if (dag_) {
+            const auto center = box.center();
+            dag_->trace(center, center, box.hi - center, [&](Key key, const Storage&) {
+                best = std::min(best, chunks.at(key)->spacing);
+            });
+        }
+        return std::isfinite(best) ? std::optional<double>(best) : std::nullopt;
+    };
+    batch.models = std::make_unique<ModelSnapshot>(desired, terrainSpacing);
+    batch.stats.modelPrepareMs = milliseconds(start);
+}
+
 WorldStats World::publish(Batch batch) {
     const auto activation = Clock::now();
     if (!batch.remove.empty() || !batch.staged.empty()) ++terrainRevision_;
@@ -723,6 +766,11 @@ WorldStats World::publish(Batch batch) {
         publishedWindows_ = std::vector<ClipmapWindow>{};
     }
     physics.setTerrainSource(batch.method, dag_.get());
+    if (batch.models) {
+        retiredModels_ = std::move(models_);
+        models_ = std::move(batch.models);
+        physics.setModels(models_.get());
+    }
     batch.stats.updateMs = milliseconds(batch.start);
     // Admission and outer promotion have their own budgets. Their one-time
     // construction must not be charged to the already-resident movers.
@@ -781,6 +829,45 @@ std::optional<WorldStats> World::pollUpdate(const std::function<bool()>& uploadR
 bool World::hasFinestLod(Vec point) const {
     const auto found = chunks.find(keyAt(point, publishedDensityShift_));
     return found != chunks.end() && found->second->lod == 0;
+}
+
+std::optional<double> World::terrainSpacingAt(Vec point) const {
+    const auto base = keyAt(point, publishedDensityShift_);
+    for (int level = 0; level <= gridRootLevel(publishedDensityShift_); ++level) {
+        const int stride = 1 << level;
+        const auto lower = [stride](int x) { return int(std::floor(double(x) / stride)) * stride; };
+        const auto found = chunks.find({lower(base.x), lower(base.y), lower(base.z), level, publishedDensityShift_});
+        if (found != chunks.end()) return found->second->spacing;
+    }
+    return std::nullopt;
+}
+
+std::uint64_t World::collisionRevision(Box box) const {
+    std::uint64_t result = 0xcbf29ce484222325ULL;
+    const auto add = [&](std::uint64_t value) { result = (result ^ value) * 0x100000001b3ULL; };
+    const auto chunk = [&](const Chunk& value) {
+        for (const auto word : {value.key.x, value.key.y, value.key.z, value.key.level, value.key.densityShift})
+            add(std::uint32_t(word));
+        add(value.revision);
+    };
+    const auto overlaps = [&](Box other) {
+        for (int axis = 0; axis < 3; ++axis) if (box.lo[axis] > other.hi[axis] || other.lo[axis] > box.hi[axis]) return false;
+        return true;
+    };
+    if (dag_) {
+        const Vec center = box.center();
+        dag_->trace(center, center, box.hi - center, [&](Key key, const Storage&) { chunk(*chunks.at(key)); });
+    } else for (const auto& entry : chunks) if (overlaps(entry.second->box)) chunk(*entry.second);
+    if (models_) for (const auto& model : models_->instances()) if (overlaps(model.bounds)) {
+        add(model.instance.id);
+        add(reinterpret_cast<std::uintptr_t>(model.instance.asset.get()));
+        add(model.voxels ? std::hash<double>{}(model.voxels->spacing) : 0);
+        const auto& pose = model.instance.transform;
+        add(std::hash<double>{}(pose.scale));
+        for (const Vec v : {pose.position, pose.axes[0], pose.axes[1], pose.axes[2]})
+            for (int axis = 0; axis < 3; ++axis) add(std::hash<double>{}(v[axis]));
+    }
+    return result;
 }
 
 std::array<int, lodCount> World::lodCounts() const {

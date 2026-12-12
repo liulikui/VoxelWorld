@@ -1,6 +1,7 @@
 #pragma once
 
 #include "terrain_dag.hpp"
+#include "voxel_models.hpp"
 
 #include <atomic>
 #include <functional>
@@ -13,6 +14,7 @@ struct WorldStats {
     BuildStats build;
     double selectMs{}, updateMs{}, physicsLoadMs{};
     double retireMs{}, buildMs{}, prepareMs{}, dagIndexMs{};
+    double modelPrepareMs{};
     std::size_t windowVisits{}, changedOwners{}, stagingBytes{};
     std::size_t movedSources{}, pendingSources{};
     int sdfWorkerPeak{};
@@ -106,6 +108,11 @@ public:
     std::size_t meshBytes() const;
     const std::vector<ClipmapWindow>& clipmapWindows() const { return publishedWindows_; }
     const TerrainDag* terrainDag() const { return dag_.get(); }
+    void setModelInstances(ModelInstances instances);
+    const ModelSnapshot* models() const { return models_.get(); }
+    bool modelsPending() const;
+    std::uint64_t collisionRevision(Box box) const;
+    std::optional<double> terrainSpacingAt(Vec point) const;
 
     Chunks chunks;
     Physics physics;
@@ -129,6 +136,7 @@ private:
         std::vector<Key> build, remove;
         Chunks staged;
         std::unique_ptr<TerrainDag> dag;
+        std::unique_ptr<ModelSnapshot> models;
         std::map<Key, Physics::Terrain> colliders;
         StreamingState streaming;
     };
@@ -142,6 +150,7 @@ private:
     void budgetDagMoves(Batch& batch, std::vector<LodSource>& desired, const std::vector<Vec>& positions,
                         double radius, std::size_t invokerCount, bool sameSettings) const;
     void build(Batch& batch, const Layout& layout, const AdaptiveLayout* adaptive);
+    void prepareModels(Batch& batch, const Layout* layout);
     WorldStats publish(Batch batch);
     const Planet& planet_;
     Method method_;
@@ -165,6 +174,9 @@ private:
     std::vector<LodSource> dagSources_;
     bool dagRolling_{};
     std::unique_ptr<TerrainDag> dag_;
+    std::shared_ptr<const ModelInstances> desiredModels_;
+    std::unique_ptr<ModelSnapshot> models_;
+    std::unique_ptr<ModelSnapshot> retiredModels_;
     std::vector<ClipmapWindow> publishedWindows_;
     TerrainPreparation prepareTerrain_;
     Chunks retiredChunks_;

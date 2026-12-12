@@ -157,6 +157,43 @@ foreach ($mode in 'vsync','no-vsync') {
 }
 ```
 
+## 火星 64 个模型实例、流式和 Cast 对照
+
+Windows x64 Release，Core i7-13700KF、RTX 4070 Ti SUPER，原生 Direct3D 12，视口 1920×773，60 Hz VSync，默认云、大气、阴影和 TAA。火星种子 42，关闭 Clipmap，SVDAG，0.0625 m、LOD0 每边 128 单元。模型组在每个 Invoker 起点附近放一座相同的桥，64 个实例共享资产 LOD。三轮均等到 LOD0 和完整范围双 64/64，再让 64 个 Invoker 同时以 1.5 m/s 移动 600 个模拟步。移动中实际 LOD0 覆盖最低为 31/64，收尾均恢复双 64/64。
+
+| 指标 | 纯地形 | 64 个桥，逐帧上传 | 64 个桥，GPU 常驻页 |
+| --- | ---: | ---: | ---: |
+| 平均帧率（FPS） | 59.56 | 44.29 | 59.42 |
+| 帧时间 P95（ms） | 18.35 | 31.33 | 18.52 |
+| 绘制调用 P95（ms） | 13.83 | 26.46 | 14.05 |
+| GPU 帧时间 P95（ms） | 11.82 | 14.32 | 12.73 |
+| 有变更 LOD 更新 P95（ms） | 2884.1 | 2942.6 | 2934.2 |
+| 模型准备 P95（ms） | 0.00 | 3.11 | 2.62 |
+| 收尾时的模型 CPU LOD 数据（MiB） | 0.00 | 1.61 | 1.61 |
+| 收尾时的进程工作集（MiB） | 14195.7 | 14205.5 | 14206.0 |
+| 收尾时的 GPU 进程内存（MiB） | 879.6 | 879.6 | 885.2 |
+
+首轮把模型顶点当成动态物体，每帧做世界变换、上传顶点和处理上一帧位置。最终实现将模型网格放进实例对应的 DX12 常驻顶点页。入驻、LOD、变换和选中状态变化时上传，摄像机与阴影级联分别裁剪，上传堆在 fence 完成后释放。模型 CPU LOD 内存含去重后的体素字段、砖块索引和网格。每轮各采到 4 个有变更的地形批次，纯地形与最终实现均重建 41,169 个地形块。模型准备 P95 取移动时已发布批次，包含选档和构建世界模型索引。[模型页更新](src/viewer.cpp) · [DX12 常驻页](src/dx12_renderer.cpp)
+
+收尾后，沿各实例上方指向地面的同一组轨迹分别执行四类 Cast，每类 768 次。纯地形组命中地面，模型组命中桥面。最终实现四类各有 768 次命中返回预期实例 ID，未出现 `Unresolved`。
+
+| 查询 | 纯地形 P50 / P95（µs） | 64 个桥，GPU 常驻页 P50 / P95（µs） |
+| --- | ---: | ---: |
+| RayCast | 6.6 / 10.8 | 6.8 / 9.3 |
+| 球体 ShapeCast | 17.9 / 22.3 | 20.3 / 28.5 |
+| 胶囊 ShapeCast | 17.8 / 21.7 | 20.7 / 29.2 |
+| 盒体 ShapeCast | 18.0 / 21.6 | 21.1 / 30.7 |
+
+本地逐帧结果在 `results-mars64-voxel-models-baseline`、`results-mars64-voxel-models-models` 与 `results-mars64-voxel-models-gpu-pages`，Cast 分位数和计数在各目录的 `model-stress-casts.csv`。下面命令复现纯地形和当前 GPU 常驻页两组。
+
+```powershell
+$viewer = '.\build-windows-native\Release\VoxelWorldViewer.exe'
+$scene = @('--terrain','mars','--seed','42','--invokers','64','--voxel-density','0.0625','--lod0-range','128','--clipmap','off','--dag-encoding','svdag','--vsync','--stress-model','examples/voxel-models/bridge.obj')
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-model-baseline','--stress-model-baseline'))
+Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--capture-invoker-stress','results-model-gpu-pages'))
+```
+
+
 ## 火星 64 个 Invoker 的 SVDAG 与 SSVDAG 对照
 
 原 HashDAG 在块内合并内容相同的 SDF 采样节点，在世界索引中合并子引用相同的分支，采用 SVDAG 式去重。新增的 SSVDAG 在这两层比较 X、Y、Z 的 8 种镜像组合，将等价节点合并到同一个代表。遍历沿子引用累积镜像标志，用原世界坐标求值延迟采样。节点引用固定为 32 位，镜像占用其中 3 位。世界索引的叶保留具体块的字段绑定。默认编码仍为 SVDAG，可用 `--dag-encoding ssvdag` 切换。[块内编码](src/storage.cpp) · [世界索引](src/terrain_dag.cpp) · [SSVDAG 论文](https://jcgt.org/published/0006/02/01/)

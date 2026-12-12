@@ -7,7 +7,9 @@
 #include "invoker_navigation.hpp"
 #include "invoker_settings_dialog.hpp"
 #include "terrain_visibility.hpp"
+#include "voxel_navigation.hpp"
 
+#include <commdlg.h>
 #include <shellapi.h>
 #include <psapi.h>
 #include <windowsx.h>
@@ -83,6 +85,10 @@ struct Options {
     RenderSettings render;
     std::filesystem::path captures;
     std::filesystem::path streamProfile;
+    std::filesystem::path modelScene;
+    std::filesystem::path stressModel;
+    bool stressModelBaseline{};
+    double modelSpacing{0.0625}, modelCoarsestSpacing{0.25};
 };
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
@@ -241,6 +247,11 @@ Options readOptions() {
         }
         else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
+        else if (option == L"--model-scene") result.modelScene = next();
+        else if (option == L"--model-spacing") result.modelSpacing = parseVoxelDensity(next());
+        else if (option == L"--model-coarsest-spacing") result.modelCoarsestSpacing = parseVoxelDensity(next());
+        else if (option == L"--stress-model") result.stressModel = next();
+        else if (option == L"--stress-model-baseline") result.stressModelBaseline = true;
         else if (option == L"--voxel-density" || option == L"--density") result.voxelDensity = parseVoxelDensity(next());
         else if (option == L"--lod0-range") result.lod0Cells = parseLod0Cells(next());
         else if (option == L"--seed") result.seed = integer();
@@ -300,6 +311,9 @@ Options readOptions() {
         if (!renderOverrides[field]) result.render.*terrainRenderFields[field] = defaults.*terrainRenderFields[field];
     if (!validInvokerSettings(result.invoker)) throw std::invalid_argument("Invalid Invoker settings");
     if(result.render.surfaceLodEnd<=result.render.surfaceLodStart)throw std::invalid_argument("Surface LOD fade end must be greater than start");
+    if ((!result.stressModel.empty() || result.stressModelBaseline) &&
+        (!result.invokerStressCaptures || result.invokerContractCaptures || result.stressModel.empty() || !result.modelScene.empty()))
+        throw std::invalid_argument("Model stress requires --capture-invoker-stress and --stress-model OBJ");
     if (result.clipmapCaptures) {
         if (!result.clipmap && !result.invokerStressCaptures)
             throw std::invalid_argument("Clipmap-specific captures require --clipmap on");
@@ -396,7 +410,13 @@ Vec moveOnPlanet(const Planet& planet, Vec position, Vec tangent, double meters)
 class App {
 public:
     explicit App(Options options) : opts_(std::move(options)), planet_(opts_.seed, opts_.terrain), method_(opts_.method),
-                                    lod0Cells_(opts_.lod0Cells) {}
+                                    lod0Cells_(opts_.lod0Cells) {
+        if (opts_.modelSpacing > opts_.modelCoarsestSpacing) throw std::invalid_argument("Invalid model voxel LOD range");
+        if (!opts_.modelScene.empty() && std::filesystem::exists(opts_.modelScene)) {
+            modelInstances_ = loadModelScene(opts_.modelScene);
+            for (const auto& instance : modelInstances_) nextModelId_ = std::max(nextModelId_, instance.id + 1);
+        }
+    }
     ~App() {
         world_.reset();
         renderer_.reset();
@@ -517,7 +537,8 @@ public:
             const auto frameStart = Clock::now();
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_QUIT) return int(message.wParam);
-                if (message.message == WM_KEYDOWN && !comboOwnsKeyboard(message.hwnd) &&
+                if ((message.message == WM_KEYDOWN || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10)) &&
+                    !comboOwnsKeyboard(message.hwnd) &&
                     key(message.wParam, (message.lParam & (1L << 30)) == 0)) continue;
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -618,6 +639,11 @@ private:
         bool resident{};
     };
     struct ToolbarCombo { HWND label{}, field{}; int labelWidth{}, fieldWidth{}; };
+    struct ModelRenderPage {
+        std::weak_ptr<const ModelVoxelLod> voxels;
+        ModelTransform transform;
+        bool selected{};
+    };
 
     HWND combo(int command) const { return combos_[command - Density].field; }
 
@@ -764,6 +790,7 @@ private:
         world_->setClipmapEnabled(opts_.clipmap);
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
+        if (!modelInstances_.empty()) world_->setModelInstances(modelInstances_);
         updateTerrain(true);
         for (int i = 0; i < opts_.invoker.count; ++i) spawn(i);
         updateFooter();
@@ -887,7 +914,10 @@ private:
     }
 
     void finishTerrainUpdate(const WorldStats& stats, bool force) {
-        if (force) renderer_->clearTerrain();
+        if (force) {
+            renderer_->clearTerrain();
+            modelRenderPages_.clear();
+        }
         stagePreparedTerrain(true);
         applyTerrain(stats, force);
     }
@@ -964,7 +994,57 @@ private:
                 residentTerrainPages_.erase(key);
             }
         }
-        renderer_->draw(view, objects, capture, inspectPipeline);
+        if (world_->models() || !modelRenderPages_.empty()) refreshModelRenderPages(view);
+        if (navPreview_.empty()) {
+            renderer_->draw(view, objects, capture, inspectPipeline);
+            return;
+        }
+        modelDrawObjects_ = objects;
+        for (const auto point : navPreview_) {
+            const auto up = unit(point);
+            appendBox(modelDrawObjects_, {ShapeKind::Box, {0.1, 0.1, 0.08}, frameAt(up)},
+                      point + up * 0.16, color({0.1, 0.95, 0.65}, 254));
+        }
+        renderer_->draw(view, modelDrawObjects_, capture, inspectPipeline);
+    }
+
+    void refreshModelRenderPages(const Camera& view) {
+        const auto samePose = [](const ModelTransform& a, const ModelTransform& b) {
+            if (a.scale != b.scale || length(a.position - b.position) != 0) return false;
+            for (int i = 0; i < 3; ++i) if (length(a.axes[i] - b.axes[i]) != 0) return false;
+            return true;
+        };
+        std::set<InstanceId> resident;
+        if (const auto* models = world_->models()) for (const auto& model : models->instances()) {
+            if (!model.voxels) continue;
+            const auto delta = model.bounds.center() - view.eye;
+            const double radius = length(model.bounds.hi - model.bounds.lo) / 2;
+            if (length(delta) > 2000 + radius) continue;
+            const auto id = model.instance.id;
+            const auto& pose = model.instance.transform;
+            const bool selected = id == selectedModel_;
+            resident.insert(id);
+            auto& page = modelRenderPages_[id];
+            if (page.voxels.lock() == model.voxels && page.selected == selected && samePose(page.transform, pose)) continue;
+            std::vector<GpuVertex> vertices;
+            std::size_t triangles = 0;
+            for (const auto& brick : model.voxels->bricks) triangles += brick.triangleCount();
+            vertices.reserve(triangles * 3);
+            const auto material = color(selected ? Vec{1, 0.63, 0.18} : Vec{0.56, 0.69, 0.75}, 254);
+            for (const auto& brick : model.voxels->bricks) for (const auto triangle : brick.triangles()) {
+                const auto [a,b,c] = triangle.vertices;
+                const auto normal = pose.direction(unit(cross(b - a, c - a)));
+                for (const auto local : triangle.vertices) vertices.push_back(packVertex(vertex(pose.point(local), normal, material)));
+            }
+            renderer_->setResidentModel(id, model.bounds, vertices);
+            page = {model.voxels, pose, selected};
+        }
+        for (auto page = modelRenderPages_.begin(); page != modelRenderPages_.end();) {
+            if (!resident.count(page->first)) {
+                renderer_->setResidentModel(page->first, {}, {});
+                page = modelRenderPages_.erase(page);
+            } else ++page;
+        }
     }
 
     void bakeTerrainPage(PreparedTerrainPage& prepared, const Chunks& live, const Chunks& staged) const {
@@ -1233,6 +1313,7 @@ private:
         SetWindowPos(window_, nullptr, 0, 0, 1100, 800, SWP_NOMOVE | SWP_NOZORDER);
         renderer_->setClipmapLines({});
         renderer_->clearTerrain();
+        modelRenderPages_.clear();
         renderer_->enableCloudGpuTiming();
         std::ofstream measurements(opts_.captures / "cloud-flight.csv");
         measurements.exceptions(std::ios::badbit | std::ios::failbit);
@@ -1912,6 +1993,57 @@ private:
         return 0;
     }
 
+    // The reference arm uses exactly the same targets and casts with terrain alone.
+    ModelInstances stressModelInstances() const {
+        ModelInstances result;
+        if (opts_.stressModel.empty()) return result;
+        const auto asset = ModelAsset::loadObj(opts_.stressModel, opts_.modelSpacing, opts_.modelCoarsestSpacing);
+        const auto box = asset->bounds();
+        const Vec pivot{box.center().x, box.center().y, box.lo.z};
+        for (const auto source : invokerLodSources_) {
+            const auto tangent = frameAt(unit(source))[0];
+            const Vec ground = planet_.surface(unit(source + tangent * 2));
+            ModelTransform pose{ground, frameAt(unit(ground)), 1};
+            pose.position = ground + pose.axes[2] * 0.3 - pose.direction(pivot);
+            result.push_back({result.size() + 1, asset, pose});
+        }
+        return result;
+    }
+
+    void measureStressModelCasts(const ModelInstances& placements) const {
+        if (placements.empty()) return;
+        std::ofstream out(opts_.captures / "model-stress-casts.csv");
+        out << "case,queries,contacts,model_hits,unresolved,p50_us,p95_us\n";
+        for (int kind = 0; kind < 4; ++kind) {
+            const char* names[] = {"ray", "sphere", "capsule", "box"};
+            const ShapeKind kinds[] = {ShapeKind::Sphere, ShapeKind::Sphere, ShapeKind::Capsule, ShapeKind::Box};
+            std::vector<double> times;
+            std::size_t contacts = 0, modelHits = 0, unresolved = 0;
+            for (int pass = -1; pass < 12; ++pass) for (const auto& model : placements) {
+                const auto box = model.asset->bounds();
+                Vec local = box.center();
+                local.x += 0.025 * pass;
+                local.z = box.hi.z + 2;
+                const auto from = model.transform.point(local);
+                local.z = box.lo.z - 3;
+                const auto to = model.transform.point(local);
+                const Shape shape{kinds[kind], {0.18, 0.18, 0.22}, model.transform.axes};
+                const auto start = Clock::now();
+                const auto hit = kind == 0 ? world_->physics.ray(from, to) : world_->physics.sweep(shape, from, to);
+                const double us = milliseconds(start) * 1000;
+                if (pass < 0) continue;
+                times.push_back(us);
+                contacts += hit.state == Hit::State::Contact;
+                modelHits += hit.state == Hit::State::Contact && hit.instance == model.id;
+                unresolved += hit.state == Hit::State::Unresolved;
+            }
+            std::sort(times.begin(), times.end());
+            out << names[kind] << ',' << times.size() << ',' << contacts << ',' << modelHits << ',' << unresolved << ','
+                << times[std::size_t(std::ceil(times.size() * 0.5)) - 1] << ','
+                << times[std::size_t(std::ceil(times.size() * 0.95)) - 1] << '\n';
+        }
+    }
+
     int captureInvokerStress() {
         selectCaptureItem(TerrainStyle, int(TerrainPreset::Mars));
         // A detached near-surface view exercises GPU page residency without
@@ -1962,6 +2094,11 @@ private:
             }
         }
         if (opts_.invokerContractCaptures) return 0;
+        const auto modelPlacements = stressModelInstances();
+        if (!modelPlacements.empty() && !opts_.stressModelBaseline) {
+            modelInstances_ = modelPlacements;
+            world_->setModelInstances(modelInstances_);
+        }
 
         std::ofstream progress(opts_.captures / "stress-progress.csv");
         progress << "phase,elapsed_ms,moving,invokers,lod0_ready,working_set_mib,private_commit_mib,triangles,full_ranges,"
@@ -2039,14 +2176,21 @@ private:
         const double warmupSimulationSeconds = simulationTime_ - warmupSimulationStart;
         if (fineCount() != invokers_.size()) throw std::runtime_error("Warm-up did not load every requested Invoker LOD0");
         const auto warmupFullRanges = world_->streamingStatus().fullRanges;
+        const auto modelStats = [&] {
+            const auto* models = world_->models();
+            std::size_t resident = 0;
+            if (models) for (const auto& instance : models->instances()) resident += instance.voxels != nullptr;
+            return std::make_pair(resident, models ? models->voxelBytes() : 0);
+        };
+        const auto warmupModels = modelStats();
         if (!opts_.invokerLod0Captures && warmupFullRanges != invokers_.size())
             throw std::runtime_error("Warm-up did not load every requested Invoker range");
         const auto motionStart = invokerLodSources_;
         std::ofstream frames(opts_.captures / "stress-frames.csv");
         frames << "frame,simulation_s,frame_ms,tick_ms,simulation_ticks,moving,invokers,lod0_ready,requested_lod0,update_pending,"
                   "built_chunks,update_ms,select_ms,sample_cpu_ms,mesh_cpu_ms,moved_sources,pending_sources,"
-                  "physics_ms,navigation_ms,publication_ms,draw_ms,gpu_ms,present_ms,fence_wait_ms,sdf_worker_peak\n";
-        std::vector<double> frameTimes, tickTimes, updateTimes;
+                  "physics_ms,navigation_ms,publication_ms,draw_ms,gpu_ms,present_ms,fence_wait_ms,sdf_worker_peak,model_prepare_ms\n";
+        std::vector<double> frameTimes, tickTimes, updateTimes, modelPrepareTimes;
         std::size_t minReady = invokers_.size(), publications = 0, built = 0;
         constexpr int targetTicks = 600;
         int ticks = 0, frame = 0;
@@ -2073,6 +2217,7 @@ private:
             if (published) {
                 applyTerrain(*published, false);
                 movingSdfWorkerPeak = std::max(movingSdfWorkerPeak, published->sdfWorkerPeak);
+                if (published->modelPrepareMs > 0) modelPrepareTimes.push_back(published->modelPrepareMs);
                 if (published->build.built || published->build.removed) {
                     ++publications; built += published->build.built; updateTimes.push_back(published->updateMs);
                 }
@@ -2098,7 +2243,8 @@ private:
                    << ',' << (published ? published->movedSources : 0) << ',' << (published ? published->pendingSources : 0)
                    << ',' << physicsMs << ',' << tickMs - physicsMs << ',' << publicationMs << ',' << drawMs
                    << ',' << renderTiming.totalMs << ',' << renderTiming.presentMs << ',' << renderTiming.fenceWaitMs
-                   << ',' << (published ? published->sdfWorkerPeak : 0) << '\n';
+                   << ',' << (published ? published->sdfWorkerPeak : 0)
+                   << ',' << (published ? published->modelPrepareMs : 0) << '\n';
             if (frame % 60 == 0) { frames.flush(); checkpoint("moving", milliseconds(steadyStart)); }
         }
         frames.close();
@@ -2131,6 +2277,8 @@ private:
         };
         PROCESS_MEMORY_COUNTERS_EX memory{};
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+        measureStressModelCasts(modelPlacements);
+        const auto finalModels = modelStats();
         const auto sdf = world_->sdfThreadStatus();
         std::ofstream report(opts_.captures / "stress-validation.txt");
         report << "terrain=" << name(planet_.preset()) << "\nbackend=" << name(world_->clipmapEnabled() ? methods[method_] : Method::Dag)
@@ -2151,6 +2299,10 @@ private:
                << "\nmin_surface_displacement_m=" << minDistance << "\nmin_lod0_ready_while_moving=" << minReady
                << "\nready_before_drain=" << readyBeforeDrain << "\ndrain_ms=" << drainMs
                << "\nchanged_publications=" << publications << "\nbuilt_while_moving=" << built
+               << "\nmodel_instances=" << (opts_.stressModelBaseline ? 0 : modelPlacements.size())
+               << "\nwarmup_model_resident=" << warmupModels.first << "\nwarmup_model_voxel_bytes=" << warmupModels.second
+               << "\nfinal_model_resident=" << finalModels.first << "\nfinal_model_voxel_bytes=" << finalModels.second
+               << "\nmodel_prepare_p95_ms=" << percentile(modelPrepareTimes, 0.95)
                << "\nframe_p50_ms=" << percentile(frameTimes, 0.5) << "\nframe_p95_ms=" << percentile(frameTimes, 0.95)
                << "\ntick_p95_ms=" << percentile(tickTimes, 0.95) << "\nchanged_update_p95_ms=" << percentile(updateTimes, 0.95)
                << "\nfinal_lod0_ready=" << fineCount() << "\ntriangles=" << triangles_
@@ -2641,7 +2793,161 @@ private:
         SetFocus(viewport_);
     }
 
+    std::filesystem::path modelFile(bool save) const {
+        wchar_t path[4096]{};
+        OPENFILENAMEW dialog{};
+        dialog.lStructSize = sizeof(dialog);
+        dialog.hwndOwner = window_;
+        dialog.lpstrFile = path;
+        dialog.nMaxFile = DWORD(std::size(path));
+        dialog.lpstrFilter = save ? L"VoxelWorld model scene (*.vmodels)\0*.vmodels\0" : L"Wavefront OBJ (*.obj)\0*.obj\0";
+        dialog.lpstrDefExt = save ? L"vmodels" : L"obj";
+        dialog.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST |
+                       (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+        return (save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog)) ? std::filesystem::path(path) : std::filesystem::path{};
+    }
+
+    void publishModelEdits() {
+        world_->setModelInstances(modelInstances_);
+        requestTerrainUpdate(camera().eye);
+        navPreview_.clear();
+    }
+
+    void navigationPick(Hit hit) {
+        if (hit.state != Hit::State::Contact) {
+            modelStatus_ = L"Aim the camera at a walkable surface";
+            return;
+        }
+        if (!navStart_) {
+            navStart_ = hit.position;
+            navPreview_ = {hit.position};
+            modelStatus_ = L"Navigation start set. Aim at the goal and press F11";
+            return;
+        }
+        const Vec start = *navStart_, end = hit.position;
+        if (length(end - start) > 30) {
+            modelStatus_ = L"Navigation preview supports goals within 30 m";
+            return;
+        }
+        GroundNavigation navigation(*world_, navigationRegionBetween(start, end));
+        auto path = navigation.path(start, end);
+        const auto state = path.state;
+        navPreview_ = std::move(path.points);
+        if (state == NavigationPath::State::Found) {
+            navStart_.reset();
+            modelStatus_ = L"Navigation path: " + std::to_wstring(navPreview_.size()) + L" points";
+        } else if (state == NavigationPath::State::Pending) {
+            modelStatus_ = L"Navigation needs more collision data. Press F11 to retry";
+        } else {
+            navStart_.reset();
+            modelStatus_ = L"No ground path inside the preview region";
+        }
+    }
+
+    void modelCommand(WPARAM command) {
+        try {
+            if (command == VK_F5) {
+                const auto file = modelFile(false);
+                if (file.empty()) return;
+                const bool cached = modelAsset_ && modelAsset_->source() == std::filesystem::absolute(file).lexically_normal();
+                if (!cached) {
+                    for (const auto& placed : modelInstances_) if (placed.asset->source() == std::filesystem::absolute(file).lexically_normal()) {
+                        modelAsset_ = placed.asset;
+                        break;
+                    }
+                    if (!modelAsset_ || modelAsset_->source() != std::filesystem::absolute(file).lexically_normal())
+                        modelAsset_ = ModelAsset::loadObj(file, opts_.modelSpacing, opts_.modelCoarsestSpacing);
+                }
+                modelStatus_ = modelAsset_->source().filename().wstring() + L" ready. Aim at terrain and press F6";
+            } else if (command == 'S') {
+                const auto file = opts_.modelScene.empty() ? modelFile(true) : opts_.modelScene;
+                if (file.empty()) return;
+                saveModelScene(file, modelInstances_);
+                opts_.modelScene = file;
+                modelStatus_ = L"Saved " + file.filename().wstring();
+            } else if (command == VK_F12) {
+                navStart_.reset();
+                navPreview_.clear();
+                modelStatus_.clear();
+            } else {
+                const auto view = camera();
+                const auto aim = view.eye + view.forward * (2 * planetRadius);
+                if (command == VK_F7 || command == VK_F11) {
+                    const auto hit = world_->physics.ray(view.eye, aim);
+                    if (command == VK_F11) navigationPick(hit);
+                    else {
+                        selectedModel_ = hit.state == Hit::State::Contact ? hit.instance : 0;
+                        modelStatus_ = selectedModel_ ? L"Selected instance " + std::to_wstring(selectedModel_) : L"No model under screen center";
+                    }
+                } else {
+                    const auto selected = std::find_if(modelInstances_.begin(), modelInstances_.end(),
+                        [&](const auto& model) { return model.id == selectedModel_; });
+                    if (command == VK_F6 || command == VK_F8) {
+                        const bool create = command == VK_F6;
+                        if ((create && !modelAsset_) || (!create && selected == modelInstances_.end())) {
+                            modelStatus_ = create ? L"Import an OBJ with F5" : L"Pick a model with F7";
+                        } else {
+                            const auto hit = (GetKeyState(VK_CONTROL) & 0x8000)
+                                ? Hit{Hit::State::Contact, 0, view.eye + view.forward * 5}
+                                : world_->physics.terrainRay(view.eye, aim);
+                            if (hit.state != Hit::State::Contact) {
+                                modelStatus_ = L"Aim the camera at terrain";
+                            } else {
+                                ModelInstance instance = create ? ModelInstance{nextModelId_, modelAsset_, {}} : *selected;
+                                auto& pose = instance.transform;
+                                const auto frame = frameAt(unit(hit.position));
+                                const auto old = frameAt(unit(pose.position));
+                                const double yaw = create ? 0 : std::atan2(dot(pose.axes[0], old[1]), dot(pose.axes[0], old[0]));
+                                pose.axes = {frame[0] * std::cos(yaw) + frame[1] * std::sin(yaw),
+                                             frame[1] * std::cos(yaw) - frame[0] * std::sin(yaw), frame[2]};
+                                const auto box = instance.asset->bounds();
+                                const Vec pivot{box.center().x, box.center().y, box.lo.z};
+                                pose.position = hit.position - pose.direction(pivot) * pose.scale;
+                                if (!pose.valid()) throw std::invalid_argument("Model placement is outside world bounds");
+                                if (create && nextModelId_ == UINT64_MAX) throw std::overflow_error("Model ID space exhausted");
+                                if (create) { modelInstances_.push_back(instance); ++nextModelId_; }
+                                else *selected = instance;
+                                selectedModel_ = instance.id;
+                                modelStatus_ = L"Placed instance " + std::to_wstring(instance.id);
+                                publishModelEdits();
+                            }
+                        }
+                    } else if (selected != modelInstances_.end()) {
+                        if (command == VK_DELETE) {
+                            modelInstances_.erase(selected);
+                            selectedModel_ = 0;
+                            modelStatus_ = L"Removed model";
+                        } else {
+                            auto& pose = selected->transform;
+                            const auto box = selected->asset->bounds();
+                            const Vec pivot{box.center().x, box.center().y, box.lo.z};
+                            const auto center = pose.point(pivot);
+                            const bool reverse = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                            if (command == VK_F9) {
+                                const double angle = (reverse ? -1 : 1) * pi / 12;
+                                const auto x = pose.axes[0], y = pose.axes[1];
+                                pose.axes[0] = x * std::cos(angle) + y * std::sin(angle);
+                                pose.axes[1] = y * std::cos(angle) - x * std::sin(angle);
+                            } else pose.scale = std::clamp(pose.scale * (reverse ? 0.8 : 1.25), 0.01, 100.0);
+                            pose.position = center - pose.direction(pivot) * pose.scale;
+                            modelStatus_ = L"Updated instance " + std::to_wstring(selected->id);
+                        }
+                        publishModelEdits();
+                    }
+                }
+            }
+            updateFooter();
+        } catch (const std::exception& e) {
+            MessageBoxA(window_, e.what(), "VoxelWorld Models", MB_OK | MB_ICONERROR);
+        }
+    }
+
     bool key(WPARAM code, bool first) {
+        if (first && ((code >= VK_F5 && code <= VK_F12) || code == VK_DELETE ||
+                      (code == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)))) {
+            modelCommand(code);
+            return true;
+        }
         if (code == VK_ESCAPE) {
             if (first) {
                 if (controlling_) action(View);
@@ -2940,6 +3246,15 @@ private:
             overview << (gpuMemory.shared ? L" | GPU shared " : L" | GPU local ")
                      << gpuMemory.usage / mib << L" / " << gpuMemory.budget / mib << L" MiB";
         else overview << L" | GPU memory N/A";
+        if (!modelInstances_.empty() || !modelStatus_.empty()) {
+            const auto* models = world_->models();
+            const auto resident = models ? std::count_if(models->instances().begin(), models->instances().end(),
+                [](const auto& model) { return model.voxels != nullptr; }) : 0;
+            overview << L"\r\nModels " << resident << L"/" << modelInstances_.size()
+                     << L" resident | Model LOD data " << (models ? models->voxelBytes() / mib : 0) << L" MiB";
+            if (world_->modelsPending()) overview << L" | Pending";
+            if (!modelStatus_.empty()) overview << L" | " << modelStatus_;
+        }
         footerPages_[FooterOverview] = overview.str();
 
         std::wostringstream lodInfo;
@@ -3006,6 +3321,9 @@ private:
                      << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
         controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
+                 << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
+                 << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
+                 << L"\r\nF11 pick path endpoints | F12 clear path"
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
@@ -3287,6 +3605,14 @@ private:
     double simulationTime_{}, streamMs_{}, fps_{};
     int streamBuilt_{};
     int lastSdfWorkerPeak_{};
+    ModelInstances modelInstances_;
+    std::shared_ptr<const ModelAsset> modelAsset_;
+    InstanceId nextModelId_{1}, selectedModel_{};
+    std::wstring modelStatus_;
+    std::optional<Vec> navStart_;
+    std::vector<Vec> navPreview_;
+    std::vector<Vertex> modelDrawObjects_;
+    std::map<InstanceId, ModelRenderPage> modelRenderPages_;
     double yaw_{0.13}, pitch_{0.16}, orbitDistance_{2.5 * planetRadius}, bearing_{0.42}, elevation_{0.90}, surfaceDistance_{defaultSurfaceDistance};
     double followDistance_{defaultFollowDistance};
 };

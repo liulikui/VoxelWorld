@@ -3,6 +3,7 @@
 #include "shadow_cascades.hpp"
 #include "post_process.hpp"
 #include "invoker_navigation.hpp"
+#include "voxel_navigation.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -41,6 +42,9 @@ struct Options {
     std::optional<double> castSpan;
     bool compareTerrain{}, compareMesh{}, residentCasts{}, residentDagCasts{};
     fs::path output{"results"};
+    fs::path modelScene;
+    std::optional<Vec> navFrom, navTo;
+    double navSpacing{0.75};
 };
 
 void help() {
@@ -59,6 +63,7 @@ void help() {
               << "  [--voxel-density 0.0625|0.125|0.25|0.5|1|2] (LOD0 spacing in meters; default 1m)\n"
               << "  [--lod0-range N] (global LOD0 cells per edge; power of two >=32; default 128)\n"
               << "  [--terrain classic|mars|volcanic]\n"
+              << "  [--model-scene FILE] [--nav-from X Y Z --nav-to X Y Z --nav-spacing M]\n"
               << "Defaults: 90 frames, 6 warmup, 2 moving invokers plus a camera, 12 queries per type per frame,\n"
               << "48 bodies and a terrain update every 6 frames. Units are meters.\n";
 }
@@ -105,6 +110,12 @@ Options options(int argc, char** argv) {
         else if (arg == "--bodies") opts.bodies = bounded(0, 100000);
         else if (arg == "--stream-every") opts.streamEvery = bounded(1, 10000);
         else if (arg == "--out") opts.output = next();
+        else if (arg == "--model-scene") opts.modelScene = std::filesystem::u8path(next());
+        else if (arg == "--nav-from" || arg == "--nav-to") {
+            const Vec point{parseInvokerNumber(next()), parseInvokerNumber(next()), parseInvokerNumber(next())};
+            (arg == "--nav-from" ? opts.navFrom : opts.navTo) = point;
+        }
+        else if (arg == "--nav-spacing") opts.navSpacing = parseInvokerNumber(next());
         else if (arg == "--morton") opts.morton = true;
         else if (arg == "--global") opts.global = true;
         else if (arg == "--compare-terrain") opts.compareTerrain = true;
@@ -137,6 +148,7 @@ Options options(int argc, char** argv) {
         else if (arg == "--help" || arg == "-h") opts.help = true;
         else throw std::invalid_argument("Unknown argument: " + arg);
     }
+    if (opts.navFrom.has_value() != opts.navTo.has_value()) throw std::invalid_argument("Provide both navigation endpoints");
     if (std::int64_t(opts.frames) * opts.queries > 1'000'000) throw std::invalid_argument("frames * queries must be at most 1000000");
     if (opts.residentDagCasts && !opts.residentDagMoves)
         throw std::invalid_argument("--resident-dag-casts requires --resident-dag-moves");
@@ -336,6 +348,7 @@ void runResidentDagMoves(const Options& opts) {
     World world(planet, Method::Dag, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
     world.setClipmapEnabled(false);
     world.setLod0Cells(opts.lod0Cells);
+    if (!opts.modelScene.empty()) world.setModelInstances(loadModelScene(opts.modelScene));
     std::vector<Vec> invokers(opts.invokers);
     std::vector<InvokerRoute> routes(invokers.size());
     for (std::size_t i = 0; i < invokers.size(); ++i) {
@@ -430,6 +443,41 @@ void runResidentDagMoves(const Options& opts) {
     }
 }
 
+int runNavigation(const Options& opts) {
+    const Vec start = *opts.navFrom, goal = *opts.navTo;
+    const auto region = navigationRegionBetween(start, goal, opts.navSpacing);
+    const Planet planet(opts.seed, opts.terrain);
+    World world(planet, Method::Dag, opts.morton, opts.voxelDensity, {}, opts.dagEncoding, opts.sdfThreads);
+    world.setClipmapEnabled(false);
+    world.setLod0Cells(opts.lod0Cells);
+    if (!opts.modelScene.empty()) world.setModelInstances(loadModelScene(opts.modelScene));
+
+    // Request terrain along the corridor through the same source interface
+    // used by invokers. A server has no rendering camera.
+    std::vector<Vec> sources;
+    const Vec delta = goal - start;
+    const double stride = opts.lod0Cells * opts.voxelDensity / 2;
+    const int sections = std::max(1, int(std::ceil(length(delta) / stride)));
+    for (int i = 0; i <= sections; ++i)
+        sources.push_back(planet.surface(unit(start + delta * (double(i) / sections))));
+    const auto update = world.update(sources, true);
+    GroundNavigation navigation(world, region);
+    const auto begin = Clock::now();
+    const auto path = navigation.path(start, goal);
+    const char* state = path.state == NavigationPath::State::Found ? "found" :
+                        path.state == NavigationPath::State::Pending ? "pending" : "no_path";
+    auto result = createFile(opts.output / "navigation.txt");
+    result << "state=" << state << '\n' << "points=" << path.points.size() << '\n'
+           << "terrain_sources=" << sources.size() << '\n' << "terrain_update_ms=" << update.updateMs << '\n'
+           << "navigation_ms=" << milliseconds(begin) << '\n' << "rebuilt_clusters=" << path.rebuiltClusters << '\n'
+           << "portals_visited=" << path.portalsVisited << '\n';
+    auto points = createFile(opts.output / "navigation-path.csv");
+    points << "x_m,y_m,z_m\n" << std::setprecision(17);
+    for (Vec point : path.points) points << point.x << ',' << point.y << ',' << point.z << '\n';
+    std::cout << "Navigation " << state << ", " << path.points.size() << " points\n";
+    return path.state == NavigationPath::State::Found ? 0 : path.state == NavigationPath::State::Pending ? 2 : 3;
+}
+
 struct QueryResults {
     std::array<QueryMetrics, 4> types;
     std::array<QueryMetrics, std::size(capsuleCases)> capsules;
@@ -442,6 +490,7 @@ QueryResults run(const Options& opts, Method method, std::ostream& frames, std::
     const bool clipmap = opts.compareTerrain ? method != Method::Dag : opts.clipmap.value_or(true);
     world.setClipmapEnabled(clipmap);
     world.setLod0Cells(opts.lod0Cells);
+    if (!opts.modelScene.empty()) world.setModelInstances(loadModelScene(opts.modelScene));
     const double nearCastSpan = opts.castSpan.value_or(opts.lod0Cells * opts.voxelDensity);
     auto invokers = invokerPositions(planet, opts.invokers, 0);
     if (opts.residentCasts) for (std::size_t i = 0; i < invokers.size(); ++i)
@@ -1610,6 +1659,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         fs::create_directories(opts.output);
+        if (opts.navFrom) return runNavigation(opts);
         auto settings = createFile(opts.output / "settings.txt");
         settings << "voxel_density=" << opts.voxelDensity << '\n'
                  << "finest_spacing_m=" << chunkSize / fineCells * opts.voxelDensity << '\n'

@@ -1,5 +1,6 @@
 #include "collision.hpp"
 #include "terrain_dag.hpp"
+#include "voxel_models.hpp"
 
 #include <btBulletDynamicsCommon.h>
 static_assert(sizeof(btScalar) == sizeof(double), "Earth-scale physics requires double-precision Bullet");
@@ -397,14 +398,15 @@ struct SweepSearch {
     const Shape& shape;
     Vec from, delta, extents;
     double speed;
+    double tolerance;
     Hit hit;
     double unknown{std::numeric_limits<double>::infinity()};
     int budget{sweepBudget};
     std::array<Axis, 12> axes{};
     int axisCount{};
 
-    SweepSearch(const Shape& input, Vec start, Vec end)
-        : shape(input), from(start), delta(end - start), extents(input.extents()), speed(length(delta)) {
+    SweepSearch(const Shape& input, Vec start, Vec end, double tolerance = sweepTolerance)
+        : shape(input), from(start), delta(end - start), extents(input.extents()), speed(length(delta)), tolerance(tolerance) {
         constexpr Vec world[] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
         if (shape.kind == ShapeKind::Box) {
             for (const auto direction : shape.axes) {
@@ -523,7 +525,7 @@ struct SweepSearch {
 
     double cutoff() const {
         return hit.state == Hit::State::Contact && speed > 0
-            ? std::max(0.0, hit.fraction - sweepTolerance / speed) : hit.fraction;
+            ? std::max(0.0, hit.fraction - tolerance / speed) : hit.fraction;
     }
 
     void sample(const Trilinear& field, Box box, Vec point, double time) {
@@ -588,7 +590,7 @@ struct SweepSearch {
         if (first > last || hit.initial) return;
         const double midpoint = (first + last) * 0.5;
         const double travel = speed * (last - first);
-        if (speed * priorSpan > 2 * sweepTolerance && last - first < priorSpan * 0.4) {
+        if (speed * priorSpan > 2 * tolerance && last - first < priorSpan * 0.4) {
             visit(cell, curvature, box, first, last);
             return;
         }
@@ -596,13 +598,13 @@ struct SweepSearch {
         sample(curvature, box, deepest, midpoint);
         const int axis = dimensions.x >= dimensions.y && dimensions.x >= dimensions.z ? 0
                        : dimensions.y >= dimensions.z ? 1 : 2;
-        if (travel <= sweepTolerance && dimensions[axis] <= sweepTolerance) {
+        if (travel <= tolerance && dimensions[axis] <= tolerance) {
             sample(curvature, box, deepest, last);
             sample(curvature, box, center, midpoint);
             unknown = std::min(unknown, first);
             return;
         }
-        if (travel > sweepTolerance && travel >= dimensions[axis]) {
+        if (travel > tolerance && travel >= dimensions[axis]) {
             visit(cell, curvature, box, first, midpoint);
             visit(cell, curvature, box, midpoint, last);
         } else {
@@ -700,15 +702,17 @@ Hit fieldRay(const Chunks& chunks, Vec from, Vec to, const TerrainDag* dag) {
     return hit;
 }
 
-Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const TerrainDag* dag) {
-    SweepSearch search(shape, from, to);
+namespace {
+template<class Ray, class Visit>
+Hit sweepFields(const Shape& shape, Vec from, Vec to, double tolerance, Ray ray, Visit visit) {
+    SweepSearch search(shape, from, to, tolerance);
     // A ray through any point fixed on the shape supplies a verified upper bound.
     // The interval search below still rules out earlier contacts elsewhere on the shape.
-    const Hit center = fieldRay(chunks, from, to, dag);
+    const Hit center = ray(from, to);
     if (center.initial) return center;
     if (center.state == Hit::State::Contact) {
         const Vec offset = support(shape, center.normal * -1);
-        const Hit extreme = fieldRay(chunks, from + offset, to + offset, dag);
+        const Hit extreme = ray(from + offset, to + offset);
         search.hit = extreme.fraction < center.fraction ? extreme : center;
         if (search.hit.initial) return search.hit;
     }
@@ -716,7 +720,7 @@ Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const
     std::vector<Candidate> candidates;
     const Box initial = Box{from, from}.expanded(search.extents);
     const Vec limit = from + search.delta * search.cutoff();
-    forFieldChunks(chunks, dag, from, limit, search.extents, [&](const Chunk& chunk, const Storage& field) {
+    visit(from, limit, search.extents, [&](const Chunk& chunk, const Storage& field) {
         if (search.hit.initial) return;
         double first = 0, last = search.cutoff();
         if (chunk.box.expanded(search.extents).contains(from)) {
@@ -744,11 +748,36 @@ Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const
         search.visit(candidate.cell, Trilinear(candidate.cell), candidate.box, candidate.first, candidate.last, true);
     }
     if (!search.hit.initial && std::isfinite(search.unknown)) {
-        if (search.hit.state == Hit::State::Miss || (search.hit.fraction - search.unknown) * search.speed > 2 * sweepTolerance) {
+        if (search.hit.state == Hit::State::Miss || (search.hit.fraction - search.unknown) * search.speed > 2 * tolerance) {
             return {Hit::State::Unresolved, search.unknown};
         }
     }
     return search.hit;
+}
+} // namespace
+
+Hit fieldSweep(const Chunks& chunks, const Shape& shape, Vec from, Vec to, const TerrainDag* dag) {
+    return sweepFields(shape, from, to, sweepTolerance,
+        [&](Vec a, Vec b) { return fieldRay(chunks, a, b, dag); },
+        [&](Vec a, Vec b, Vec pad, auto visit) { forFieldChunks(chunks, dag, a, b, pad, visit); });
+}
+
+Hit modelFieldCast(const std::vector<Chunk>& chunks, const Shape* shape, Vec from, Vec to, double tolerance) {
+    const auto visit = [&](Vec a, Vec b, Vec pad, auto operation) {
+        for (const auto& chunk : chunks) {
+            double first = 0, last = 1;
+            if (clip(chunk.box.expanded(pad + splat(epsilon)), a, b - a, first, last))
+                operation(chunk, *chunk.field);
+        }
+    };
+    const auto ray = [&](Vec a, Vec b) {
+        Hit result;
+        visit(a, b, {}, [&](const Chunk& chunk, const Storage& field) {
+            if (!result.initial) rayChunk(chunk, field, a, b - a, result);
+        });
+        return result;
+    };
+    return shape ? sweepFields(*shape, from, to, tolerance, ray, visit) : ray(from, to);
 }
 
 namespace {
@@ -1138,6 +1167,16 @@ void Physics::step(double dt, bool radialGravity, Vec gravity) {
 }
 
 Hit Physics::ray(Vec from, Vec to) const {
+    const auto terrain = terrainRay(from, to);
+    return models_ ? models_->cast(nullptr, from, to, terrain) : terrain;
+}
+
+Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
+    const auto terrain = terrainSweep(shape, from, to);
+    return models_ ? models_->cast(&shape, from, to, terrain) : terrain;
+}
+
+Hit Physics::terrainRay(Vec from, Vec to) const {
     if (impl_->method != Method::Mesh) return fieldRay(impl_->chunks, from, to, impl_->dag);
     btCollisionWorld::ClosestRayResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;
@@ -1147,7 +1186,7 @@ Hit Physics::ray(Vec from, Vec to) const {
     return {Hit::State::Contact, callback.m_closestHitFraction, voxelVec(callback.m_hitPointWorld), voxelVec(callback.m_hitNormalWorld)};
 }
 
-Hit Physics::sweep(const Shape& shape, Vec from, Vec to) const {
+Hit Physics::terrainSweep(const Shape& shape, Vec from, Vec to) const {
     if (impl_->method != Method::Mesh) return fieldSweep(impl_->chunks, shape, from, to, impl_->dag);
     btCollisionWorld::ClosestConvexResultCallback callback(bullet(from), bullet(to));
     callback.m_collisionFilterGroup = bodyGroup;

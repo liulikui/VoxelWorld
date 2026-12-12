@@ -666,7 +666,8 @@ struct Dx12Renderer::Impl {
         result.view = {result.resource->GetGPUVirtualAddress(), UINT(size), UINT(sizeof(GpuVertex))};
     }
 
-    void copyTerrainPages(std::map<Key, TerrainPage>& pages) {
+    template<class Id>
+    void copyTerrainPages(std::map<Id, TerrainPage>& pages) {
         for (auto& item : pages) {
             auto& page = item.second;
             if (!page.dirty) continue;
@@ -885,10 +886,15 @@ struct Dx12Renderer::Impl {
         if (frame.copiedTerrain) {
             // The fence has completed every copy. Keep the draw buffer, release
             // the upload heap instead of retaining a second copy of all terrain.
-            for (auto* pages : {&terrainPages, &stagedTerrainPages}) for (auto& [key, page] : *pages) {
-                page.staging.resource.Reset();
-                page.staging.capacity = 0;
-            }
+            const auto releaseUploads = [](auto& pages) {
+                for (auto& [key, page] : pages) {
+                    page.staging.resource.Reset();
+                    page.staging.capacity = 0;
+                }
+            };
+            releaseUploads(terrainPages);
+            releaseUploads(stagedTerrainPages);
+            releaseUploads(modelPages);
         }
         lastCloudTiming = {};
         if (frame.atlasEnabled) {
@@ -1068,6 +1074,7 @@ struct Dx12Renderer::Impl {
         if (terrainCopiesPending) {
             copyTerrainPages(terrainPages);
             copyTerrainPages(stagedTerrainPages);
+            copyTerrainPages(modelPages);
             terrainCopiesPending = false;
         }
         list->SetGraphicsRootSignature(root.Get());
@@ -1079,12 +1086,16 @@ struct Dx12Renderer::Impl {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         std::vector<const TerrainPage*> visible;
         std::array<std::vector<const TerrainPage*>, shadowCascadeCount> casters;
-        for (const auto& item : terrainPages) {
-            const RelativeBounds box(item.second.bounds, camera.eye);
-            if (box.visible(camera, xScale, yScale)) visible.push_back(&item.second);
-            if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
-                if (box.visible(csm.cascades[i])) casters[i].push_back(&item.second);
-        }
+        const auto collectPages = [&](const auto& pages) {
+            for (const auto& item : pages) {
+                const RelativeBounds box(item.second.bounds, camera.eye);
+                if (box.visible(camera, xScale, yScale)) visible.push_back(&item.second);
+                if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
+                    if (box.visible(csm.cascades[i])) casters[i].push_back(&item.second);
+            }
+        };
+        collectPages(terrainPages);
+        collectPages(modelPages);
         auto geometry = [&](const std::vector<const TerrainPage*>& pages) {
             UINT primitiveBase=0;
             const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
@@ -1322,6 +1333,7 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12Fence> fence;
     Upload terrain, objects, clipmapLines;
     std::map<Key, TerrainPage> terrainPages;
+    std::map<std::uint64_t, TerrainPage> modelPages;
     std::map<Key, TerrainPage> stagedTerrainPages;
     bool terrainCopiesPending{};
     bool pagedTerrain{true};
@@ -1349,6 +1361,7 @@ void Dx12Renderer::clearTerrain() {
     impl_->resetHistory();
     impl_->terrainPages.clear();
     impl_->stagedTerrainPages.clear();
+    impl_->modelPages.clear();
     impl_->terrainCopiesPending = false;
     impl_->pagedTerrain = true;
     impl_->terrain = {};
@@ -1370,6 +1383,18 @@ void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vecto
     impl_->terrainPages.erase(page);
     if (vertices.empty()) return;
     auto& entry = impl_->terrainPages[page];
+    impl_->upload(entry.staging, vertices);
+    entry.bounds = bounds;
+    entry.dirty = true;
+    impl_->terrainCopiesPending = true;
+}
+void Dx12Renderer::setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices) {
+    impl_->completeFrame();
+    if (vertices.empty()) {
+        impl_->modelPages.erase(instance);
+        return;
+    }
+    auto& entry = impl_->modelPages[instance];
     impl_->upload(entry.staging, vertices);
     entry.bounds = bounds;
     entry.dirty = true;
