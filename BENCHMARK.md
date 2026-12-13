@@ -217,6 +217,51 @@ Windows x64 Release、RTX 4070 Ti SUPER、DX12 1920×773、自适应 SVDAG、关
 
 同一眼高草原镜头的 110 m 内有 2,324 簇银穗芒、2,465 簇羽扇豆、827 簇一枝黄花和 4 株槭树。接触阴影开关使 75,459 个像素的 8 位亮度差超过 5。计时后的 TAA 对照用静止镜头与固定风相位累积 24 帧。64 个 Invoker 回放的峰值生态候选为 729,211 个，期间最低实际 LOD0 覆盖为 28/64，起点和收尾均达到 LOD0 与完整范围双 64/64。
 
+### 柔和草叶遮挡与不透明树冠
+
+Epic 的 Fortnite 案例采用短程接触阴影来控制草地阴影深度，并用显式叶片和远档面积补偿保持树冠密度。AMD 的草地示例用根部明暗和向上的法线混合近似植被层中的遮挡。[Epic 的植被阴影](https://www.unrealengine.com/tech-blog/virtual-shadow-maps-in-fortnite-battle-royale-chapter-4) · [Epic 的几何树冠与面积补偿](https://www.unrealengine.com/tech-blog/bringing-nanite-to-fortnite-battle-royale-in-chapter-4) · [AMD 的草叶着色](https://gpuopen.com/learn/mesh_shaders/mesh_shaders-procedural_grass_rendering/)
+
+草地接触采样最远距离从 1.34 m 收至 0.52 m。加权合并短射线上的草叶命中，弱化单点命中带来的黑斑。低频草冠保留薄层消光，草叶增加轻微根部变暗、法线上抬与透光项。接触遮挡只读取草叶深度，树冠和地形继续由场景阴影处理。
+
+树、灌木和蕨类的中远档用离散的不透明叶片、松针和枝条。近景增加独立叶柄、曲面叶缘和叶脊，中远档适当加宽保留的叶片。植被几何与阴影共用四级枢轴动画。旧的叶片掩码贴图和阴影采样路径已移除。
+
+| 资产 | LOD0（三角形） | LOD1（三角形） | LOD2（三角形） |
+|---|---:|---:|---:|
+| 阔叶树 | 498,928 | 14,784 | 2,022 |
+| 灌木 | 151,020 | 4,080 | 504 |
+
+LOD1 和 LOD2 的几何测试检查阔叶树、松树、垂柳及灌木的叶片总面积分别至少保留近档的 37% 和 17%。这是叶片网格面积，实际树冠轮廓还受叶片朝向和互相遮挡影响。模型查看器的图排列为左上阔叶树 LOD0、右上阔叶树 LOD1、左下松树 LOD0、右下浆果灌木 LOD0。原生模型预览的无效 GPU 数值均为 0。[模型查看器抓图](docs/benchmarks/foliage-lighting/model-inspector.jpg)
+
+Win64 Release，原生 DX12，Core i7-13700KF 和 RTX 4070 Ti SUPER。两版草原使用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 间隔、关闭 Clipmap，1324 × 527，关闭云与 VSync。接触阴影对照使用同机位、固定风相位和关闭 TAA，分别记录每版开启与关闭时的 8 位亮度。森林用相同轨迹导出 1280 × 720。两张对照图均为上旧下新。[草原对照](docs/benchmarks/foliage-lighting/grass-same-camera.jpg) · [森林对照](docs/benchmarks/foliage-lighting/forest-same-camera.jpg) · [草原内的浆果灌木](docs/benchmarks/foliage-lighting/meadow-shrub.jpg)
+
+| 版本 | 开启接触阴影后亮度下降超过 5/255 的像素数（像素） | 草原 CPU 帧时间 P50 / P95（ms） | 草原 GPU 帧时间 P50 / P95（ms） |
+|---|---:|---:|---:|
+| 草原群落版 | 16,911 | 5.59 / 6.14 | 4.14 / 4.54 |
+| 柔和草叶遮挡和几何树冠 | 33 | 5.84 / 6.30 | 4.35 / 4.75 |
+
+CPU 统计使用草层淡入完成后的 240 个计时帧。GPU 读取比 CPU 帧编号滞后一帧，两版都从帧号 1 开始统计 239 个样本。新版帧号 0 读到的最后一帧热身 GPU 时间为 148.06 ms，后续计时段最高为 5.01 ms。草原和灌木诊断抓图的无效 GPU 数值均为 0。
+
+草原可用下节的 `--capture-meadow` 命令复现。森林和默认模型查看器镜头可用以下命令复现。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --export-flight results-foliage-forest --flight-route forest --flight-resolution 1280x720 --flight-fps 2 --flight-seconds 1 --terrain ecology --clipmap off --scheme dag --seed 42 --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync --no-clouds
+.\build-windows-native\Release\VoxelModelViewer.exe --capture results-foliage-models
+```
+
+### 草原群落与狗尾巴草
+
+草丛生成在球面参考坐标上查询两档连续噪声。各草种根据局部群落、湿度和种子选择，远景地表读取同一群落并按像素足迹滤掉过细的边缘。狗尾巴草核心区降低底层草叶的高度和密度，青草区仍留少量零星穗丛。草叶色调和群落颜色共用现有实例字段，单实例仍为 64 字节。短芒、穗轴和叶片为三档封闭几何网格，近、中、远档每穗分别绘制 40、14 和 4 个小穗粒，由原有草浪和实例间接绘制管线驱动。
+
+种子 42 在草原落点周围抽样 25 个 80 m 瓦片。在适合狗尾巴草的湿度范围内，普通草区、过渡边缘和群落核心的狗尾巴草占对应高草与基础草簇层实例的比例分别为 1.15%、27.53% 和 79.57%。另验证了分布在立方体面的边界连续。
+
+两版用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 体素间隔及关闭 Clipmap 的相同配置原生抓图。分辨率为 1324 × 527，关闭云与垂直同步。同机位图的上下两幅使用相同机位与固定风相位，上方为上一版，下方为本版。另拍摄抬高视角和草穗特写。[同机位对照](docs/benchmarks/meadow-communities/same-camera.jpg) · [草原眼高](docs/benchmarks/meadow-communities/meadow-eye-level.jpg) · [群落分布](docs/benchmarks/meadow-communities/meadow-overlook.jpg) · [狗尾巴草近景](docs/benchmarks/meadow-communities/foxtail-close.jpg)
+
+草层入场完成后，固定眼高镜头计时 240 帧。上一版与本版的 CPU 提交帧时间 P50 / P95 分别为 5.82 / 6.71 ms 与 5.59 / 6.14 ms，整帧 GPU P95 分别为 4.86 ms 和 4.54 ms。本版镜头 110 m 内有 2,729 簇狗尾巴草。诊断抓图的无效 GPU 数值均为 0。Win64 的 10 项测试全部通过。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-meadow results-meadow-replay --clipmap off --scheme dag --seed 42 --invokers 5 --voxel-density 0.5 --lod0-range 64 --no-vsync --no-clouds
+```
+
 ### 连续草原与行进草浪
 
 湿暖平缓地带约 80 根近景草叶/平方米。高密草层分为 20 m 瓦片，随视点流送。草簇的三档模型均为封闭网格，近景用带厚度的弯曲叶片，中远景减少叶片和截面。GPU 继续用 `ExecuteIndirect` 提交实例，基础草簇在约 305 m 内逐渐交接到连续的草甸地表材质。风场使用双精度世界相位驱动约 33 m 波长的行进阵风，近处草叶变形和远处地表明暗共用风场。[草叶模型](src/ecology_mesh.cpp) · [草层流送](src/ecology.cpp) · [阵风函数](src/shaders/ecology_meadow.hlsli)

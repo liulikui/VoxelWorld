@@ -1404,6 +1404,7 @@ private:
             Camera view{flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
                     lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(flight_.position())};
             view.cloudWeatherSeed=cloudSeed;
+            view.meadowSeed=meadowCommunitySeed(opts_.seed);
             return view;
         }
         const Vec target = invokerGround_[selected_].ready ? invokers_[selected_] : invokerLodSources_[selected_];
@@ -1436,6 +1437,7 @@ private:
         Camera view{eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
                 lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(eye)};
         view.cloudWeatherSeed=cloudSeed;
+        view.meadowSeed=meadowCommunitySeed(opts_.seed);
         return view;
     }
 
@@ -1789,6 +1791,70 @@ private:
             std::ostringstream label;
             label << "wave-" << std::setw(2) << std::setfill('0') << frame << ".bmp";
             drawTerrain(view, {}, opts_.captures / label.str());
+        }
+        // Survey a sector that includes both grass and a nearby high stand.
+        // Search only for the capture orientation. The field and stream do
+        // not depend on this camera.
+        const Vec origin=planet_.surface(planet_.ecologySite(Biome::Grassland));
+        const auto axes=frameAt(unit(origin));
+        const auto seed=meadowCommunitySeed(opts_.seed);
+        Vec bearing=axes[0];
+        double best=-1;
+        for (int i=0;i<16;++i) {
+            const double angle=2*pi*i/16;
+            const Vec along=axes[0]*std::cos(angle)+axes[1]*std::sin(angle);
+            const Vec across=cross(radial,along);
+            double minimum=1,maximum=0,foreground=0;
+            for (double distance:{18.,40.,68.,94.,128.}) for (double side:{-24.,0.,24.}) {
+                const Vec direction=unit(origin+along*distance+across*side);
+                const double fox=meadowCommunity(direction*planetRadius,seed).foxtail;
+                minimum=std::min(minimum,fox);
+                maximum=std::max(maximum,fox);
+                if (distance<70) foreground+=fox;
+            }
+            const double score=maximum-minimum+.25*foreground/9;
+            if (score>best) {
+                best=score;
+                bearing=along;
+            }
+        }
+        const auto captureCommunity=[&](const char* name,Vec eye,Vec target) {
+            view.eye=eye;
+            view.forward=unit(target-eye);
+            view.right=unit(cross(view.forward,radial));
+            view.up=cross(view.right,view.forward);
+            view.sunDirection=unit(radial*.54+cross(radial,bearing)*.79-bearing*.21);
+            view.foliageTime=0.0f;
+            renderer_->resetTemporalHistory();
+            for (int i=0;i<24;++i) drawTerrain(view,{});
+            drawTerrain(view,{},opts_.captures/name,true);
+        };
+        const Vec fieldCenter=planet_.surface(unit(origin+bearing*62));
+        captureCommunity("meadow-communities.bmp",origin+radial*11.5-bearing*3,fieldCenter);
+
+        Vec closeStand=origin;
+        double strongest=-1;
+        for (int y=-20;y<=20;y+=2) for (int x=-20;x<=20;x+=2) {
+            const Vec dir=unit(origin+axes[0]*x+axes[1]*y);
+            const double fox=meadowCommunity(dir*planetRadius,seed).foxtail;
+            if (fox>strongest) {
+                strongest=fox;
+                closeStand=planet_.surface(dir);
+            }
+        }
+        const Vec closeEyeOnGround=planet_.surface(unit(closeStand-bearing*6));
+        captureCommunity("meadow-foxtail.bmp",closeEyeOnGround+radial*1.7,closeStand+radial*.78);
+        std::optional<ModelTransform> shrub;
+        double closest=std::numeric_limits<double>::infinity();
+        for (const auto& item:ecology_->snapshot()->instances) {
+            if (item.kind!=unsigned(PlantKind::Shrub) && item.kind!=unsigned(PlantKind::BerryShrub)) continue;
+            const auto pose=ecologyModelTransform(item);
+            const double distance=length(pose.position-origin);
+            if (distance<closest) { closest=distance; shrub=pose; }
+        }
+        if (shrub) {
+            const Vec bushEye=planet_.surface(unit(shrub->position-bearing*2.65));
+            captureCommunity("meadow-shrub.bmp",bushEye+radial*1.55,shrub->point({0,0,.69}));
         }
         return 0;
     }

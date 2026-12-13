@@ -191,21 +191,28 @@ float4 deferredPS(Sky input) : SV_Target {
     normal=normalize(shadedNormal.xyz);roughness=shadedNormal.w;
     const float4 resolved=resolvedMaterialColor.Load(int3(pixel,0));
     albedo=resolved.rgb;
-    float diffuse = max(0, dot(normal, sunlight.xyz));
+    const float sunDot=dot(normal,sunlight.xyz);
+    float diffuse=max(0,sunDot),ambient=.12;
+    const bool grass=code==252 && gMotion.Load(int3(pixel,0)).w>256.5;
     float shadow = visibility(relative, shadowNormal, viewDepth);
     if (terrainParams.x > 2.5) {
         shadow=min(shadow,ecologyDistanceVisibility(relative,distance));
         float canopy=0;
         if (code<252 && sunlight.w<.5) canopy=resolved.a;
-        else if (code==252 && gMotion.Load(int3(pixel,0)).w>256.5) canopy=1;
+        else if (grass) canopy=1;
         shadow=min(shadow,ecologyGroundVisibility(relative,viewDepth,distance,canopy));
     }
     if (code < 252) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
-    if (code == 252) diffuse += .23 * max(0, -dot(normal,sunlight.xyz));
+    if (grass) {
+        // Thin blades receive diffuse light from both sides and retain
+        // luminance as their geometric normals move through grazing angles.
+        diffuse=lerp(diffuse,saturate((sunDot+.47)/1.47),.78)+.17*saturate(-sunDot);
+        ambient=.179;
+    } else if (code==252) diffuse+=.23*saturate(-sunDot);
     float3 eyeDirection = -viewDirection;
     float3 halfVector = normalize(sunlight.xyz + eyeDirection);
     float specular = pow(saturate(dot(normal, halfVector)), lerp(96, 8, roughness)) * 0.08;
-    float3 radiance = albedo * (0.12 + 1.8 * diffuse * shadow) + specular * shadow;
+    float3 radiance=albedo*(ambient+1.8*diffuse*shadow)+specular*shadow;
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
         const float ice=(1-smoothstep(.39,.61,roughness))*smoothstep(.024,.085,albedo.b-albedo.r);
         const float grazing=1-saturate(dot(normal,eyeDirection));

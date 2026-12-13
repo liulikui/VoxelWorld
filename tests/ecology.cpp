@@ -211,6 +211,36 @@ int main() {
             check(generateEcologyTile(*planet, 42, ecologyTileAt({1,0,0})).empty(), "existing planets contain no ecology instances");
         const Vec right = unit(Vec{1.000001,1,0}), left = unit(Vec{1,1.000001,0});
         check(ecologyTileAt(right).face != ecologyTileAt(left).face, "cube face ownership is canonical");
+        {
+            const auto seed=meadowCommunitySeed(42);
+            const Vec seamUp=unit(Vec{1,1,.18});
+            const Vec crossFace=unit(Vec{1,-1,0});
+            const auto sample=[&](double distance) {
+                return meadowCommunity(unit(seamUp+crossFace*(distance/planetRadius))*planetRadius,seed);
+            };
+            check(std::abs(sample(.002).foxtail-sample(-.002).foxtail)<.001,
+                  "meadow community is continuous across cube faces");
+            const auto tile=ecologyTileAt(first.ecologySite(Biome::Grassland));
+            std::array<unsigned,3> total{},fox{};
+            for (int y=-2;y<=2;++y) for (int x=-2;x<=2;++x) {
+                for (const auto& item:generateEcologyTile(first,42,{tile.face,tile.u+x,tile.v+y},1u<<2)) {
+                    const auto location=position(item);
+                    const Vec direction=unit(location);
+                    if (foxtailHabitat(first.climate(direction,length(location)-planetRadius).moisture)<.6) continue;
+                    const double presence=meadowCommunity(direction*planetRadius,seed).foxtail;
+                    const int zone=presence>=.78?2:presence>=.2 && presence<=.46?1:presence<.04?0:-1;
+                    if (zone<0) continue;
+                    ++total[zone];
+                    fox[zone]+=item.kind==unsigned(PlantKind::Foxtail);
+                }
+            }
+            check(*std::min_element(total.begin(),total.end())>100,"seeded meadow covers grass, edges and colony centers");
+            const auto fraction=[&](unsigned i) { return double(fox[i])/total[i]; };
+            check(fraction(0)>0 && fraction(0)<.04 && fraction(1)>.09 && fraction(1)<.43 && fraction(2)>.48,
+                  "the planted colony fades from a foxtail majority to occasional single clusters");
+            std::cout << "Foxtail share in grass, colony edge, colony center: "
+                      << fraction(0) << ", " << fraction(1) << ", " << fraction(2) << ".\n";
+        }
 
         EcologyStream stream(first, 42);
         const auto firstSite = first.surface(first.ecologySite(Biome::Forest));
@@ -310,11 +340,20 @@ int main() {
             for (unsigned tier=0; tier<ecologyTiers; ++tier) checkSolidGrass(meshes,meshes.ranges[tier*plantKinds+kind]);
         }
         const auto tree = unsigned(PlantKind::Broadleaf);
+        const auto shrub=unsigned(PlantKind::Shrub);
+        check(meshes.pivots.size()<65536,"opaque foliage fits the shared GPU pivot indices");
+        for (const auto kind:{tree,shrub}) {
+            std::cout << (kind==tree?"Broadleaf":"Shrub") << " triangles by LOD:";
+            for (unsigned tier=0;tier<ecologyTiers;++tier)
+                std::cout << ' ' << meshes.ranges[tier*plantKinds+kind].count/3;
+            std::cout << ".\n";
+        }
         for (unsigned kind=0; kind<plantKinds; ++kind) if (ecologyTree(PlantKind(kind)) ||
             (kind>=unsigned(PlantKind::Fern) && kind<=unsigned(PlantKind::BerryShrub))) {
             check(meshes.ranges[kind].count > meshes.ranges[plantKinds+kind].count &&
                   meshes.ranges[plantKinds+kind].count > meshes.ranges[2*plantKinds+kind].count,
                   "each woody species has three distinct geometric LODs");
+            std::array<double,ecologyTiers> leafArea{};
             for (unsigned tier=0;tier<ecologyTiers;++tier) {
                 const auto range=meshes.ranges[tier*plantKinds+kind];
                 unsigned leaves=0;
@@ -323,11 +362,22 @@ int main() {
                     const auto material=EcologySurface(vertex.surfaceAndPivot>>16);
                     if (material==EcologySurface::Bark || material==EcologySurface::BirchBark) continue;
                     ++leaves;
+                    check(material==EcologySurface::Flat,"woody foliage uses opaque geometry at every LOD");
                     check(meshes.pivots[vertex.surfaceAndPivot&65535].level==4,
                           "all woody foliage inherits a four-level pivot chain");
+                    if ((i-range.first)%3 == 0) {
+                        const auto point=[&](unsigned offset) {
+                            const auto& p=meshes.vertices[i+offset].position;
+                            return Vec{p[0],p[1],p[2]};
+                        };
+                        leafArea[tier]+=.5*length(cross(point(1)-point(0),point(2)-point(0)));
+                    }
                 }
-                check(leaves>0, "every woody LOD retains a canopy");
+                check(leaves>12, "every woody LOD retains a canopy");
             }
+            if (kind==tree || kind==shrub || kind==unsigned(PlantKind::Pine) || kind==unsigned(PlantKind::Willow))
+                check(leafArea[1]>=.37*leafArea[0] && leafArea[2]>=.17*leafArea[0],
+                      "simplified tree and shrub LODs retain leaf area");
         }
         unsigned maxDepth = 0;
         for (unsigned i=1;i<meshes.pivots.size();++i) {
@@ -342,21 +392,9 @@ int main() {
             check((v.surfaceAndPivot & 65535) < meshes.pivots.size() &&
                   (v.surfaceAndPivot >> 16) < unsigned(EcologySurface::Count), "vertex references valid foliage data");
         const auto textures = makeEcologyTextures();
-        const auto& leaves = textures[unsigned(EcologySurface::Foliage)-1].front().pixels;
-        unsigned transparent=0, opaque=0;
-        for (std::size_t i=3;i<leaves.size();i+=4) { transparent += leaves[i]<12; opaque += leaves[i]>240; }
-        check(transparent > 128 && opaque > 128, "leaf texture has actual holes and solid foliage");
-        const auto coverage = [](const EcologyTextureLevel& mip) {
-            unsigned covered=0;
-            for (std::size_t i=3;i<mip.pixels.size();i+=4) covered+=mip.pixels[i]>=100;
-            return double(covered)/(mip.edge*mip.edge);
-        };
-        for (const auto material : {EcologySurface::Foliage,EcologySurface::BirchFoliage,EcologySurface::Needles}) {
-            const auto& mips=textures[unsigned(material)-1];
-            const auto target=coverage(mips.front());
-            for (const auto& mip : mips) if (mip.edge>=16)
-                check(std::abs(coverage(mip)-target)<.055, "leaf texture maintains coverage through mip levels");
-        }
+        for (const auto& mips:textures) for (const auto& mip:mips)
+            for (std::size_t i=3;i<mip.pixels.size();i+=4)
+                check(mip.pixels[i]==255,"retained ecology textures are opaque");
         EcologyGpuInstance oak{};
         oak.kind=tree; oak.hi[2]=float(planetRadius); oak.up[2]=oak.scale=oak.from=oak.to=1;
         const Vec receiver{0,0,planetRadius};

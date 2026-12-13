@@ -9,17 +9,21 @@ namespace voxel {
 enum class PlantKind {
     Grass, Meadow, Tussock, Clover, Carpet, Fern, Shrub, DryScrub, BerryShrub,
     Broadleaf, Birch, Pine, Shale, Pebbles, Boulder,
-    Silvergrass, Rush, Lupine, Goldenrod, Iris, Maple, Willow, Count
+    Silvergrass, Rush, Lupine, Goldenrod, Iris, Maple, Willow, Foxtail, Count
 };
 constexpr unsigned plantKinds = unsigned(PlantKind::Count);
 constexpr bool ecologyTree(PlantKind kind) {
     return (kind>=PlantKind::Broadleaf && kind<=PlantKind::Pine) || kind==PlantKind::Maple || kind==PlantKind::Willow;
 }
 constexpr bool ecologyHerb(PlantKind kind) {
-    return kind<=PlantKind::Carpet || (kind>=PlantKind::Silvergrass && kind<=PlantKind::Iris);
+    return kind<=PlantKind::Carpet || (kind>=PlantKind::Silvergrass && kind<=PlantKind::Iris) || kind==PlantKind::Foxtail;
 }
 constexpr bool ecologyRock(PlantKind kind) { return kind>=PlantKind::Shale && kind<=PlantKind::Boulder; }
-constexpr Vec meadowPatchAxis{.083,-.037,.061}, meadowPatchAcross{-.041,.062,.028};
+struct MeadowCommunity { double foxtail, flower, plume; };
+std::uint32_t meadowCommunitySeed(std::uint64_t seed);
+Vec meadowCommunityCoordinates(Vec position);
+MeadowCommunity meadowCommunity(Vec referenceSurface, std::uint32_t seed);
+double foxtailHabitat(double moisture);
 constexpr unsigned ecologyTiers = 3;
 constexpr float ecologyFadeSeconds = 2.1f;
 constexpr std::array ecologyFocusRanges{1075.0, 590.0, 345.0, 560.0, 76.0};

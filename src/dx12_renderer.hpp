@@ -30,6 +30,7 @@ struct Camera {
     std::optional<std::uint32_t> selectedEcologyIndex;
     std::optional<unsigned> ecologyPreviewLod;
     std::uint64_t cloudWeatherSeed{};
+    std::uint32_t meadowSeed{};
 };
 
 struct EcologyDrawStats {

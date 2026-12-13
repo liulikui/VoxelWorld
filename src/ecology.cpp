@@ -26,6 +26,21 @@ double smooth(double lo, double hi, double x) {
     return t * t * (3 - 2 * t);
 }
 
+Vec communityNoise(Vec p,std::uint32_t seed) {
+    const std::array cell{int(std::floor(p.x)),int(std::floor(p.y)),int(std::floor(p.z))};
+    Vec f{p.x-cell[0],p.y-cell[1],p.z-cell[2]};
+    for (int axis=0;axis<3;++axis) f[axis]=f[axis]*f[axis]*(3-2*f[axis]);
+    Vec result;
+    for (int z=0;z<2;++z) for (int y=0;y<2;++y) for (int x=0;x<2;++x) {
+        auto h=(std::uint32_t(cell[0]+x)*0x8da6b343u)^(std::uint32_t(cell[1]+y)*0xd8163841u)^
+               (std::uint32_t(cell[2]+z)*0xcb1ab31fu)^seed;
+        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+        const double weight=(x?f.x:1-f.x)*(y?f.y:1-f.y)*(z?f.z:1-f.z)/255;
+        result=result+Vec{double(h&255u),double((h>>8)&255u),double((h>>16)&255u)}*weight;
+    }
+    return result;
+}
+
 Vec onFace(int face, double u, double v) {
     Vec direction;
     const int axis = face / 2;
@@ -126,6 +141,26 @@ std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double 
 
 } // namespace
 
+std::uint32_t meadowCommunitySeed(std::uint64_t seed) {
+    return std::uint32_t(mix(seed^0x461fe53b2a51f90dULL));
+}
+
+Vec meadowCommunityCoordinates(Vec position) {
+    // Match meadowCommunityCoordinates in ecology_meadow.hlsli.
+    return {dot(position,{1,.31,-.24})/94,dot(position,{-.27,1,.19})/59,dot(position,{.22,-.18,1})/79};
+}
+
+MeadowCommunity meadowCommunity(Vec referenceSurface,std::uint32_t seed) {
+    const Vec p=meadowCommunityCoordinates(referenceSurface);
+    const Vec n=communityNoise(p,seed)*.82+communityNoise(p*2,seed^0x67a91df3u)*.18;
+    const double fox=smooth(.43,.72,n.x);
+    return {fox,smooth(.54,.83,n.y)*(1-.91*fox),smooth(.59,.86,n.z)*(1-.84*fox)};
+}
+
+double foxtailHabitat(double moisture) {
+    return smooth(.29,.38,moisture)*(1-smooth(.51,.65,moisture));
+}
+
 float ecologyTime() {
     static const auto start = Clock::now();
     return std::chrono::duration<float>(Clock::now() - start).count();
@@ -157,9 +192,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
     const double u0 = edge(key.u, width), u1 = edge(key.u + 1, width);
     const double v0 = edge(key.v, width), v1 = edge(key.v + 1, width);
     const Vec center = tileCenter(key, width);
-    const Vec patchOrigin = center*planetRadius;
-    const double patchPhase = std::remainder(dot(patchOrigin,meadowPatchAxis),tau);
-    const double patchAcross = std::remainder(dot(patchOrigin,meadowPatchAcross),tau);
+    const auto communitySeed=meadowCommunitySeed(seed);
     const int axis = key.face / 2;
     const double areaScale = std::pow(std::abs(center[axis]), 3) * (u1 - u0) * (v1 - v0) / (width * width);
     constexpr int grids[]{9, 16, 48, 25, 49};
@@ -181,6 +214,8 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
             const double dry = 1 - smooth(0.25, 0.46, climate.moisture);
             const double rocky = smooth(0.43, 0.73, climate.rock);
             const double r = rand01(hash ^ 7907);
+            const double shadeRandom=rand01(hash^195);
+            double shade=.78+.38*shadeRandom;
             PlantKind kind;
             double probability, size;
             if (family == 0) {
@@ -208,9 +243,8 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                 size = 0.49 + 0.95 * r;
             } else if (family == 2) {
                 probability = plant * elevation.grass * smooth(.25, .40, climate.moisture) * (.70 + .30 * smooth(.10,.83,patch));
-                kind = r < .10 ? PlantKind::Meadow : r < .23 ? PlantKind::Clover :
-                       r < .47 ? PlantKind::Tussock : PlantKind::Grass;
-                size = .64 + .85 * r;
+                kind = PlantKind::Grass;
+                size = .61 + .51 * r;
             } else if (carpet) {
                 probability = plant * elevation.grass * smooth(.27,.36,climate.moisture) * (.92 + .08 * patch);
                 kind = PlantKind::Carpet;
@@ -223,22 +257,37 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                 size = 0.48 + 1.10 * r;
             }
             if (rand01(hash ^ 12457) > probability) continue;
-            if (family == 2) {
-                const Vec offset = (dir-center)*planetRadius;
-                const double along = patchPhase + dot(offset,meadowPatchAxis);
-                const double across = patchAcross + dot(offset,meadowPatchAcross);
-                const double drift = .58*std::sin(along+.8*std::sin(across)) + .42*std::cos(across);
-                const double seedMix = rand01(hash ^ 29305);
-                const double wet = climate.moisture;
-                if (seedMix < .76*smooth(.15,.56,drift)*smooth(.32,.40,wet)*(1-smooth(.57,.67,wet))) {
-                    kind = PlantKind::Silvergrass;
-                    size = (.70+.44*r) * (.92+.19*patch);
-                } else if (seedMix < .68*smooth(.12,.49,-drift)*smooth(.36,.43,wet)) {
-                    kind = wet > .58 ? PlantKind::Iris : PlantKind::Lupine;
-                    size = .67+.56*r;
-                } else if (seedMix < .13 + .41*smooth(.66,1.0,patch)) {
-                    kind = wet > .61 ? PlantKind::Rush : PlantKind::Goldenrod;
-                    size = .65+.54*r;
+            if (family==2 || carpet) {
+                const auto community=meadowCommunity(dir*planetRadius,communitySeed);
+                const double wet=climate.moisture;
+                const double fox=community.foxtail*foxtailHabitat(wet);
+                // The existing instance shade word carries plant tone and
+                // colony color, leaving the 64-byte instance layout intact.
+                shade=(1u<<16)|(unsigned(std::lround(255*fox))<<8)|unsigned(std::lround(255*shadeRandom));
+                if (carpet) {
+                    // The tall grasses keep a short understory, with fewer
+                    // hidden blades in the center of a dense colony.
+                    if (rand01(hash^9017)<.14*fox) continue;
+                    size*=1-.18*fox;
+                } else {
+                    const double foxtail=(.009+.84*community.foxtail)*foxtailHabitat(wet);
+                    const double flower=.28*community.flower*smooth(.34,.44,wet);
+                    const double plume=.24*community.plume*smooth(.33,.49,wet);
+                    const double pick=rand01(hash^29305);
+                    if (pick<foxtail) {
+                        kind=PlantKind::Foxtail;
+                        size=(.67+.39*r)*(.81+.30*fox);
+                    } else if (pick<foxtail+flower) {
+                        kind=wet>.59?PlantKind::Iris:climate.temperature<12?PlantKind::Lupine:PlantKind::Goldenrod;
+                        size=.59+.45*r;
+                    } else if (pick<foxtail+flower+plume) {
+                        kind=wet>.64?PlantKind::Rush:PlantKind::Silvergrass;
+                        size=.64+.32*r;
+                    } else if (r<.09*community.flower) {
+                        kind=PlantKind::Clover;
+                    } else if (r>.97 && wet<.37) {
+                        kind=PlantKind::Tussock;
+                    }
                 }
             }
             const bool rock=family==3;
@@ -252,7 +301,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
             const double angle=tau*rand01(hash^7719);
             const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?.36:.085;
             const Vec anchor=ground-(rock?normal:dir)*sink;
-            result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):.78+.38*rand01(hash^195)));
+            result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):shade));
             if (ids) {
                 // Cube coordinates fit in 18 signed bits at the 80 m tile width.
                 constexpr std::uint64_t mask = (1u << 18) - 1;

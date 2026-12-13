@@ -89,18 +89,24 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     canopy=turf*(1-stoneBlend);
 
     const float wind=.5+(meadowGust(relative,ecologyWind.x)-.5)*ecologyWind.z*(1-smoothstep(3.5,13,footprint));
-    const float drift=meadowPlantDrift(relative,radial);
     const float trees=smoothstep(.50,.70,wet)*smoothstep(0,12,warm);
-    const float silver=smoothstep(.15,.56,drift)*smoothstep(.32,.40,wet)*(1-smoothstep(.57,.67,wet));
-    const float flowers=smoothstep(.12,.49,-drift)*smoothstep(.36,.43,wet);
+    float3 community=float3(.27,.14,.09);
+    [branch] if (turf>.018 && footprint<84) community=meadowCommunities(relative,radial,footprint);
+    const float fox=community.x*smoothstep(.29,.38,wet)*(1-smoothstep(.51,.65,wet));
+    const float flowers=community.y*smoothstep(.34,.44,wet);
+    const float silver=community.z*smoothstep(.40,.55,wet);
+    canopy=saturate(canopy*(.88+.22*fox));
     float feather=1;
     [branch] if (turf>.12 && footprint<4.4) {
         const float tufts=rockFaultNoise(relative,1);
         feather=1+(tufts-.5)*.38*(1-smoothstep(.19,4.4,footprint));
     }
-    const float3 meadow=lerp(float3(.113,.213,.041),float3(.261,.345,.079),
+    const float3 meadow=lerp(float3(.082,.174,.041),float3(.213,.319,.067),
                              saturate(.13+.33*province+.22*patch+.38*wind))*feather;
-    const float3 growth=lerp(lerp(meadow,float3(.29,.268,.127),.21*silver)+flowers*float3(.019,-.023,.033),
+    const float3 seeds=lerp(float3(.176,.255,.055),float3(.272,.298,.086),.39+.44*wind+.17*patch);
+    const float3 meadowPlants=lerp(meadow,seeds,.67*fox);
+    const float3 bloom=(warm<12?float3(.013,-.011,.033):float3(.037,.016,.004))*flowers;
+    const float3 growth=lerp(lerp(meadowPlants,float3(.29,.268,.127),.26*silver)+bloom,
                              float3(.091,.181,.058)*(.73+.52*bench),trees);
     const float arid=1-smoothstep(.20,.46,wet);
     const float3 rubble=lerp(lerp(float3(.174,.162,.130),float3(.307,.280,.218),patch),

@@ -48,6 +48,8 @@ cbuffer Camera : register(b0) {
     float4 stormState[3]; // visibility and shape phase
     uint4 ecologySelection; // tagged index for the outline, preview LOD plus one
     float4 cloudSea; // strength after weather texture publication
+    int3 meadowCommunityCell; uint meadowSeed;
+    float4 meadowCommunityOrigin;
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

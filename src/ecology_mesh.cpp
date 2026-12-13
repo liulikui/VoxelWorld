@@ -8,7 +8,7 @@ namespace {
 constexpr double pi = 3.141592653589793;
 constexpr double tau = 2 * pi;
 constexpr Vec oakBark{.23,.154,.101}, birchBark{.59,.56,.49}, pineBark{.24,.162,.112};
-constexpr Vec grassGreen{.21,.33,.073}, oakGreen{.089,.174,.049}, birchGreen{.133,.224,.062};
+constexpr Vec grassGreen{.154,.285,.065}, oakGreen{.089,.174,.049}, birchGreen{.133,.224,.062};
 constexpr Vec pineGreen{.049,.102,.067}, shrubGreen{.102,.199,.058}, dryTint{.22,.257,.13};
 constexpr Vec rockGray{.377,.337,.281};
 
@@ -48,12 +48,6 @@ struct Builder {
 
     void tri(Vec a, Vec b, Vec c, Vec tint, Vec normal, UV ua = {}, UV ub = {}, UV uc = {}) {
         vertex(a,normal,tint,ua); vertex(b,normal,tint,ub); vertex(c,normal,tint,uc);
-    }
-
-    void card(Vec center, Vec x, Vec y, Vec tint, Vec n) {
-        const Vec a = center - x - y, b = center + x - y, c = center + x + y, d = center - x + y;
-        tri(a,b,c,tint,n,{0,1},{1,1},{1,0});
-        tri(a,c,d,tint,n,{0,1},{1,0},{0,0});
     }
 
     void tube(Vec a, Vec b, double radius, double end, Vec tint, int sides) {
@@ -120,28 +114,30 @@ struct Builder {
     }
 
     // The lobes, curvature and center ridge are actual leaf geometry.
-    void lamina(Vec origin, Vec direction, double lengthM, double width, Vec tint, unsigned seed, PlantKind kind) {
+    void lamina(Vec origin,Vec direction,double lengthM,double width,Vec tint,unsigned seed,PlantKind kind,unsigned tier) {
         surface=EcologySurface::Flat;
         const Vec forward=unit(direction);
         const Vec side=unit(cross(forward,Vec{0,0,1}),{0,1,0});
         const Vec normal=unit(cross(side,forward));
-        constexpr int segments=7, columns=4;
+        const int segments=tier==0?9:tier==1?4:2,columns=tier==0?4:2;
         const bool maple=kind==PlantKind::Maple,birch=kind==PlantKind::Birch,willow=kind==PlantKind::Willow;
+        const bool fern=kind==PlantKind::Fern;
         const double wave=noise(seed+29)*tau;
         struct LeafVertex { Vec p,n,color; };
         const auto point=[&](double t,double u) {
-            const double belly=t==0||t==1?0:std::pow(std::sin(pi*t),willow?.78:.68);
-            const double lobes=1+(maple?.35:birch?.08:.16)*std::sin((maple?6:birch?24:10)*pi*t);
-            const double curve=.21*t*t+.047*std::sin(t*pi);
-            return origin+forward*(lengthM*t)+side*(width*belly*(u*lobes+.095*std::sin(4*t+wave)))+
-                   normal*(lengthM*curve+width*belly*(.25*(1-u*u)+.10*u*std::sin(8*t+wave)));
+            const double belly=t==0||t==1?0:std::pow(std::sin(pi*t),willow?.82:fern?.95:.65)*(1.20-.34*t);
+            const double lobes=1+(maple?.32:birch?.13:.095)*std::sin((maple?7:birch?18:8)*pi*t+.48*u);
+            const double curve=.19*t*t+.052*std::sin(t*pi)+.055*std::sin(4*t+wave)*t*t;
+            const double twist=(.12+.19*noise(seed+19))*u*std::sin(4*t+wave);
+            return origin+forward*(lengthM*t)+side*(width*belly*(u*lobes+.11*std::sin(5*t+wave)))+
+                   normal*(lengthM*curve+width*belly*(.31*(1-u*u)+twist));
         };
-        LeafVertex grid[segments+1][columns+1];
+        LeafVertex grid[10][5];
         for (int y=0;y<=segments;++y) for (int x=0;x<=columns;++x) {
             const double t=double(y)/segments,u=2.0*x/columns-1;
             const Vec along=point(std::min(1.0,t+.012),u)-point(std::max(0.0,t-.012),u);
             const Vec widthVector=point(t,u+.012)-point(t,u-.012);
-            const double veins=.023*std::sin(t*46-7*std::abs(u))+.11*(1-std::min(1.0,4*std::abs(u)));
+            const double veins=.036*std::cos(t*54-10*std::abs(u))+.14*(1-std::min(1.0,4*std::abs(u)));
             grid[y][x]={point(t,u),unit(cross(widthVector,along),normal),tint*(.90+veins+.09*t)};
         }
         const auto emit=[&](int y,int x) { const auto& p=grid[y][x]; vertex(p.p,p.n,p.color,{}); };
@@ -182,7 +178,7 @@ struct Builder {
     void grass(PlantKind kind, unsigned tier) {
         const bool carpet = kind == PlantKind::Carpet, flowers = kind == PlantKind::Meadow;
         const bool clover = kind == PlantKind::Clover, tussock = kind == PlantKind::Tussock;
-        const int blades = tier == 0 ? (carpet ? 15 : tussock ? 19 : 13) : tier == 1 ? 7 : 5;
+        const int blades = tier == 0 ? (carpet ? 17 : tussock ? 19 : 13) : tier == 1 ? 7 : 5;
         const auto baseTint = (tussock ? Vec{.25,.335,.078} : clover ? Vec{.15,.32,.083} : grassGreen);
         surface = EcologySurface::Flat;
         for(int i=0;i<blades;++i) {
@@ -191,7 +187,7 @@ struct Builder {
             const Vec along{std::cos(a),std::sin(a),0}, crosswise{-along.y,along.x,0};
             const Vec root = along*r - Vec{0,0,.06};
             const double height = (carpet?.61:clover?.30:tussock?.84:.67) * (.56+.77*noise(seed+117));
-            const double width = (tussock?.024:carpet?.030:.032) * (.74+.47*noise(seed+311)) * (1+.61*tier);
+            const double width = (tussock?.024:carpet?.021:.027) * (.74+.47*noise(seed+311)) * (1+.61*tier);
             const Vec rise{0,0,height};
             const Vec lean = along*(height*(.18+.59*noise(seed+151))) + crosswise*(height*(noise(seed+213)-.5)*.22);
             const Vec tip = root+rise+lean;
@@ -242,11 +238,36 @@ struct Builder {
         }
     }
 
+    void foxtailSpike(Vec base,Vec axis,Vec side,double length,double width,Vec tint,
+                      unsigned seed,unsigned tier) {
+        seedHead(base,axis*length,side,width*(tier==2?.89:.61),tint*.81,tier);
+        const int spikelets=tier==0?40:tier==1?14:4;
+        const Vec ridge=cross(axis,side);
+        for (int i=0;i<spikelets;++i) {
+            const double t=(i+.56)/spikelets;
+            const double spin=i*2.39996323+noise(seed+21)*tau;
+            const Vec radial=side*std::cos(spin)+ridge*std::sin(spin);
+            const double taper=std::pow(std::sin(pi*t),.39);
+            const Vec root=base+axis*(length*t)+radial*(width*.59*taper);
+            const Vec rise=axis*(.014+.015*taper)+radial*(.008+.009*taper);
+            const Vec across=cross(axis,radial);
+            const Vec color=tint*(.79+.28*noise(seed+53*i))+
+                            Vec{.032,.023,.006}*(.22+.78*t);
+            seedHead(root,rise,across,width*(.19+.13*taper),color,2);
+            if (tier>0 && (tier==2 || i%2)) continue;
+            const double reach=.017+.014*noise(seed+17*i+8);
+            blade(root+rise*.74,axis*(reach*.82),radial*reach,across,.0018,.0012,
+                  color*(1.02+.17*noise(seed+19*i)),2);
+        }
+    }
+
     void flowering(PlantKind kind, unsigned tier) {
         const bool plume=kind==PlantKind::Silvergrass, rush=kind==PlantKind::Rush;
         const bool lupine=kind==PlantKind::Lupine, iris=kind==PlantKind::Iris;
-        const double height=plume?1.80:rush?1.43:lupine?1.04:iris?.90:1.26;
-        const Vec leaf=plume?Vec{.252,.297,.099}:rush?Vec{.162,.266,.100}:Vec{.118,.234,.089};
+        const bool foxtail=kind==PlantKind::Foxtail;
+        const double height=plume?1.80:rush?1.43:lupine?1.04:iris?.90:foxtail?1.47:1.26;
+        const Vec leaf=plume?Vec{.252,.297,.099}:rush?Vec{.162,.266,.100}:
+                       foxtail?Vec{.235,.350,.083}:Vec{.118,.234,.089};
         const int stems=tier==0?(plume?9:7):tier==1?4:2;
         const int leaves=tier==0?3:tier==1?2:1;
         surface=EcologySurface::Flat;
@@ -259,8 +280,8 @@ struct Builder {
             const Vec rise{0,0,h};
             const Vec lean=ray*h*(plume?.29:rush?.12:.21);
             const auto axis=[&](double t) { return root+rise*t+lean*t*t; };
-            pivot=joint(root,plume?.23:rush?.19:.37,0,0,0);
-            blade(root,rise,lean,across,plume?.015:.019,.009,leaf,tier);
+            pivot=joint(root,plume?.23:rush?.19:foxtail?.43:.37,0,0,0);
+            blade(root,rise,lean,across,foxtail?.012:plume?.015:.019,.009,leaf,tier);
             for (int j=0;j<leaves;++j) {
                 const double spin=angle+2.39996323*j;
                 const Vec leafRay{std::cos(spin),std::sin(spin),0};
@@ -271,7 +292,14 @@ struct Builder {
                       iris?.049:plume?.031:.039,.007,leaf*(.85+.30*noise(seed+j)),tier);
             }
             const Vec top=axis(1);
-            if (plume || rush) {
+            if (foxtail) {
+                const Vec direction=unit(rise+lean*2+ray*.17);
+                const double length=.172+.107*noise(seed+31);
+                const Vec center=top-direction*(length*.31);
+                const double ripe=noise(seed+61);
+                const Vec color=(Vec{.44,.43,.137}+Vec{.19,.062,.018}*ripe)*(.83+.31*noise(seed+51));
+                foxtailSpike(center,direction,across,length,.022+.009*noise(seed+27),color,seed,tier);
+            } else if (plume || rush) {
                 const Vec color=plume?Vec{.71,.626,.477}:Vec{.246,.146,.069};
                 const Vec feather=unit(rise+lean*2)*(plume?.39+.11*noise(seed+32):.26);
                 seedHead(top-feather*.52,feather,across,plume?.042:.031,color,tier);
@@ -300,27 +328,13 @@ struct Builder {
         }
     }
 
-    void leafy(Vec crown, Vec direction, Vec tint, EcologySurface texture, double size, unsigned seed, int cards) {
-        surface = texture;
-        for(int i=0;i<cards;++i) {
-            const double a = i*2.39996323 + noise(seed)*tau;
-            const Vec u{std::cos(a),std::sin(a),0};
-            const Vec v = unit(Vec{0,0,1}*(.58+.39*noise(seed+unsigned(i)*18))+cross(Vec{0,0,1},u)*.65);
-            const Vec center = crown + u*(.45*size*noise(seed+unsigned(i)*31)) + direction*(.30*size*noise(seed+unsigned(i)*7));
-            const Vec color = tint * (.78+.25*noise(seed+unsigned(i)*13));
-            // Broad leaf cards carry depth-oriented normals for canopy shading.
-            const Vec n = unit(unit(cross(u,v))*.35 + unit(center-crown+Vec{0,0,size*.28})*.65);
-            card(center,u*size*(.76+.23*noise(seed+unsigned(i)*43)),v*size,color,n);
-        }
-    }
-
-
     // Main stem, side shoot and each visible leaf all retain local pivots.
     void shoot(Vec base,Vec tip,unsigned parent,unsigned seed,unsigned tier,PlantKind kind,
-               Vec tint,EcologySurface wood,EcologySurface foliage,double radius,double leafSize) {
+               Vec tint,EcologySurface wood,double radius,double leafSize) {
         const bool pine=kind==PlantKind::Pine, willow=kind==PlantKind::Willow, dry=kind==PlantKind::DryScrub;
         const Vec along=unit(tip-base);
         const Vec lateral=unit(cross(along,{0,0,1}),{1,0,0});
+        const Vec transverse=cross(along,lateral);
         const Vec curl=(Vec{0,0,willow?.16:.1}+lateral*(noise(seed+51)-.5)*.27)*length(tip-base);
         const auto shape=[&](double t) { return base+(tip-base)*t+curl*(4*t*(1-t)); };
         const unsigned twig=joint(base,pine?.13:.17,parent,noise(seed+31)*tau,.23);
@@ -332,34 +346,44 @@ struct Builder {
             return;
         }
         woody(shape,taper,tier==0?4:2,tier==0?8:4,seed,tint*.55);
-        if (tier!=0) {
-            const auto crown=shape(.79);
-            pivot=joint(crown,.19,twig,noise(seed+13)*tau,.58);
-            leafy(crown,along,tint,foliage,leafSize*(tier==1?1.74:2.36),seed,tier==1?3:2);
-            return;
-        }
-        const int leaves=pine?14:18;
+        const int fullLeaves=pine?16:kind==PlantKind::Fern?20:22;
+        const int leaves=tier==0?fullLeaves:tier==1?12:8;
+        // Coarse LODs lose whole branches and twigs as well as individual leaves.
+        // Give the remaining blades more area and simplify their silhouettes.
+        const double spread=tier==0?1:tier==1?2.04:2.83;
+        const double needleWidth=pine?(tier==0?.047:tier==1?.064:.078):.050;
         for (int i=0;i<leaves;++i) {
-            const unsigned k=seed+unsigned(i)*47;
-            const double t=(i+.4+.27*noise(k+3))/leaves;
-            const Vec anchor=shape(.16+.83*t);
-            const Vec side=lateral*(i%2?1:-1);
+            const int index=i*fullLeaves/leaves;
+            const unsigned k=seed+unsigned(index)*47;
+            const double t=(index+.4+.27*noise(k+3))/fullLeaves;
+            const Vec attach=shape(.12+.88*t);
+            const double turn=index*2.39996323+.8*noise(k+41);
+            const Vec side=lateral*std::cos(turn)+transverse*std::sin(turn);
             const double up=willow?-.65+.43*noise(k+5):-.35+.76*noise(k+5);
             const Vec aim=unit(along*(.22+.54*t)+side*(.58+.30*noise(k+7))+Vec{0,0,up});
-            const double size=leafSize*(.62+.74*noise(k+9))*(1-.38*t);
+            const double size=leafSize*(.53+.84*noise(k+9))*(1-.31*t)*spread;
             const Vec color=tint*(.63+.59*noise(k+11))+Vec{.026,.020,.004}*noise(k+15);
+            const Vec anchor=tier==0 && !pine && !dry?attach+aim*size*.23:attach;
+            if (tier==0 && !pine && !dry) {
+                pivot=twig;
+                surface=wood;
+                tube(attach,anchor,size*.015,size*.009,color*.73,4);
+            }
             pivot=joint(anchor,pine?.13:.25+.11*noise(k+17),twig,noise(k+29)*tau,pine?.40:.76);
             if (pine || dry) {
                 surface=EcologySurface::Flat;
-                for (int needle=0;needle<(pine?7:3);++needle) {
-                    const double spread=.17*(needle-(pine?3:1));
-                    const Vec s=unit(aim+side*spread+Vec{0,0,.43*(noise(k+needle)-.5)});
-                    blade(anchor,s*size,Vec{0,0,.032},unit(cross(s,{0,0,1}),side),size*(pine?.062:.042),size*.018,color,2);
+                const int needles=pine?(tier==0?8:tier==1?4:3):(tier==0?4:3);
+                for (int needle=0;needle<needles;++needle) {
+                    const double fan=.20*(needle-(needles-1)*.5);
+                    const Vec s=unit(aim+side*fan+Vec{0,0,.58*(noise(k+needle)-.5)});
+                    const Vec root=anchor+along*(size*.15*noise(k+17*needle));
+                    blade(root,s*size*(.68+.49*noise(k+31*needle)),Vec{0,0,.021},
+                          unit(cross(s,{0,0,1}),side),size*needleWidth,size*.015,color,2);
                 }
             } else {
-                const double aspect=willow?.106:kind==PlantKind::Birch?.26:.32;
-                lamina(anchor,aim,size,size*aspect,color,k,kind);
-                if (kind==PlantKind::BerryShrub && i%6==1) {
+                const double aspect=willow?(tier==0?.098:.12):kind==PlantKind::Birch?.265:kind==PlantKind::Fern?.209:.33;
+                lamina(anchor,aim,size,size*aspect,color,k,kind,tier);
+                if (tier<2 && kind==PlantKind::BerryShrub && index%6==1) {
                     const auto center=anchor+aim*.042-Vec{0,0,.032};
                     const double r=.019+.009*noise(k+37);
                     const Vec top=center+Vec{0,0,r},bottom=center-Vec{0,0,r};
@@ -377,9 +401,8 @@ struct Builder {
     }
 
     void bush(PlantKind kind,unsigned tier) {
-        const bool fern=kind==PlantKind::Fern,dry=kind==PlantKind::DryScrub,berries=kind==PlantKind::BerryShrub;
+        const bool fern=kind==PlantKind::Fern,dry=kind==PlantKind::DryScrub;
         const Vec tint=dry?dryTint:fern?Vec{.105,.205,.047}:shrubGreen;
-        const auto foliage=dry?EcologySurface::Scrub:berries?EcologySurface::Berries:EcologySurface::Foliage;
         const unsigned root=joint({},.075,0,.3,.08);
         for (int i=0;i<(fern?12:15);++i) {
             if (i%(tier==0?1:tier==1?2:4)!=0) continue;
@@ -401,7 +424,7 @@ struct Builder {
                 const double spread=(fern?.36:.46)*std::sin(pi*(.15+t*.82));
                 const Vec start=stem(t),end=start+side*(j%2?spread:-spread)+direction*(.14+.14*t)+
                     Vec{0,0,fern?-.06:.20+.15*noise(seed+j)};
-                shoot(start,end,branch,seed+unsigned(j)*61,tier,kind,tint,EcologySurface::Bark,foliage,.011,
+                shoot(start,end,branch,seed+unsigned(j)*61,tier,kind,tint,EcologySurface::Bark,.011,
                       fern?.145:dry?.112:.159);
             }
         }
@@ -415,7 +438,6 @@ struct Builder {
         const Vec bark=pine?pineBark:birch?birchBark:oakBark;
         const Vec tint=pine?pineGreen:birch?birchGreen:maple?Vec{.268,.114,.031}:willow?Vec{.112,.174,.060}:oakGreen;
         const auto wood=birch?EcologySurface::BirchBark:EcologySurface::Bark;
-        const auto foliage=pine?EcologySurface::Needles:birch?EcologySurface::BirchFoliage:EcologySurface::Foliage;
         const unsigned root=joint({},pine?.046:birch?.064:.041,0,.6,.038);
         const auto trunk=[&](double t) {
             return Vec{(maple?-1.15:willow?.68:birch?.37:.23)*t*t,
@@ -468,7 +490,7 @@ struct Builder {
                 const Vec aim=unit(outward*(.39+.33*b)+side*(j%2?.69:-.69)+Vec{0,0,lift});
                 const double lengthToTip=willow?extension*1.48:extension;
                 const double leafSize=(pine?.265:willow?.33:birch?.253:.35)*(.82+.34*noise(k+19));
-                shoot(base,base+aim*lengthToTip,branch,k,tier,kind,color,wood,foliage,
+                shoot(base,base+aim*lengthToTip,branch,k,tier,kind,color,wood,
                       girth*(.35-.16*b),leafSize);
             }
         }
@@ -518,79 +540,29 @@ struct Builder {
     }
 };
 
-struct Texel { double tone{}, alpha{}, berry{}; };
-struct Sprig { double x,y,cosine,sine,width,length,tint; };
-
-Texel lamina(double x,double y,bool birch) {
-    const double t=(y+.45)/.90;
-    if(t<0||t>1)return {};
-    const double s=std::sin(pi*t);
-    const double curve=.025*std::sin(7*t);
-    const double lobe=birch? .024*std::sin(112*t): .060*std::sin(48*t)*s;
-    const double half=(birch?.235:.248)*std::pow(s,birch?.82:.62)+lobe;
-    const double dist=std::abs(x-curve);
-    const double alpha=1-smooth(half-.012,half+.011,dist);
-    const double veins=std::exp(-42*std::abs(std::sin(36*(t-1.42*dist))))*.08+
-                       .21*std::exp(-dist*109);
-    const double tone=.76+.24*s-.34*dist+.062*std::sin(119*t+83*x)+veins;
-    return {tone,alpha,0};
-}
-
 std::vector<std::uint8_t> ecologyTexture(EcologySurface material,unsigned edge) {
-    const bool birch=material==EcologySurface::BirchLeaf || material==EcologySurface::BirchFoliage;
-    const bool needles=material==EcologySurface::Needles, dry=material==EcologySurface::Scrub;
-    std::vector<Sprig> leaves;
-    for(unsigned i=0;i<(needles?73u:dry?68u:108u);++i) {
-        const double t=double(i)/72, a=needles?(.96+(i%2)*1.31):noise(i*29+4)*tau;
-        const double y=needles?(.36-.71*t):((noise(i*40+7)-.5)*.80);
-        const double x=needles?((i%2?1:-1)*(.135+.13*std::sin(pi*t)))*(1-.47*t):
-                                  ((noise(i*53+17)-.5)*.80)*(1-.57*y*y);
-        leaves.push_back({x,y,std::cos(a),std::sin(a),needles?.031: .13+.16*noise(i*44+9),
-                          needles?.082+.16*(1-t):.115+.12*noise(i*53+2),.51+.49*noise(i*31+171)});
-    }
     std::vector<std::uint8_t> result(std::size_t(edge)*edge*4);
-    for(unsigned y=0;y<edge;++y) for(unsigned x=0;x<edge;++x) {
+    for (unsigned y=0;y<edge;++y) for (unsigned x=0;x<edge;++x) {
         const double u=(x+.5)/edge-.5,v=.5-(y+.5)/edge;
-        Texel tex;
-        if(material==EcologySurface::Leaf||material==EcologySurface::BirchLeaf) tex=lamina(u,v,birch);
-        else if(material==EcologySurface::Bark || material==EcologySurface::BirchBark) {
+        const double grain=noise(x+y*edge);
+        double tone;
+        if (material==EcologySurface::Rock) {
+            const double band=std::sin(36*v+4*std::sin(17*u+3*v));
+            tone=.79+.10*band+.09*grain+.07*std::sin(67*u-21*v);
+        } else {
             const double ridge=std::sin(101*u+2.8*std::sin(15*v+13*u)+.68*std::sin(51*u-12*v));
             const double fiber=std::sin(330*u+2.0*std::sin(63*v));
-            const double grain=noise(x+y*edge);
             if (material==EcologySurface::BirchBark) {
                 const double wrinkle=std::pow(std::max(0.0,std::sin(132*v+6*std::cos(13*u)+.8*fiber)),10);
-                tex={.88+.09*ridge+.06*grain-.62*wrinkle*smooth(-.7,.75,std::sin(37*u+24*v)),1,0};
+                tone=.88+.09*ridge+.06*grain-.62*wrinkle*smooth(-.7,.75,std::sin(37*u+24*v));
             } else {
-                tex={.64+.23*ridge+.11*fiber+.12*grain-.29*std::pow(std::max(0.0,-ridge),10),1,0};
+                tone=.64+.23*ridge+.11*fiber+.12*grain-.29*std::pow(std::max(0.0,-ridge),10);
             }
-        } else if(material==EcologySurface::Rock) {
-            const double band=std::sin(36*v+4*std::sin(17*u+3*v));
-            tex={.79+.10*band+.09*noise(x+y*edge)+.07*std::sin(67*u-21*v),1,0};
-        } else {
-            for(const auto& l:leaves) {
-                const double dx=u-l.x,dy=v-l.y;
-                if(std::abs(dx)>.15||std::abs(dy)>.15)continue;
-                const double xx=(dx*l.cosine-dy*l.sine)/l.width, yy=(dx*l.sine+dy*l.cosine)/l.length;
-                if(std::abs(xx)>.42||std::abs(yy)>.47)continue;
-                auto layer=lamina(xx,yy,birch||dry||needles);
-                if(layer.alpha<=.01)continue;
-                tex.tone=tex.alpha<.01?layer.tone*l.tint:tex.tone+(layer.tone*l.tint-tex.tone)*layer.alpha;
-                tex.alpha=1-(1-tex.alpha)*(1-layer.alpha);
-            }
-            if(material==EcologySurface::Berries) for(unsigned i=0;i<9;++i) {
-                const double x0=(noise(i*18+431)-.5)*.53,y0=(noise(i*54+772)-.5)*.63;
-                const double d=std::hypot(u-x0,v-y0);
-                tex.berry=std::max(tex.berry,1-smooth(.012,.021,d));
-            }
-            if(tex.berry>.01) tex.alpha=std::max(tex.alpha,tex.berry);
         }
         const auto i=(std::size_t(y)*edge+x)*4;
-        const double berry=tex.berry;
-        const double tone=tex.alpha>.005 ? tex.tone : .70;
-        result[i]=byte(tone+(1.0-tone)*berry);
-        result[i+1]=byte(tone*(1-.70*berry));
-        result[i+2]=byte(tone*(.93-.54*berry));
-        result[i+3]=byte(tex.alpha);
+        result[i]=result[i+1]=byte(tone);
+        result[i+2]=byte(.93*tone);
+        result[i+3]=255;
     }
     return result;
 }
@@ -669,39 +641,16 @@ EcologyTextures makeEcologyTextures() {
             std::vector<std::uint8_t> coarse(std::size_t(edge)*edge*4);
             const auto& fine=mips.back().pixels;
             for(unsigned y=0;y<edge;++y) for(unsigned x=0;x<edge;++x) {
-                double alpha=0;
-                std::array<double,3> color{};
-                for(unsigned j=0;j<2;++j) for(unsigned i=0;i<2;++i) {
+                std::array<unsigned,3> color{};
+                for (unsigned j=0;j<2;++j) for (unsigned i=0;i<2;++i) {
                     const auto p=(std::size_t(2*y+j)*edge*2+2*x+i)*4;
-                    const double a=fine[p+3]/255.0;
-                    alpha+=a;
-                    for(unsigned c=0;c<3;++c)color[c]+=a*fine[p+c];
+                    for (unsigned c=0;c<3;++c) color[c]+=fine[p+c];
                 }
                 const auto p=(std::size_t(y)*edge+x)*4;
-                for(unsigned c=0;c<3;++c)
-                    coarse[p+c]=alpha>0 ? std::uint8_t(std::clamp(color[c]/alpha,0.0,255.0)) : std::uint8_t(180);
-                coarse[p+3]=byte(alpha*.25);
+                for (unsigned c=0;c<3;++c) coarse[p+c]=std::uint8_t(color[c]/4);
+                coarse[p+3]=255;
             }
             mips.push_back({edge,std::move(coarse)});
-        }
-        // Match the fraction of texels passing the shared leaf cutout threshold.
-        // Apply the adjustment after building the linear pyramid to avoid accumulating it.
-        constexpr double cutoff = .39 * 255;
-        const auto coverage = [&](const EcologyTextureLevel& mip, double gain) {
-            std::size_t covered = 0;
-            for (std::size_t i=3;i<mip.pixels.size();i+=4) covered += mip.pixels[i]*gain>=cutoff;
-            return double(covered)/(mip.pixels.size()/4);
-        };
-        const double target=coverage(mips.front(),1);
-        if (target<.999) for (std::size_t level=1;level<mips.size();++level) {
-            auto& mip=mips[level];
-            double lo=.67,hi=1.80;
-            for (int step=0;step<8;++step) {
-                const double mid=(lo+hi)*.5;
-                if (coverage(mip,mid)<target) lo=mid;
-                else hi=mid;
-            }
-            for (std::size_t i=3;i<mip.pixels.size();i+=4) mip.pixels[i]=byte(mip.pixels[i]*hi/255);
         }
     }
     return result;

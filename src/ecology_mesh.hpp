@@ -6,7 +6,7 @@
 namespace voxel {
 
 enum class EcologySurface : std::uint32_t {
-    Flat, Bark, BirchBark, Leaf, BirchLeaf, Foliage, BirchFoliage, Needles, Scrub, Berries, Rock, Count
+    Flat, Bark, BirchBark, Rock, Count
 };
 
 struct EcologyVertex {

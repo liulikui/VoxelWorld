@@ -42,7 +42,8 @@ constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
 constexpr UINT cloudWeatherSrv=38;
 constexpr UINT ecologyPixelTag = 0x80000000u; // Matches the ecology tag in deferred.hlsl.
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
-              unsigned(PlantKind::Maple)==20 && plantKinds==22, "Plant groups match ecology.hlsl");
+              unsigned(PlantKind::Maple)==20 && unsigned(PlantKind::Foxtail)==22 && plantKinds==23,
+              "Plant groups match ecology.hlsl");
 struct FrameConstants {
     float camera[40]{};
     float shadowRows[4][3][4]{};
@@ -64,8 +65,11 @@ struct FrameConstants {
     float stormCenter[3][4]{}, stormAxis[3][4]{}, stormState[3][4]{};
     UINT ecologySelection[4]{};
     float cloudWeather[4]{};
+    std::int32_t meadowCommunityCell[3]{};
+    UINT meadowSeed{};
+    float meadowCommunityOrigin[4]{};
 };
-static_assert(sizeof(FrameConstants) == 332 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 340 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -1442,8 +1446,12 @@ struct Dx12Renderer::Impl {
             // Match the world-space frequency vectors in ecology_meadow.hlsli.
             frame.meadowPhase[0] = float(std::remainder(dot(planetEye, {.1482,.0437,.1064}), tau));
             frame.meadowPhase[1] = float(std::remainder(dot(planetEye, {-.04002,.0552,.0138}), tau));
-            frame.meadowPhase[2] = float(std::remainder(dot(planetEye, meadowPatchAxis), tau));
-            frame.meadowPhase[3] = float(std::remainder(dot(planetEye, meadowPatchAcross), tau));
+            const Vec community=meadowCommunityCoordinates(planetEye);
+            for (int i=0;i<3;++i) {
+                frame.meadowCommunityCell[i]=std::int32_t(std::floor(community[i]));
+                frame.meadowCommunityOrigin[i]=float(community[i]-frame.meadowCommunityCell[i]);
+            }
+            frame.meadowSeed=camera.meadowSeed;
             frame.wind[3] = settings.ecologyContactShadows ? 1.0f : 0.0f;
             if (camera.alpineRegion) {
                 const auto& region=*camera.alpineRegion;
