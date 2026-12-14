@@ -80,7 +80,11 @@ GPU 使用 df64 求视线球壳区间及积分锚点，保留空心云层的两�
 
 每个云采样点到相机的距离决定局部云体权重，45 km 以内使用完整细节，45–145 km 逐步交接到轨道用天气场。中近景的云核、云顶高度和边缘卷曲来自不同尺度的风动三维密度场。穿云时，视线短距离内处于云缘的积分区间细分为两次密度采样，太阳光仍按同一密度场计算消光。默认的二相采样在近处逐步补齐射线格，快速移动时降低射线抖动和过时历史的权重。近距离时域重投影缩小深度容差，半分辨率上采样也加强前景遮挡约束。`--capture-clouds` 增加中距离和贴着云缘运动的连帧对照。[Nubis Evolved](https://advances.realtimerendering.com/s2022/)
 
+厚云壳在中距离增加积分区间数，并对较长区间合并两点密度，降低固定机位观察到的分层条纹。追加采样随壳层厚度、交段长度和距离变化。轨道镜头使用原有的步数与天气场。
+
 Ecology 默认生成稀疏的积雨云单元，位置随种子与纬度变化，并随球面风平移。局部云体有向上的云塔、沿风向铺开的砧状云顶和较暗的云底。单元在约 126–171 km 的观察距离内淡出，轨道视图继续使用全局天气场。`--cloud-storm-strength` 或 Clouds 页的 `Cumulonimbus strength` 调整强度。`--capture-cloud-storm` 输出云塔、砧顶、入云和轨道上的同镜头开关对照。[NOAA 积雨云构造](https://www.nssl.noaa.gov/education/svrwx101/thunderstorms/)
+
+深对流云在较低纬度按种子生成，其云底至云顶的标称高度差为 15.1–19.2 km。多个上冲塔与随风展开的冰晶砧顶共用现有云体积分及光学缓存。可在 Clouds 页关闭 **Deep convective clouds**，命令行等价选项是 `--no-tall-clouds`。`--capture-cloud-forms` 会抓取同机位开关对照。
 
 Ecology 星球的树木和石头接入了全局模型体素场。Invoker 附近的生态瓦片生成确定性的实例 ID，由已发布的地形块决定碰撞体素何时驻留、使用哪一档 LOD。每种树共享 0.0625、0.125、0.25 m 三档模型局部体素，石头共享 0.03125、0.0625、0.125 m 三档，世界间隔随实例缩放。RayCast 与 ShapeCast 返回同一个实例 ID，`Hit::ecology` 区分生态实例和手动摆放的模型。树干与木质枝条参与碰撞，树叶用于渲染和鼠标选取。碎石簇内的石头共享该簇的实例 ID。Overview 显示树石碰撞实例数，Overview 和 Memory 都显示共享体素内存。
 
@@ -134,6 +138,30 @@ Classic、Mars Craters、Volcanic Highlands 和 Ecology 有各自的天气分布
 输出从 `frame-000000.png` 连续编号。帧数按时长乘 FPS 取最近整数。`flight.json` 记录实际宽高、FPS、帧数和时长，`trajectory.csv` 记录每帧时间及相机位置和朝向。可直接将 PNG 序列按清单中的 FPS 导入视频编辑器。
 
 加上 `--flight-trajectory <trajectory.csv>` 可以复用之前导出的相机位置和朝向，用于同机位对照。
+
+### 天空光与渲染调试
+
+UE 的 Sky Light 根据捕获的远景或指定的立方体贴图提供漫反射环境照明和镜面反射。VoxelWorld 的天空光使用当前大气的散射系数、海拔、太阳高度和局部径向计算低频天空照度，并按材质粗糙度估算天空反射。可用 **Ctrl+Y**、Atmosphere 页的 **Sky Light** 或 `--sky-light` / `--no-sky-light` 对比。默认关闭，开启时需要大气开启。[Epic Sky Light 文档](https://dev.epicgames.com/documentation/unreal-engine/sky-lights-in-unreal-engine)
+
+**Ctrl+G** 循环渲染调试模式，**Ctrl+O** 切换 Overdraw。也可在 **Render settings → HDR → Render debug** 中直接选取。
+
+| `--render-debug` 参数 | 输出 |
+|---|---|
+| `off` | 正常渲染 |
+| `gbuffer` | 左上材质底色、右上世界法线、左下粗糙度、右下对数视深 |
+| `albedo` / `normal` / `roughness` / `depth` | 分别显示单个通道 |
+| `velocity` | 屏幕空间位移，紫色表示缺少上一帧位置 |
+| `material-id` / `primitive-id` | 伪彩色材质标签和几何像素 ID |
+| `overdraw` | 每像素片元数，蓝 1、青 3、绿 8、黄 23、红 64 以上 |
+| `cloud-steps` | 半分辨率主射线采样次数，青约 3、绿约 15、黄约 63、红 255 以上 |
+
+Overdraw 重绘已通过剔除的地形、模型、刚体和生态实例，累计通过 LOD 淡入淡出裁切的片元。计数时关闭深度测试，显示被挡住的几何可能造成的覆盖热区。云的光线积分开销用 `cloud-steps` 查看。
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --sky-light --render-debug gbuffer
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --render-debug overdraw
+.\build-windows-native\Release\VoxelWorldViewer.exe --terrain ecology --capture-render-debug results-render-debug --no-clouds
+```
 
 ### TAA 与体积云时域重建
 

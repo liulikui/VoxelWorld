@@ -256,12 +256,16 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     return result;
 }
 
-GBuffer ecologyPS(EcoSurface input) {
+void clipEcologyCoverage(EcoSurface input) {
     clip(input.blend.x-ecologyNoise(input.local,input.blend.w));
     const float pattern=ecologyNoise(input.local+float3(2.1,9.1,.21),input.blend.w);
     if(input.tier==0)clip(input.blend.y-pattern);
     else if(input.tier==1)clip(min(pattern-input.blend.y,input.blend.z-pattern));
     else clip(pattern-input.blend.z);
+}
+
+GBuffer ecologyPS(EcoSurface input) {
+    clipEcologyCoverage(input);
     float3 tex=1;
     if (input.surface!=0) tex=ecologyAlbedo.Sample(materialSampler,float3(input.uv,input.surface-1)).rgb;
     GBuffer result;

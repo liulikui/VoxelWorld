@@ -51,10 +51,16 @@ R"voxelshader(
 @VOXEL_ECOLOGY_FOG_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_SKY_LIGHTING_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_DEFERRED_SHADER@
 )voxelshader"
 R"voxelshader(
 @VOXEL_ECOLOGY_SHADER@
+)voxelshader"
+R"voxelshader(
+@VOXEL_RENDER_DEBUG_SHADER@
 )voxelshader"
 R"voxelshader(
 @VOXEL_ATLAS_GRAPH_SHADER@

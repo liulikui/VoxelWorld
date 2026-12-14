@@ -29,7 +29,7 @@ struct CloudWeatherMap {
 };
 CloudWeatherMap makeCloudWeather(CloudWeatherKey key);
 
-enum class CloudStormForm : unsigned { Anvil, TwinTower, SquallLine, Cumulus };
+enum class CloudStormForm : unsigned { Anvil, TwinTower, SquallLine, Cumulus, DeepConvection, Count };
 
 struct CloudStormSite {
     Vec up;

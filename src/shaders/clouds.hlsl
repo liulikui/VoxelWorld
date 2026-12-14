@@ -55,6 +55,8 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
     uint hash = uint(pixel.x) * 1597334677u ^ uint(pixel.y) * 3812015801u ^ uint(taaFilter.w) * 747796405u;
     hash = (hash ^ (hash >> 16)) * 2246822519u;
     float sampleOffset = 0.5 + (float(hash & 65535u) / 65535 - 0.5) * cloudTemporalFilter.y;
+    // Use a stable screen-space phase when temporal reconstruction is off.
+    const float spatialPhase=frac(52.9829189*frac(dot(float2(pixel),float2(.06711056,.00583715))));
     float transmittance = 1, weightedDistance = 0, weight = 0;
     float3 radiance = 0;
     float mu = dot(ray, sunlight.xyz);
@@ -66,6 +68,13 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
         if (end <= start || transmittance < 0.005) continue;
         int steps = int(cloudRender.y);
         float span = end - start;
+        // Thick shells expose regularly spaced slices when a single sample
+        // represents a long segment. Spend additional steps around the middle
+        // distances, and use a filtered, two-point estimate in long cells.
+        const float thickness=cloudLayer.y-cloudLayer.x;
+        const float thickDeck=smoothstep(10500,22500,thickness)*
+                              (1-smoothstep(55000,155000,start))*smoothstep(12500,34500,span);
+        steps+=int(round(steps*.45*thickDeck));
         float curve = 1 - smoothstep(30000, 150000, start);
         const float localStrata=localCloudWeight(start)*saturate(span/5500);
         DF3 anchor = df3Add(planetEye(), df3Scale(ray, start));
@@ -103,24 +112,36 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
             const float localWeight=localCloudWeight(middle);
             const float stable=1-cloudFastMotion(middle,travel);
             float offset=lerp(.5,sampleOffset,stable*lerp(.20,1,smoothstep(6000,75000,middle)));
+            const float thickPhase=lerp(spatialPhase,sampleOffset,cloudTemporal.x);
+            offset=lerp(offset,.5+(thickPhase-.5)*.58,thickDeck);
             float t = span * lerp(s0, s1, offset), distance = start + t;
-            result.distances.w += 1;
             float localDelta = delta + t * (2 * radial + t * raySquared);
             float height = localDelta / (sqrt(max(0, atmosphere.x * atmosphere.x + localDelta)) + atmosphere.x);
             float3 position = anchor.hi + (anchor.lo + ray * t);
             float footprint = max(distance * pixelAngle, step * 0.5);
             float detailFootprint = max(footprint, step * 0.85);
-            float sampleDensity=cloudSample(position,height,footprint,detailFootprint,localWeight);
+            const float split=thickDeck*smoothstep(245,710,step);
+            const int samples=split>.13?2:1;
+            const float spread=smoothstep(.13,1,split);
+            const float radialSlope=(radial+t*raySquared)/(atmosphere.x+height);
+            const float filter=lerp(detailFootprint,max(distance*pixelAngle,step*.52),spread);
+            float sampleDensity=0;
+            [loop] for (int j=0;j<samples;++j) {
+                const float shift=step*.288675*spread*(2*j-1);
+                sampleDensity+=cloudSample(position+ray*shift,height+radialSlope*shift,footprint,filter,localWeight);
+            }
+            sampleDensity/=samples;
+            result.distances.w+=samples;
             const float refinement=localWeight*(1-smoothstep(7000,8900,distance))*smoothstep(60,125,step)*
                                    smoothstep(.012,.052,sampleDensity)*(1-smoothstep(.39,.56,sampleDensity));
-            [branch] if (refinement>.001) {
+            [branch] if (samples==1 && refinement>.001) {
                 // Split a partially filled near interval across its two halves.
                 // Light is evaluated once, from the integrated density.
                 const float shift=step*.24;
-                const float radialSlope=dot(normalize(position),ray);
-                const float filter=max(distance*pixelAngle,detailFootprint*.57);
-                const float left=cloudSample(position-ray*shift,height-radialSlope*shift,footprint,filter,localWeight);
-                const float right=cloudSample(position+ray*shift,height+radialSlope*shift,footprint,filter,localWeight);
+                const float fineFilter=max(distance*pixelAngle,detailFootprint*.57);
+                const float fineSlope=dot(normalize(position),ray);
+                const float left=cloudSample(position-ray*shift,height-fineSlope*shift,footprint,fineFilter,localWeight);
+                const float right=cloudSample(position+ray*shift,height+fineSlope*shift,footprint,fineFilter,localWeight);
                 sampleDensity=lerp(sampleDensity,.5*(left+right),refinement);
                 result.distances.w+=2;
             }

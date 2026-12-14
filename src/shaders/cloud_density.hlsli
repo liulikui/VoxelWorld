@@ -63,7 +63,7 @@ float cloudDetailBand(float3 position, float footprint, float period, float3 pha
 }
 
 float localCloudWeight(float distance) {
-    return (1-smoothstep(45000,145000,distance))*saturate(cloudShape.z);
+    return (1 - smoothstep(35000, 220000, distance)) * saturate(cloudShape.z);
 }
 
 float cloudFastMotion(float distance,float travel) {
@@ -74,12 +74,12 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float bottom = cloudLayer.x - atmosphere.x, thickness = cloudLayer.y - cloudLayer.x;
     float h = (height - bottom) / thickness;
     if (h <= 0 || h >= 1) return 0;
-    const float bank=orographicCloud(position);
+    const float bank = orographicCloud(position);
     position += cloudRotationOffset(position, cloudWind.xy);
-    const float4 sea=largeCloudWeather(position,footprint);
+    const float4 sea = largeCloudWeather(position, footprint);
     float2 weather = cloudWeather(position, footprint);
-    const float ordinaryCover=max(weather.x,bank);
-    weather.x=max(ordinaryCover,sea.x);
+    const float ordinaryCover = max(weather.x, bank);
+    weather.x = max(ordinaryCover, sea.x);
     if (weather.x <= 0.001) return 0;
     float period = cloudShape.y * 8;
     // Convection height: a mid-scale field decides how tall this column grows.
@@ -87,7 +87,7 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     // one flat sheet instead of a field of towers with different heights.
     float tower = cloudNoise.SampleLevel(cloudSampler, position / period, cloudLod(footprint, period)).r;
     float top = lerp(0.38, 1.0, saturate(lerp(weather.y, tower, 0.65)));
-    top=lerp(top,.48+.42*sea.y+.11*tower,sea.x);
+    top = lerp(top, .48 + .42 * sea.y + .11 * tower, sea.x);
     float profile = smoothstep(0, 0.10, h) * (1 - smoothstep(top * 0.72, top, h));
     if (profile <= 0 && localWeight <= .001) return 0;
     float verticalStretch = clamp(cloudShape.y / (thickness * 0.6), 1, 24);
@@ -101,50 +101,83 @@ float cloudSample(float3 position, float height, float footprint, float detailFo
     float amount = saturate((shape - 0.60 + weather.x * 0.22) * 5);
     // Preserve large holes in oceanic decks, even when the ray footprint
     // has filtered away the individual billows.
-    const float sheet=sea.x*smoothstep(.23,.68,.54*shape+.32*sea.z+.28*sea.w);
-    amount=max(amount,sheet);
-    [branch] if (cloudShape.z > 0 && amount > 0 && amount < 1 && detailFootprint < cloudShape.y * (0.5 * 0.67 / 16)) {
+    const float sheet = sea.x * smoothstep(.23, .68, .54 * shape + .32 * sea.z + .28 * sea.w);
+    const float macroAmount = max(amount, sheet);
+    // Strictly preserve the far-field silhouette: clear air in the macro field
+    // stays clear as the camera approaches instead of spawning new local clouds.
+    if (macroAmount <= 0.001) return 0;
+    float baseAmount = macroAmount;
+    [branch] if (cloudShape.z > 0 && baseAmount > 0 && baseAmount < 1 && detailFootprint < cloudShape.y * (0.5 * 0.67 / 16)) {
         float edge = cloudDetailBand(position, detailFootprint, cloudShape.y * 0.5, float3(0.37, 0.11, 0.67));
         float curl = cloudDetailBand(position.zxy, detailFootprint, cloudShape.y * 0.13, float3(0.19, 0.71, 0.43));
         float wisps = cloudDetailBand(position.yzx, detailFootprint, cloudShape.y * 0.055, float3(0.83, 0.37, 0.17));
         // The zero-mean bands affect the partially occupied boundary. The
-        // amount*(1-amount) envelope preserves clear air and opaque cores.
-        amount = saturate(amount + amount * (1 - amount) * cloudShape.z * (0.62 * edge + 0.57 * curl + 0.43 * wisps));
+        // baseAmount*(1-baseAmount) envelope preserves clear air and opaque cores.
+        baseAmount = saturate(baseAmount + baseAmount * (1 - baseAmount) * cloudShape.z * (0.62 * edge + 0.57 * curl + 0.43 * wisps));
     }
-    const float globalDensity=amount*profile;
-    [branch] if (localWeight<=.001) return globalDensity;
+    const float globalDensity = baseAmount * profile;
+    [branch] if (localWeight <= .001) return globalDensity;
 
-    // Periodic, wind-advected 3D billow volumes. The weather envelope places
-    // the cloud, while these bands give it rounded cores and broken edges.
-    const float3 up=normalize(position);
-    const float form=clamp(cloudShape.y*.78,14000,47000);
-    const float3 horizontal=position-up*(height-bottom);
-    const float4 convection=cloudNoise.SampleLevel(cloudSampler,horizontal/form+float3(.17,.51,.72),cloudLod(footprint,form));
-    const float3 bend=(convection.rgb-.5)*min(3600,form*.11);
-    const float3 volume=position+bend;
-    const float4 lobe=cloudNoise.SampleLevel(cloudSampler,volume/(form*.68),cloudLod(footprint,form*.68));
-    const float4 billow=cloudNoise.SampleLevel(cloudSampler,volume.zxy/(form*.275)+float3(.43,.79,.21),cloudLod(detailFootprint,form*.275));
-    const float rim=cloudDetailBand(volume.yzx,detailFootprint,form*.17,float3(.31,.67,.12));
-    const float localTop=lerp(.42,1,smoothstep(.19,.72,.76*convection.g+.24*weather.y));
-    const float localProfile=smoothstep(.005,.14,h)*(1-smoothstep(localTop*.69,localTop,h));
-    const float boundary=(lobe.g-.50)*.82+(billow.g-.50)*.63+rim*.27+.24*ordinaryCover-.135;
-    const float edgeWidth=lerp(.046,.105,smoothstep(28,490,detailFootprint));
-    float density=smoothstep(-edgeWidth,.20+edgeWidth,boundary)*localProfile;
-    [branch] if (sea.x>.001) {
-        // A low deck connects the system. Higher billows grow in partly
-        // separate groups, so the full macro cover does not fill every gap.
-        const float broad=smoothstep(.26,.76,.64*convection.g+.36*lobe.g);
-        const float roof=.39+.18*sea.y+.45*broad;
-        const float baseRoof=.28+.17*sea.y+.08*(sea.z-.5);
-        const float bed=smoothstep(.015,.12,h)*(1-smoothstep(baseRoof*.64,baseRoof,h));
-        const float column=smoothstep(.11,.29,h)*(1-smoothstep(roof-.19,roof,h));
-        const float curls=(lobe.g-.49)*1.22+(billow.g-.48)*.82+rim*.24;
-        const float gaps=(convection.r-.51)*.39+(sea.z-.5)*.10;
-        const float puff=smoothstep(-edgeWidth,.16+edgeWidth,curls+gaps+.035)*column;
-        const float shelf=bed*(.36+.51*smoothstep(.22,.74,lobe.g+rim*.08));
-        density=lerp(density,max(shelf,puff),sea.x);
+    // Progressive multi-scale 3D billow refinement anchored to the far-field
+    // macro silhouette (macroAmount, top). Each octave fades in by its own
+    // spatial footprint so approaching the planet smoothly resolves meso lobes,
+    // cumulus domes, fine billows, and wispy rims on top of existing clouds
+    // without replacing their distribution or creating brightness seams.
+    const float3 up = normalize(position);
+    const float form = clamp(cloudShape.y * .78, 14000, 47000);
+    const float3 horizontal = position - up * (height - bottom);
+    const float zScale = min(1.0, 9000.0 / max(1.0, thickness));
+    const float3 localPos = horizontal + up * ((height - bottom) * zScale);
+    const float mesoPeriod = form * 2.8;
+    const float mesoN = cloudNoise.SampleLevel(cloudSampler, localPos / mesoPeriod + float3(.61, .23, .47), cloudLod(footprint, mesoPeriod)).g - .485;
+    const float lobeWeight = localWeight * (1 - smoothstep(260, 1150, footprint));
+    const float billowWeight = localWeight * (1 - smoothstep(110, 540, detailFootprint));
+    float convN = 0, lobeN = 0, billowN = 0, rim = 0;
+    [branch] if (lobeWeight > .001) {
+        const float4 convection = cloudNoise.SampleLevel(cloudSampler, horizontal / form + float3(.17, .51, .72), cloudLod(footprint, form));
+        const float3 bend = (convection.rgb - .5) * min(3600, form * .11) * lobeWeight;
+        const float3 volume = localPos + bend;
+        convN = convection.g - .485;
+        lobeN = cloudNoise.SampleLevel(cloudSampler, volume / (form * .68), cloudLod(footprint, form * .68)).g - .485;
+        [branch] if (billowWeight > .001) {
+            const float billowZ = min(1.0, 14000.0 / max(1.0, thickness));
+            const float3 fineVolume = horizontal + up * ((height - bottom) * billowZ) + bend;
+            billowN = cloudNoise.SampleLevel(cloudSampler, fineVolume.zxy / (form * .275) + float3(.43, .79, .21), cloudLod(detailFootprint, form * .275)).g - .485;
+            rim = cloudDetailBand(fineVolume.yzx, detailFootprint, form * .17, float3(.31, .67, .12));
+        }
     }
-    return lerp(globalDensity,density,localWeight);
+
+    // Physical height-to-width capped dome relief: broad rolling cloud tops on
+    // thick shells (preventing tall vertical spikes) and lush cumulus domes on
+    // thinner decks. Valleys carve deeper than crests protrude so the far-field
+    // top envelope and brightness stay consistent across the transition.
+    const float mesoRelief = min(.34, 3400.0 / max(1.0, thickness));
+    const float convRelief = min(.44, 2200.0 / max(1.0, thickness));
+    const float lobeRelief = min(.30, 1400.0 / max(1.0, thickness));
+    const float domeDelta = (localWeight * mesoN * mesoRelief + lobeWeight * (convN * convRelief + lobeN * lobeRelief)) * 2.2;
+    const float shapedDome = domeDelta > 0 ? domeDelta * .55 : domeDelta * 1.20;
+    const float edgeTaper = lerp(.78, 1.0, smoothstep(.05, .50, macroAmount));
+    const float refinedTop = clamp(lerp(top, top * edgeTaper, localWeight) + shapedDome, .20, .99);
+    const float topStart = refinedTop * lerp(.72, .82, lobeWeight);
+    const float refinedProfile = smoothstep(0.0, lerp(.10, .12, lobeWeight), h) *
+                                 (1.0 - smoothstep(topStart, refinedTop, h));
+    if (refinedProfile <= 0) return 0;
+
+    // Sculpt edges and upper crowns inside the macro silhouette:
+    // - edgeBand vanishes as macroAmount -> 0 and softens in opaque cores
+    // - upper crown carving separates the top half into distinct 3D cumulus
+    //   billows with shadowed valleys while the lower deck keeps the far-field
+    //   silhouette connected and intact.
+    const float structure = localWeight * mesoN * .75 + lobeWeight * lobeN * 1.15 + billowWeight * (billowN * .95 + rim * .50);
+    const float heightFrac = saturate(h / max(.08, refinedTop));
+    const float upperMask = smoothstep(.26, .64, heightFrac);
+    const float edgeBand = smoothstep(0.0, .20, macroAmount) * (1.0 - .65 * macroAmount);
+    const float sculptedAmount = saturate(baseAmount + edgeBand * 1.25 * structure);
+    const float crownSignal = convN * .55 + lobeN * 1.35 + billowWeight * (billowN * .95 + rim * .42) + mesoN * .35;
+    const float crownEdge = lerp(.050, .130, smoothstep(40, 480, detailFootprint));
+    const float crownPuff = smoothstep(-crownEdge, .17 + crownEdge, crownSignal + .05 + .08 * (macroAmount - .5));
+    const float finalAmount = lerp(sculptedAmount, sculptedAmount * (.10 + .90 * crownPuff), lobeWeight * upperMask);
+    return finalAmount * refinedProfile;
 }
 
 float cloudPhase(float cosine, float g) {

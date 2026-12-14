@@ -149,7 +149,7 @@ CloudWeatherMap makeCloudWeather(CloudWeatherKey key) {
 }
 
 double CloudStormSite::height() const {
-    constexpr double scales[]{1,1,.78,.42};
+    constexpr double scales[]{1,1,.78,.42,1};
     return rise*scales[unsigned(form)];
 }
 
@@ -173,7 +173,10 @@ std::vector<CloudStormSite> makeCloudStormSites(std::uint32_t seed) {
                         type<.50?CloudStormForm::TwinTower:
                         type<.74?CloudStormForm::SquallLine:CloudStormForm::Cumulus;
         const Vec up{radius*std::cos(phi),radius*std::sin(phi),z};
-        sites.push_back({up,3800+2700*draw(719),rise,draw(793),.66+.34*draw(1277),form});
+        const bool deep=latitude<.66 && draw(1957)<.21*(1-.66*latitude);
+        sites.push_back({up,deep?6500+2300*draw(719):3800+2700*draw(719),
+                         deep?15100+4100*draw(197):rise,draw(793),.66+.34*draw(1277),
+                         deep?CloudStormForm::DeepConvection:form});
         if (form!=CloudStormForm::Cumulus && draw(2887)<.58) {
             const Vec across=unit(cross(Vec{0,0,1},up));
             const Vec along=cross(up,across);

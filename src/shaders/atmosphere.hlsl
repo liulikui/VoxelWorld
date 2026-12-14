@@ -50,6 +50,7 @@ cbuffer Camera : register(b0) {
     float4 cloudSea; // strength after weather texture publication
     int3 meadowCommunityCell; uint meadowSeed;
     float4 meadowCommunityOrigin;
+    float4 debugLighting; // Render debug view, enable sky lighting
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

@@ -213,6 +213,8 @@ float4 deferredPS(Sky input) : SV_Target {
     float3 halfVector = normalize(sunlight.xyz + eyeDirection);
     float specular = pow(saturate(dot(normal, halfVector)), lerp(96, 8, roughness)) * 0.08;
     float3 radiance=albedo*(ambient+1.8*diffuse*shadow)+specular*shadow;
+    [branch] if (debugLighting.y>.5 && cameraRight.w>.5)
+        radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness);
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
         const float ice=(1-smoothstep(.39,.61,roughness))*smoothstep(.024,.085,albedo.b-albedo.r);
         const float grazing=1-saturate(dot(normal,eyeDirection));

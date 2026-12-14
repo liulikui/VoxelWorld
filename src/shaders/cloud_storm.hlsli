@@ -27,12 +27,14 @@ float3 stormLocal(float3 relative,StormFrame cell) {
 }
 
 float3 stormLightOrigin(StormFrame cell) {
+    if (cell.form==4) return float3(-1.96*cell.radius,-1.52*cell.radius,0);
     if (cell.form==2) return float3(-1.65*cell.radius,-2.50*cell.radius,0);
     if (cell.form==3) return float3(-2.38*cell.radius,-1.62*cell.radius,0);
     return float3(-1.8*cell.radius,-1.4*cell.radius,0);
 }
 
 float3 stormLightExtent(StormFrame cell) {
+    if (cell.form==4) return float3(5.14*cell.radius,3.08*cell.radius,1.02*cell.rise);
     if (cell.form==1) return float3(4.04*cell.radius,3.22*cell.radius,1.02*cell.rise);
     if (cell.form==2) return float3(4.08*cell.radius,5.22*cell.radius,1.02*cell.rise);
     if (cell.form==3) return float3(5.68*cell.radius,3.26*cell.radius,1.02*cell.rise);
@@ -94,6 +96,18 @@ float2 stormProfile(float3 p,float2 horizontal,StormFrame cell) {
         const float tail=stormLobe(q,float3(.76,.76,.25),float3(.83,.53,.28));
         return float2(max(max(core,left),max(right,tail)),-1);
     }
+    [branch] if (cell.form==4) {
+        // Deep convection has a broad feeder bank, several rising turrets,
+        // and a sheared ice crown with one rounded overshooting top.
+        const float lean=.24*(cell.phase-.5);
+        const float base=stormLobe(p,float3(-.32,.05,.18),float3(1.26,1.07,.22));
+        const float core=stormLobe(p,float3(-.06,-.13,.49),float3(.81,.78,.44));
+        const float flank=stormLobe(p,float3(-.70,.51,.39),float3(.63,.59,.30));
+        const float turret=stormLobe(p,float3(.28,.21+lean,.71),float3(.58,.61,.26));
+        const float dome=stormLobe(p,float3(.49,.04+lean,.88),float3(.36,.40,.135));
+        const float crown=stormLobe(float3(horizontal,h),float3(1.12,.10,.827),float3(1.73,1.04,.125));
+        return float2(max(max(base,core),max(flank,max(turret,dome))),crown);
+    }
     const float lower=stormLobe(p,float3(-.13,.03,.21),float3(1.06,.90,.27));
     const float column=stormLobe(p,float3(.04,-.10,.54),float3(.84,.76,.45));
     const float shoulder=stormLobe(p,float3(-.58,.21,.36),float3(.55,.57,.34));
@@ -149,7 +163,7 @@ StormLighting traceStorm(float3 ray,float2 interval,uint index,float jitter) {
     StormLighting result;
     result.light=float4(0,0,0,1); result.distance=0; result.steps=0;
     const float span=interval.y-interval.x;
-    const int budget=clamp(int(cloudRender.y*.80),26,76);
+    const int budget=clamp(int(cloudRender.y*(cell.form==4?1.14:.80)),26,110);
     // A short chord grazing the cloud does not need the whole ray budget.
     const float targetStep=lerp(96,320,smoothstep(2400,34000,interval.x));
     const int steps=clamp(int(ceil(span/targetStep)),8,budget);

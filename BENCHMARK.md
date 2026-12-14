@@ -114,6 +114,32 @@ Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle H
 Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle Hidden -Wait -ArgumentList @('--capture-cloud-seas','results-cloud-seas-validation','--terrain','ecology','--cloud-seed','42','--clipmap','off','--invokers','1','--voxel-density','0.5','--lod0-range','64','--no-vsync')
 ```
 
+### 厚云层积分、深对流和渲染诊断
+
+Mars 的默认云壳厚度为 24 km。原机位关闭 TAA 时，中距离的长积分区段会在相邻视线上产生相关的亮暗条纹。新版在厚云壳和长交段同时出现时增加最多 45% 的主积分区间。对较长区间用两个不同深度的密度样本替代中央样本。关闭 TAA 时，给相邻射线分配稳定的不同采样相位，减少跨像素的同相条纹。附加预算随距离淡出。
+
+Core i7-13700KF 和 RTX 4070 Ti SUPER，种子 42，原生 DX12，1280 × 720，关闭 VSync。Mars 的中距离固定机位每版计时 48 帧，关闭 TAA。对照图上旧下新。四个星球的轨道抓图与修改前逐像素一致。[Mars 云层对照](docs/benchmarks/cloud-lighting-debug/mars-cloud-bands.jpg) · [Mars 云采样热图](docs/benchmarks/cloud-lighting-debug/mars-cloud-steps.jpg)
+
+| Mars 中景版本 | 诊断帧主射线密度采样总数（次） | 云积分 P50 / P95（ms） | 整帧 GPU P50 / P95（ms） |
+|---|---:|---:|---:|
+| 修复前 | 11,926,781 | 2.99 / 3.04 | 3.46 / 3.53 |
+| 第一轮厚云积分 | 55,293,246 | 8.17 / 8.31 | 8.66 / 8.79 |
+| 最终版本 | 30,042,118 | 5.72 / 5.80 | 6.19 / 6.29 |
+
+Ecology 的同一路线回放 60 帧，开启 TAA。云积分 P95 从 3.30 ms 变为 5.18 ms，包含本版的云形与积分改动。记录的 DX12 管线诊断中无效 GPU 数值均为 0。Win64 的 10 项测试通过，最终积分调整后复跑 GPU 精度测试通过。[穿云关键帧](docs/benchmarks/cloud-lighting-debug/cloud-crossing.jpg)
+
+深对流云按星球种子和纬度分布。云体包含较宽的低层供给区、不同高度的上冲塔、砧顶和超顶云帽，在原有局部云体积分与光学深度缓存中计算。**Sky Light** 开关用于对比大气散射驱动的漫反射补光和粗糙度相关反射。**Overdraw** 额外绘制一个关闭深度测试的加法片元计数通道。
+
+原生 DX12 在种子 42 的 Ecology 生成了高约 16.49 km 的深对流云。相机距目标约 39.99 km。在 1324 × 527 固定机位各计时 80 帧，关闭与开启深对流时云积分 P95 为 0.322 ms 和 0.416 ms。图左关闭，图右开启。[深对流云对照](docs/benchmarks/cloud-lighting-debug/deep-cloud-toggle.jpg)
+
+草原的天空光与调试视图在 1280 × 720、固定风相位、关闭云和 TAA 下抓取。天空光改变背光表面的明度和颜色，天空背景保持一致。Overdraw 图中约 30.05 万像素覆盖至少 8 个片元，热点主要沿草层交叠的区域分布。天空光对照图上关下开，调试图上为 G-buffer，下为 Overdraw。[天空光](docs/benchmarks/cloud-lighting-debug/sky-light.jpg) · [G-buffer 和 Overdraw](docs/benchmarks/cloud-lighting-debug/gbuffer-overdraw.jpg)
+
+```powershell
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-cloud-seas results-thick-cloud-balanced --terrain ecology --cloud-seed 42 --seed 42 --clipmap off --scheme dag --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-cloud-forms results-deep-convection --terrain ecology --seed 42 --clipmap off --scheme dag --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync
+.\build-windows-native\Release\VoxelWorldViewer.exe --capture-render-debug results-render-debug --terrain ecology --seed 42 --clipmap off --scheme dag --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync --no-clouds
+```
+
 ### 下坡排水、自动地形加密与三段云景
 
 ![峡谷谷底视角的山体对照](docs/benchmarks/drainage-and-clouds/slope-comparison.jpg)

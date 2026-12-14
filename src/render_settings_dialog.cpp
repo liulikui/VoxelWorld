@@ -16,7 +16,7 @@ enum Field {
     TaaEnabled = 1280, TaaSamples, TaaFirst = 1290,
     TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320, VsyncEnabled=1330,
     SurfaceLayers=1340,SurfaceHeight,SurfaceMacro,SurfaceLod,SurfaceDetiling,SurfaceLimit,SurfacePaint,SurfaceFirst=1350,SurfaceEnabled=1360,
-    CameraGroundGuard=1370,CameraFirst=1380
+    CameraGroundGuard=1370,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView
 };
 struct DialogState {
     RenderSettings* settings;
@@ -105,6 +105,9 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
     CheckDlgButton(dialog, ShadowEnabled, settings.shadowsEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, AtmosphereEnabled, settings.atmosphereEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, CloudEnabled, settings.cloudsEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog,SkyLightEnabled,settings.skyLightEnabled?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(dialog,TallCloudsEnabled,settings.tallCloudsEnabled?BST_CHECKED:BST_UNCHECKED);
+    SendDlgItemMessageW(dialog,DebugView,CB_SETCURSEL,WPARAM(settings.renderDebug),0);
     CheckDlgButton(dialog, TaaEnabled, settings.taaEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, CloudTemporalEnabled, settings.cloudTemporalEnabled ? BST_CHECKED : BST_UNCHECKED);
     for (std::size_t i = 0; i < cloudStepCounts.size(); ++i) if (settings.cloudSteps == cloudStepCounts[i])
@@ -164,6 +167,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         state(dialog).buildingPage = AtmospherePage;
         addControl(dialog, L"BUTTON", L"Enable atmosphere [H]", WS_TABSTOP | BS_AUTOCHECKBOX, AtmosphereEnabled, 18, 40, 180, 12);
         addFields(dialog, atmosphereParameters, AtmosphereFirst, 18, 64);
+        addControl(dialog,L"BUTTON",L"Sky Light [Ctrl+Y]",WS_TABSTOP | BS_AUTOCHECKBOX,SkyLightEnabled,18,182,180,12);
         addControl(dialog, L"STATIC", L"Thickness stretches the outer boundary and density profile together.\n\nScale heights are specified for the 100 km reference thickness.", 0, -1, 220, 45, 190, 90);
 
         state(dialog).buildingPage = CloudPage;
@@ -179,7 +183,8 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         for (const auto* label : {L"Full sampling", L"2-phase checkerboard (1/2 pixels)", L"4-phase 2x2 (1/4 pixels)"})
             SendDlgItemMessageW(dialog, CloudPattern, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
         addFields(dialog, cloudTemporalParameters, CloudTemporalFirst, 220, 141);
-        addControl(dialog, L"STATIC", L"Sparse sampling requires TAA. Invalid history is raymarched immediately. Turning TAA off restores full sampling.", 0, -1, 220, 203, 190, 34);
+        addControl(dialog,L"BUTTON",L"Deep convective clouds",WS_TABSTOP | BS_AUTOCHECKBOX,TallCloudsEnabled,220,193,190,12);
+        addControl(dialog, L"STATIC", L"Sparse sampling requires TAA. Invalid history is raymarched immediately.", 0, -1, 220, 210, 190, 28);
 
         state(dialog).buildingPage = TaaPage;
         addControl(dialog, L"BUTTON", L"Enable temporal anti-aliasing", WS_TABSTOP | BS_AUTOCHECKBOX, TaaEnabled, 18, 40, 190, 12);
@@ -201,6 +206,10 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         addControl(dialog, L"BUTTON", L"Vertical sync (VSync): limit FPS to display refresh [F3]", WS_TABSTOP | BS_AUTOCHECKBOX,
                    VsyncEnabled, 18, 107, 380, 12);
         addControl(dialog, L"STATIC", L"Turn VSync off or press F3 to measure uncapped FPS.\n\nGPU frame time includes uploads, shadows and rendering; CPU work and Present are excluded.\n\nTemporal filtering uses linear HDR. Display output remains sRGB/SDR.", 0, -1, 18, 134, 380, 85);
+        addControl(dialog,L"STATIC",L"Render debug [Ctrl+G / Ctrl+O]",0,-1,18,224,144,11);
+        addControl(dialog,L"COMBOBOX",L"",dropdown,DebugView,173,221,164,112);
+        for (const auto* label:renderDebugNames)
+            SendDlgItemMessageW(dialog,DebugView,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));
 
         state(dialog).buildingPage=TerrainPage;
         addControl(dialog,L"STATIC",L"Material sampling",0,-1,18,40,179,11);
@@ -276,6 +285,11 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     next.materialAtlasResolution=1024<<atlasResolution;
     next.shadowsEnabled = IsDlgButtonChecked(dialog, ShadowEnabled) == BST_CHECKED;
     next.atmosphereEnabled = IsDlgButtonChecked(dialog, AtmosphereEnabled) == BST_CHECKED;
+    next.skyLightEnabled=IsDlgButtonChecked(dialog,SkyLightEnabled)==BST_CHECKED;
+    next.tallCloudsEnabled=IsDlgButtonChecked(dialog,TallCloudsEnabled)==BST_CHECKED;
+    const auto debug=SendDlgItemMessageW(dialog,DebugView,CB_GETCURSEL,0,0);
+    if (debug<0 || debug>=LRESULT(RenderDebug::Count)) return TRUE;
+    next.renderDebug=RenderDebug(debug);
     next.cloudsEnabled = IsDlgButtonChecked(dialog, CloudEnabled) == BST_CHECKED;
     next.taaEnabled = IsDlgButtonChecked(dialog, TaaEnabled) == BST_CHECKED;
     next.cloudTemporalEnabled = IsDlgButtonChecked(dialog, CloudTemporalEnabled) == BST_CHECKED;

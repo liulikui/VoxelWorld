@@ -40,6 +40,8 @@ constexpr double terrainTransitionMs=420;
 constexpr UINT stormLightWidth=48, stormLightHeight=32, stormLightDepth=32, stormLightSlots=3;
 constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
 constexpr UINT cloudWeatherSrv=38;
+constexpr UINT overdrawSrv=39, overdrawRtv=buffers+19;
+constexpr DXGI_FORMAT overdrawFormat=DXGI_FORMAT_R16_FLOAT;
 constexpr UINT ecologyPixelTag = 0x80000000u; // Matches the ecology tag in deferred.hlsl.
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
               unsigned(PlantKind::Maple)==20 && unsigned(PlantKind::Foxtail)==22 && plantKinds==23,
@@ -68,8 +70,9 @@ struct FrameConstants {
     std::int32_t meadowCommunityCell[3]{};
     UINT meadowSeed{};
     float meadowCommunityOrigin[4]{};
+    float debugLighting[4]{};
 };
-static_assert(sizeof(FrameConstants) == 340 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 344 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -284,7 +287,7 @@ struct Dx12Renderer::Impl {
 
         D3D12_DESCRIPTOR_HEAP_DESC desc{};
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        desc.NumDescriptors = buffers + 19;
+        desc.NumDescriptors = overdrawRtv + 1;
         require(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(rtv.GetAddressOf())), "Create render target descriptor heap");
         rtvSize = device->GetDescriptorHandleIncrementSize(desc.Type);
         desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
@@ -348,6 +351,8 @@ struct Dx12Renderer::Impl {
     }
 
     void createTargets() {
+        fragmentCounts.Reset();
+        textureView(nullptr,overdrawFormat,overdrawSrv);
         for (UINT i = 0; i < buffers; ++i) {
             require(swap->GetBuffer(i, IID_PPV_ARGS(back[i].GetAddressOf())), "Get swap chain buffer");
             device->CreateRenderTargetView(back[i].Get(), nullptr, target(i));
@@ -643,7 +648,7 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines(bool studio) {
-        D3D12_DESCRIPTOR_RANGE ranges[6]{};
+        D3D12_DESCRIPTOR_RANGE ranges[7]{};
         ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
         ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=4;
         ranges[1].BaseShaderRegister=30;ranges[1].OffsetInDescriptorsFromTableStart=30;
@@ -655,6 +660,8 @@ struct Dx12Renderer::Impl {
         ranges[4].BaseShaderRegister=3;ranges[4].OffsetInDescriptorsFromTableStart=stormOpticalUav;
         ranges[5].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[5].NumDescriptors=1;
         ranges[5].BaseShaderRegister=cloudWeatherSrv;ranges[5].OffsetInDescriptorsFromTableStart=cloudWeatherSrv;
+        ranges[6]=ranges[5];
+        ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
         D3D12_ROOT_PARAMETER parameters[13]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
@@ -740,6 +747,21 @@ struct Dx12Renderer::Impl {
             require(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(output.ReleaseAndGetAddressOf())), name);
         };
         create(state, surfacePipeline, "Create G-buffer pipeline");
+        auto countState=state;
+        countState.DepthStencilState.DepthEnable=FALSE;
+        countState.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        countState.DSVFormat=DXGI_FORMAT_UNKNOWN;
+        countState.NumRenderTargets=1;
+        std::fill(std::begin(countState.RTVFormats),std::end(countState.RTVFormats),DXGI_FORMAT_UNKNOWN);
+        countState.RTVFormats[0]=overdrawFormat;
+        auto& blend=countState.BlendState.RenderTarget[0];
+        blend.BlendEnable=TRUE;
+        blend.DestBlend=D3D12_BLEND_ONE;
+        blend.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED;
+        ecologyOverdrawDescription=countState;
+        const auto countPS=compile("surfaceOverdrawPS","ps_5_0");
+        countState.PS={countPS->GetBufferPointer(),countPS->GetBufferSize()};
+        create(countState,surfaceOverdraw,"Create surface overdraw pipeline");
         const auto fadeSurface=compile("surfaceTransitionPS","ps_5_0");
         const auto fadeDepth=compile("terrainDepthPS","ps_5_0");
         auto fadeState=state;
@@ -808,6 +830,9 @@ struct Dx12Renderer::Impl {
         overlay.PS = {postPS->GetBufferPointer(), postPS->GetBufferSize()};
         overlay.RTVFormats[0] = pixelFormat;
         create(overlay, tonePipeline, "Create HDR tone mapping pipeline");
+        const auto debugPS=compile("renderDebugPS","ps_5_0");
+        overlay.PS={debugPS->GetBufferPointer(),debugPS->GetBufferSize()};
+        create(overlay,renderDebugPipeline,"Create render debug display pipeline");
     }
 
     void createEcologyPipelines() {
@@ -832,6 +857,7 @@ struct Dx12Renderer::Impl {
             require(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create ecology draw pipeline");
         };
         build(ecologyDrawDescription, "ecologyVS", "ecologyPS", ecologyDraw);
+        build(ecologyOverdrawDescription,"ecologyVS","ecologyOverdrawPS",ecologyOverdraw);
         build(ecologyShadowDescription, "ecologyShadowVS", "ecologyShadowPS", ecologyShadow);
         D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
         args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
@@ -1023,8 +1049,8 @@ struct Dx12Renderer::Impl {
         }
     }
 
-    void drawEcology(bool shadowPass) {
-        list->SetPipelineState(shadowPass ? ecologyShadow.Get() : ecologyDraw.Get());
+    void drawEcology(bool shadowPass, bool countFragments=false) {
+        list->SetPipelineState(countFragments?ecologyOverdraw.Get():shadowPass?ecologyShadow.Get():ecologyDraw.Get());
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
@@ -1405,6 +1431,14 @@ struct Dx12Renderer::Impl {
         }
         if (infoQueue) infoQueue->ClearStoredMessages();
         const auto& settings = camera.settings;
+        const bool countFragments=settings.renderDebug==RenderDebug::Overdraw;
+        if (countFragments && !fragmentCounts) {
+            D3D12_CLEAR_VALUE clear{};
+            clear.Format=overdrawFormat;
+            texture(fragmentCounts,width,height,1,overdrawFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+            device->CreateRenderTargetView(fragmentCounts.Get(),nullptr,target(overdrawRtv));
+            textureView(fragmentCounts.Get(),overdrawFormat,overdrawSrv);
+        }
         const CloudWeatherKey weatherKey{camera.terrain,camera.cloudWeatherSeed};
         if (settings.cloudsEnabled && settings.cloudSeaStrength>0) updateCloudWeather(weatherKey);
         const auto air = atmosphereDimensions(settings);
@@ -1427,6 +1461,8 @@ struct Dx12Renderer::Impl {
         upload(objects, vertices);
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
+        frame.debugLighting[0]=float(settings.renderDebug);
+        frame.debugLighting[1]=settings.skyLightEnabled?1.0f:0.0f;
         if (weatherInstalled==weatherKey)
             frame.cloudWeather[0]=float(settings.cloudSeaStrength*cloudWeatherVisibility());
         if (camera.selectedEcologyIndex && *camera.selectedEcologyIndex < ecologyCount)
@@ -1475,7 +1511,8 @@ struct Dx12Renderer::Impl {
         const auto ex = splitDouble(camera.eye.x), ey = splitDouble(camera.eye.y), ez = splitDouble(camera.eye.z);
         const auto px = splitDouble(planetEye.x), py = splitDouble(planetEye.y), pz = splitDouble(planetEye.z);
         const float xScale = float(1.92 * double(height) / width), yScale = 1.92f;
-        const auto jitter = temporalJitter(temporalFrame, settings);
+        auto jitter = temporalJitter(temporalFrame, settings);
+        if (settings.renderDebug!=RenderDebug::Off && settings.renderDebug!=RenderDebug::CloudSteps) jitter={};
         const std::array<float, 2> jitterNdc{float(2 * jitter[0] / width), float(-2 * jitter[1] / height)};
         const float constants[] = {
             ex.hi,ey.hi,ez.hi,0,ex.lo,ey.lo,ez.lo,0,
@@ -1561,6 +1598,7 @@ struct Dx12Renderer::Impl {
             closest.fill({.5*171000.0*171000.0/(planetRadius*planetRadius),0});
             std::size_t selected=0;
             for (std::size_t i=0;i<stormSites.size();++i) {
+                if (!settings.tallCloudsEnabled && stormSites[i].form==CloudStormForm::DeepConvection) continue;
                 const double gap=1-dot(query,stormSites[i].up);
                 if (gap>=closest.back().first) continue;
                 if (stormSites[i].companion && gap>=.5*92000.0*92000.0/(planetRadius*planetRadius)) continue;
@@ -1739,6 +1777,16 @@ struct Dx12Renderer::Impl {
         transition(*list.Get(), motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(),triangleIds.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (countFragments) {
+            const auto countTarget=target(overdrawRtv);
+            transition(*list.Get(),fragmentCounts.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list->ClearRenderTargetView(countTarget,zero,0,nullptr);
+            list->OMSetRenderTargets(1,&countTarget,FALSE,nullptr);
+            list->SetPipelineState(surfaceOverdraw.Get());
+            geometry(visible);
+            if (drawPlants) drawEcology(false,true);
+            transition(*list.Get(),fragmentCounts.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
         std::vector<AtlasBatch> atlasBatches;
         if(settings.materialAtlas!=MaterialAtlas::Off) {
@@ -1820,7 +1868,8 @@ struct Dx12Renderer::Impl {
         const UINT index = swap->GetCurrentBackBufferIndex(); const auto backTarget = target(index);
         transition(*list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
         list->OMSetRenderTargets(1, &backTarget, FALSE, nullptr);
-        list->SetPipelineState(tonePipeline.Get()); list->DrawInstanced(3, 1, 0, 0);
+        list->SetPipelineState(settings.renderDebug==RenderDebug::Off?tonePipeline.Get():renderDebugPipeline.Get());
+        list->DrawInstanced(3, 1, 0, 0);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,7);
         Readback screenshot, hdrRead, depthRead, normalRead, cloudRead, temporalRead, rawCloudMetadataRead, resolvedCloudMetadataRead, motionRead;
         std::array<Readback, 4> shadowRead;
@@ -1939,6 +1988,7 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12InfoQueue> infoQueue;
     std::array<ComPtr<ID3D12Resource>, buffers> back;
     ComPtr<ID3D12Resource> depth, albedo, normal, hdr, shadows, frameUpload, cloudLight, cloudDepth, cloudNoise;
+    ComPtr<ID3D12Resource> fragmentCounts;
     ComPtr<ID3D12Resource> weatherTexture;
     std::optional<CloudWeatherKey> weatherInstalled;
     CloudWeatherKey weatherBuilding;
@@ -1953,6 +2003,7 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyShadow;
+    ComPtr<ID3D12PipelineState> renderDebugPipeline, surfaceOverdraw, ecologyOverdraw;
     ComPtr<ID3D12CommandSignature> ecologySignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
     ComPtr<ID3D12Resource> ecologyPickReadback;
@@ -1962,7 +2013,7 @@ struct Dx12Renderer::Impl {
     std::vector<EcologyGpuInstance> ecologyCasters;
     EcologyShadowField ecologyField;
     bool ecologyFieldDirty{true};
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC ecologyDrawDescription{}, ecologyShadowDescription{};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC ecologyDrawDescription{}, ecologyShadowDescription{}, ecologyOverdrawDescription{};
     std::array<EcologyMeshRange, ecologyTiers * plantKinds> ecologyRanges{};
     ComPtr<ID3D12Resource> ecologyGeometry,ecologyIndices;
     D3D12_VERTEX_BUFFER_VIEW ecologyVertexView{};

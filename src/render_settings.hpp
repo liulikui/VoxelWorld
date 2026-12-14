@@ -29,6 +29,10 @@ inline constexpr std::array<const char*,4> materialAtlasNames{"off","grid","fast
 inline constexpr std::array<const wchar_t*,3> detilingLabels{L"Periodic (comparison)",L"Random tiles",L"Histogram-preserving random tiles"};
 inline constexpr std::array<const char*,3> detilingNames{"off","random","histogram"};
 
+enum class RenderDebug : unsigned { Off, GBuffer, Albedo, Normal, Roughness, Depth, Velocity, MaterialId, PrimitiveId, Overdraw, CloudSteps, Count };
+inline constexpr std::array<const wchar_t*,unsigned(RenderDebug::Count)> renderDebugNames{
+    L"off", L"gbuffer", L"albedo", L"normal", L"roughness", L"depth", L"velocity", L"material-id", L"primitive-id", L"overdraw", L"cloud-steps"};
+
 struct RenderSettings {
     bool vsyncEnabled{true};
     bool freeCameraGroundGuard{true};
@@ -48,6 +52,8 @@ struct RenderSettings {
     double shadowNearDistanceM{64};
     double shadowNormalBias{1}, shadowDepthBias{1};
     bool atmosphereEnabled{true};
+    bool skyLightEnabled{};
+    RenderDebug renderDebug{RenderDebug::Off};
     double atmosphereHeightKm{referenceAtmosphereHeightKm}, rayleighHeightKm{8}, mieHeightKm{1.2};
     double rayleighStrength{1}, mieStrength{1}, mieAnisotropy{0.76};
     bool cloudsEnabled{true};
@@ -56,6 +62,7 @@ struct RenderSettings {
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1}, cloudStormStrength{};
     double cloudSeaStrength{};
+    bool tallCloudsEnabled{true};
     bool taaEnabled{true}, cloudTemporalEnabled{true};
     int taaSamples{16}, cloudSampling{1}; // Full / two-phase checkerboard / four-phase 2x2.
     double taaHistoryWeight{0.9}, taaJitter{1}, taaVarianceGamma{1.25}, taaDepthThreshold{0.01};
@@ -154,7 +161,8 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
     if(a.surfaceEnabled!=b.surfaceEnabled || a.surfaceLayers!=b.surfaceLayers || a.surfaceHeightBlend!=b.surfaceHeightBlend || a.surfaceMacro!=b.surfaceMacro ||
        a.surfaceDistanceLod!=b.surfaceDistanceLod || a.surfaceDetiling!=b.surfaceDetiling || a.surfaceLayerLimit!=b.surfaceLayerLimit)return false;
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
-        a.atmosphereEnabled != b.atmosphereEnabled || a.cloudsEnabled != b.cloudsEnabled ||
+        a.atmosphereEnabled != b.atmosphereEnabled || a.skyLightEnabled != b.skyLightEnabled ||
+        a.renderDebug != b.renderDebug || a.cloudsEnabled != b.cloudsEnabled || a.tallCloudsEnabled != b.tallCloudsEnabled ||
         a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
         a.cloudTemporalEnabled != b.cloudTemporalEnabled || a.cloudSampling != b.cloudSampling) return false;
     const auto equal = [&](const auto& parameters) {

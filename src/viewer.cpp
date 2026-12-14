@@ -89,7 +89,7 @@ struct Options {
     bool clipmap{true}, showRanges{};
     bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, stormFormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
-    bool cloudSeaCaptures{};
+    bool cloudSeaCaptures{}, renderDebugCaptures{};
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
     bool ecologyPickCaptures{};
@@ -247,6 +247,16 @@ Options readOptions() {
         else if (option == L"--capture-cloud-storm") { result.captures = next(); result.stormCaptures = true; }
         else if (option == L"--capture-cloud-forms") { result.captures = next(); result.stormFormCaptures = true; }
         else if (option == L"--capture-cloud-seas") { result.captures = next(); result.cloudSeaCaptures=true; }
+        else if (option == L"--capture-render-debug") { result.captures=next(); result.renderDebugCaptures=true; }
+        else if (option == L"--sky-light") result.render.skyLightEnabled=true;
+        else if (option == L"--no-sky-light") result.render.skyLightEnabled=false;
+        else if (option == L"--no-tall-clouds") result.render.tallCloudsEnabled=false;
+        else if (option == L"--render-debug") {
+            const auto value=next();
+            const auto mode=std::find_if(renderDebugNames.begin(),renderDebugNames.end(),[&](const auto* name) {return value==name;});
+            if (mode==renderDebugNames.end()) throw std::invalid_argument("Unknown render debug view");
+            result.render.renderDebug=RenderDebug(mode-renderDebugNames.begin());
+        }
         else if (option == L"--cloud-seed") {
             const auto value=next();
             if (value==L"random") {
@@ -607,6 +617,7 @@ public:
         if (opts_.alpineCliffCapture) return captureAlpineCliff();
         if (opts_.alpineCaptures) return captureAlpine();
         if (opts_.meadowCaptures) return captureMeadow();
+        if (opts_.renderDebugCaptures) return captureRenderDebug();
         if (opts_.ecologyPickCaptures) return captureEcologyPick();
         if (opts_.ecologyCaptures) return captureEcology();
         if(opts_.cloudGrazingCaptures)return captureCloudGrazing();
@@ -1710,6 +1721,33 @@ private:
         return 0;
     }
 
+    int captureRenderDebug() {
+        std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(1280,720);
+        auto view=ecology_?ecologyView(Biome::Grassland):camera();
+        view.settings.taaEnabled=false;
+        view.settings.vsyncEnabled=false;
+        view.settings.renderDebug=RenderDebug::Off;
+        view.settings.atmosphereEnabled=true;
+        view.foliageTime=0.0f;
+        const Vec up=unit(view.eye-view.planetCenter);
+        view.sunDirection=unit(up*.34-view.right*.87-view.forward*.24);
+        const auto start=Clock::now();
+        do {
+            drawTerrain(view,{});
+            if (milliseconds(start)>30000) throw std::runtime_error("Render debug scene did not settle");
+        } while (milliseconds(start)<2500 || (ecology_ && (!ecology_->snapshot() || ecology_->pending())));
+        view.settings.skyLightEnabled=false;
+        drawTerrain(view,{},opts_.captures/"sky-light-off.bmp",true);
+        view.settings.skyLightEnabled=true;
+        drawTerrain(view,{},opts_.captures/"sky-light-on.bmp",true);
+        for (unsigned mode=1;mode<unsigned(RenderDebug::Count);++mode) {
+            view.settings.renderDebug=RenderDebug(mode);
+            drawTerrain(view,{},opts_.captures/(std::wstring(renderDebugNames[mode])+L".bmp"));
+        }
+        return 0;
+    }
+
     int captureMeadow() {
         if (!ecology_) throw std::runtime_error("Meadow capture needs ecology instances");
         std::filesystem::create_directories(opts_.captures);
@@ -2248,6 +2286,11 @@ private:
             view.sunDirection=sideSun;
             look(midEye,root,up);
             fixed(name+"-mid");
+            if (preset==TerrainPreset::Mars) {
+                view.settings.renderDebug=RenderDebug::CloudSteps;
+                renderer_->draw(view,{},opts_.captures/"mars-mid-cloud-steps.bmp");
+                view.settings.renderDebug=RenderDebug::Off;
+            }
             if (preset!=TerrainPreset::Ecology) continue;
 
             look(orbitEye,root,up);
@@ -2685,7 +2728,11 @@ private:
 
     int captureCloudStorm() {
         std::filesystem::create_directories(opts_.captures);
-        const auto sites=makeCloudStormSites(std::uint32_t(opts_.seed));
+        auto sites=makeCloudStormSites(std::uint32_t(opts_.seed));
+        if (!opts_.render.tallCloudsEnabled)
+            sites.erase(std::remove_if(sites.begin(),sites.end(),[](const auto& site) {
+                return site.form==CloudStormForm::DeepConvection;
+            }),sites.end());
         const Vec focus=planet_.preset()==TerrainPreset::Ecology?planet_.alpineRegion().up:Vec{.45,.25,.86};
         const auto score=[&](const CloudStormSite& s) {
             return dot(focus,s.up)+.22*dot(sunlightAt(s.up),s.up)+s.rise*.000004;
@@ -2742,7 +2789,8 @@ private:
             fixed(name+"-off",clear);
         };
         if (opts_.stormFormCaptures) {
-            constexpr std::array names{"anvil","twin","line","cumulus"};
+            constexpr std::array names{"anvil","twin","line","cumulus","deep-convection"};
+            static_assert(names.size()==unsigned(CloudStormForm::Count));
             std::array<const CloudStormSite*,names.size()> variants{};
             for (const auto& site:sites) {
                 auto& best=variants[unsigned(site.form)];
@@ -2751,6 +2799,7 @@ private:
             std::ofstream report(opts_.captures/"cloud-forms.csv");
             report << "form,site_x,site_y,site_z,radius_m,rise_m,distance_m\n";
             for (unsigned i=0;i<variants.size();++i) {
+                if (!variants[i] && i==unsigned(CloudStormForm::DeepConvection) && !opts_.render.tallCloudsEnabled) continue;
                 if (!variants[i]) throw std::runtime_error("A cloud form has no site in generated weather");
                 const auto& site=*variants[i];
                 up=site.up;
@@ -2760,10 +2809,15 @@ private:
                 const Vec north=cross(up,eastward);
                 const Vec side=i==0?unit(eastward*.25-north):i==3?unit(eastward*.19+north):unit(eastward+north*.16);
                 const Vec target=center+up*(site.height()*.52);
-                const double distance=i==2?33800:i==3?20600:24200;
+                const double distance=i==2?33800:i==3?20600:i==4?39500:24200;
                 const double altitude=(i==3?1.37:.14)*site.height();
                 look(center-side*distance+up*altitude,target);
                 fixed(std::string("form-")+names[i],view);
+                if (site.form==CloudStormForm::DeepConvection) {
+                    auto low=view;
+                    low.settings.tallCloudsEnabled=false;
+                    fixed("form-deep-convection-off",low);
+                }
                 report << names[i] << ',' << up.x << ',' << up.y << ',' << up.z << ','
                        << site.radius << ',' << site.height() << ',' << length(view.eye-target) << '\n';
             }
@@ -4196,6 +4250,18 @@ private:
             }
             renderer_->setMaterialEdits(paint);updateFooter();
         }
+        else if (code == 'Y' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            opts_.render.skyLightEnabled=!opts_.render.skyLightEnabled;
+            updateFooter();
+        }
+        else if (code == 'G' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
+            updateFooter();
+        }
+        else if (code == 'O' && (GetKeyState(VK_CONTROL)&0x8000)) {
+            opts_.render.renderDebug=opts_.render.renderDebug==RenderDebug::Overdraw?RenderDebug::Off:RenderDebug::Overdraw;
+            updateFooter();
+        }
         else if (code == 'H') action(Atmosphere);
         else if (code == 'V') action(Clouds);
         else if (code == 'J') action(Shadows);
@@ -4531,6 +4597,12 @@ private:
                   << L" | Clouds " << (opts_.render.cloudsEnabled ? L"On" : L"Off")
                   << L" | TAA " << (opts_.render.taaEnabled ? L"On" : L"Off")
                   << L" | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off") << L" [F3]";
+        rendering << L"\r\nSky Light " << (opts_.render.skyLightEnabled?L"On":L"Off") << L" [Ctrl+Y] | Render debug "
+                  << renderDebugNames[unsigned(opts_.render.renderDebug)] << L" [Ctrl+G]";
+        if (opts_.render.renderDebug==RenderDebug::Overdraw)
+            rendering << L"\r\nFragments/pixel | blue 1 | cyan 3 | green 8 | yellow 23 | red 64+";
+        if (opts_.render.renderDebug==RenderDebug::CloudSteps)
+            rendering << L"\r\nCloud ray samples | cyan 3 | green 15 | yellow 63 | red 255+";
         if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0) {
             const auto seed=opts_.cloudWeatherSeed.value_or(opts_.seed);
             rendering << L"\r\nCloud weather seed " << seed;
@@ -4548,7 +4620,9 @@ private:
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
         if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
             << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits";
-        controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
+        controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure"
+                 << L"\r\nCtrl+Y: Sky Light | Ctrl+G: render debug | Ctrl+O: overdraw"
+                 << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
                  << L"\r\nF11 pick path endpoints | F12 clear path"
