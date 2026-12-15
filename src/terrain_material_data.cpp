@@ -27,7 +27,8 @@ std::uint8_t byte(float value) { return std::uint8_t(std::lround(std::clamp(valu
 }
 
 std::vector<TerrainMaterialMip> makeTerrainMaterial(bool volume, unsigned edge) {
-    if (edge < 16 || edge > 256 || (edge & (edge-1))) throw std::invalid_argument("Material edge must be a power of two, 16..256");
+    const unsigned maxEdge = volume ? 256u : 512u;
+    if (edge < 16 || edge > maxEdge || (edge & (edge-1))) throw std::invalid_argument("Material edge must be a power of two");
     const unsigned depth = volume ? edge : 1;
     const auto index = [=](int x,int y,int z) { return (std::size_t(unsigned(z)&(depth-1))*edge+
         (unsigned(y)&(edge-1)))*edge+(unsigned(x)&(edge-1)); };
@@ -36,11 +37,13 @@ std::vector<TerrainMaterialMip> makeTerrainMaterial(bool volume, unsigned edge) 
         const float px=float(x)/edge,py=float(y)/edge,pz=volume?float(z)/edge:0.375f;
         const float coarse=noise(px*8,py*8,pz*8,8), fine=noise(px*32,py*32,pz*32,32);
         const float grain=noise(px*64,py*64,pz*64,64);
+        const float micro=edge>=256 ? noise(px*128,py*128,pz*128,128) : grain;
+        const float grit=edge>=512 ? noise(px*256,py*256,pz*256,256) : micro;
         const auto i=index(x,y,z);
         // Pebbles, mineral grains and thin cracks share one deterministic solid.
         const float ridge=std::abs(2*coarse-1);
         stone[i]=std::clamp((coarse-0.43f)*5.0f,0.0f,1.0f);
-        height[i]=stone[i]*0.52f+fine*0.30f+grain*0.18f-0.22f*std::exp(-ridge*ridge*220);
+        height[i]=stone[i]*0.46f+fine*0.26f+grain*0.14f+micro*0.09f+grit*0.05f-0.24f*std::exp(-ridge*ridge*240);
     }
     TerrainMaterialMip base{edge,depth,std::vector<std::uint8_t>(height.size()*4),std::vector<std::uint8_t>(height.size()*4)};
     for (unsigned z=0;z<depth;++z) for(unsigned y=0;y<edge;++y) for(unsigned x=0;x<edge;++x) {
@@ -84,34 +87,65 @@ float normalQuantile(float p) {
 }
 }
 std::array<SurfaceLayerData,surfaceLayerCount> makeSurfaceLibrary(unsigned edge) {
-    if(edge<16 || edge>256 || (edge&(edge-1)))throw std::invalid_argument("Surface library edge must be a power of two, 16..256");
+    if(edge<16 || edge>512 || (edge&(edge-1)))throw std::invalid_argument("Surface library edge must be a power of two, 16..512");
     std::array<SurfaceLayerData,surfaceLayerCount> library;
+    const float gradScale = 3.0f * (float(edge) / 128.0f);
     for(unsigned layer=0;layer<surfaceLayerCount;++layer) {
         auto& output=library[layer];const unsigned count=edge*edge;
         std::vector<float> heights(count),intensities(count);
         auto at=[=](int x,int y){return (unsigned(y)&(edge-1))*edge+(unsigned(x)&(edge-1));};
         for(unsigned y=0;y<edge;++y)for(unsigned x=0;x<edge;++x) {
             const float u=float(x)/edge,v=float(y)/edge,z=0.17f+layer*0.21f;
-            const float coarse=noise(u*8,v*8,z*8,8),fine=noise(u*32,v*32,z*32,32),grain=noise(u*64,v*64,z*64,64);
+            const float coarse=noise(u*8,v*8,z*8,8),mid=noise(u*16,v*16,z*16,16);
+            const float fine=noise(u*32,v*32,z*32,32),grain=noise(u*64,v*64,z*64,64);
+            const float micro=edge>=256 ? noise(u*128,v*128,z*128,128) : grain;
+            const float grit=edge>=512 ? noise(u*256,v*256,z*256,256) : micro;
             float h;
-            if(layer==0) h=0.45f+0.12f*(fine-0.5f)+0.05f*(grain-0.5f)+0.035f*std::sin(6.2831853f*(v*7+coarse*0.8f));
-            else if(layer==1) {
-                const int cx=int(std::floor(u*8)),cy=int(std::floor(v*8));float nearest=10;
+            if(layer==0) {
+                // Organic soil clumps, root litter, and fine turf micro-grain.
+                const float clump = std::abs(2*mid - 1);
+                h=0.44f+0.16f*(coarse-0.5f)+0.15f*(fine-0.5f)+0.12f*(grain-0.5f)+0.09f*(micro-0.5f)+0.06f*(grit-0.5f)
+                  -0.06f*std::exp(-clump*clump*28)+0.04f*std::sin(6.2831853f*(v*7+coarse*0.8f));
+            } else if(layer==1) {
+                // Angular gravel and scree: Voronoi pebbles + cell-edge crevices + multi-octave grit.
+                const int cx=int(std::floor(u*8)),cy=int(std::floor(v*8));
+                float d1=10,d2=10;
                 for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i) {
-                    const float px=cx+i+0.2f+0.6f*hash(cx+i,cy+j,3,8),py=cy+j+0.2f+0.6f*hash(cx+i,cy+j,7,8);
-                    const float dx=u*8-px,dy=v*8-py;nearest=std::min(nearest,dx*dx+dy*dy);
+                    const float px=cx+i+0.15f+0.7f*hash(cx+i,cy+j,3,8),py=cy+j+0.15f+0.7f*hash(cx+i,cy+j,7,8);
+                    const float dx=u*8-px,dy=v*8-py;
+                    const float d=dx*dx+dy*dy;
+                    if(d<d1){d2=d1;d1=d;}else if(d<d2)d2=d;
                 }
-                h=0.24f+0.56f*std::exp(-nearest*9)+0.12f*fine;
-            } else if(layer==2) {const float crack=(coarse-0.5f)*23;h=0.27f+0.48f*coarse+0.18f*fine-0.2f*std::exp(-crack*crack);}
-            else h=0.36f+0.28f*coarse+0.13f*fine+0.1f*std::sin(6.2831853f*(u*4+coarse*0.8f))*grain*grain;
+                const float edge1=std::clamp((std::sqrt(d2)-std::sqrt(d1))*3.2f,0.0f,1.0f);
+                const int sx=int(std::floor(u*16)),sy=int(std::floor(v*16));
+                float s1=10,s2=10;
+                for(int j=-1;j<=1;++j)for(int i=-1;i<=1;++i) {
+                    const float px=sx+i+0.15f+0.7f*hash(sx+i,sy+j,11,16),py=sy+j+0.15f+0.7f*hash(sx+i,sy+j,19,16);
+                    const float dx=u*16-px,dy=v*16-py;
+                    const float d=dx*dx+dy*dy;
+                    if(d<s1){s2=s1;s1=d;}else if(d<s2)s2=d;
+                }
+                const float edge2=std::clamp((std::sqrt(s2)-std::sqrt(s1))*3.4f,0.0f,1.0f);
+                h=0.14f+0.34f*edge1+0.20f*edge2+0.14f*fine+0.10f*grain+0.07f*micro+0.05f*grit;
+            } else if(layer==2) {
+                // Fractured bedrock with sharp cracks, angular facets, and mineral speckles.
+                const float crack=(coarse-0.5f)*23;
+                const float fineCrack=(mid-0.48f)*31;
+                h=0.26f+0.42f*coarse+0.16f*fine+0.10f*grain+0.07f*micro+0.05f*grit
+                  -0.22f*std::exp(-crack*crack)-0.11f*std::exp(-fineCrack*fineCrack);
+            } else {
+                // Wind-rippled mineral sand with fine quartz sparkle.
+                h=0.35f+0.24f*coarse+0.14f*fine+0.09f*micro+0.06f*grit
+                  +0.11f*std::sin(6.2831853f*(u*5+coarse*0.85f))*(0.6f+0.4f*grain);
+            }
             heights[at(x,y)]=std::clamp(h,0.0f,1.0f);
-            intensities[at(x,y)]=std::clamp(0.26f+h*0.48f+(grain-0.5f)*(layer?0.16f:0.08f),0.05f,0.95f);
+            intensities[at(x,y)]=std::clamp(0.22f+h*0.56f+(grain-0.5f)*(layer?0.16f:0.12f)+(grit-0.5f)*0.11f,0.05f,0.95f);
         }
         TerrainMaterialMip base{edge,1,std::vector<std::uint8_t>(count*4),std::vector<std::uint8_t>(count*4)};
         std::array<unsigned,256> histogram{};
         for(unsigned y=0;y<edge;++y)for(unsigned x=0;x<edge;++x) {
-            const auto i=at(x,y);const float gx=std::clamp((heights[at(x+1,y)]-heights[at(x-1,y)])*3,-1.0f,1.0f);
-            const float gy=std::clamp((heights[at(x,y+1)]-heights[at(x,y-1)])*3,-1.0f,1.0f);
+            const auto i=at(x,y);const float gx=std::clamp((heights[at(x+1,y)]-heights[at(x-1,y)])*gradScale,-1.0f,1.0f);
+            const float gy=std::clamp((heights[at(x,y+1)]-heights[at(x,y-1)])*gradScale,-1.0f,1.0f);
             const auto value=byte(intensities[i]);++histogram[value];
             for(int c=0;c<3;++c)base.color[i*4+c]=value;
             base.color[i*4+3]=byte((layer==0?0.95f:layer==1?0.88f:layer==2?0.78f:0.66f)+(intensities[i]-0.5f)*0.12f);

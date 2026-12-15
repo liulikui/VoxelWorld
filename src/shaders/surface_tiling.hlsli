@@ -49,10 +49,12 @@ MaterialDetail surfacePlane(float3 relative,float3 dx,float3 dy,uint axis,uint l
         result.height+=sample.height*weights[i];result.moment+=sample.moment*weights[i];
     }
     if(histogram) {
+        uint texW=128,texH=128,texElems=1,texMips=8;
+        surfaceGaussianTexture.GetDimensions(0,texW,texH,texElems,texMips);
         float g=saturate(0.5+(result.color.r-0.5)*rsqrt(max(dot(weights,weights),1e-5)));
-        float lod=clamp(log2(max(1e-6,max(length(gx),length(gy))*128)),0,7);
+        float lod=clamp(log2(max(1e-6,min(length(gx),length(gy))*float(texW))),0,float(texMips-1));
         // The inverse CDF is prefiltered independently for each source mip.
-        float intensity=surfaceInverseTexture.SampleLevel(historySampler,float3((g*255+0.5)/256,(lod+0.5)/8,layer),0).r;
+        float intensity=surfaceInverseTexture.SampleLevel(historySampler,float3((g*255+0.5)/256,(lod+0.5)/float(texMips),layer),0).r;
         result.color.rgb=intensity;
     }
     return result;

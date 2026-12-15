@@ -150,33 +150,31 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
 
     float3 gradient=0;
     float variance=0;
-    const float detail=1-smoothstep(materialDetail.x*.095,materialDetail.x*.74,footprint);
+    const float detail=1-smoothstep(materialDetail.x*.14,materialDetail.x*1.35,footprint);
     // The losing texture weights converge to zero when the top two swap.
     uint a=0;
     [unroll] for(uint i=1;i<4;++i) if(weights[i]>weights[a]) a=i;
     uint b=(a+1)%4;
     [unroll] for(uint j=0;j<4;++j) if(j!=a && weights[j]>weights[b]) b=j;
-    float third=0;
-    [unroll] for(uint k=0;k<4;++k) if(k!=a && k!=b) third=max(third,weights[k]);
     float4 refinedWeights=weights, modulation=1;
-    const float4 bump=float4(.29,.76,1,.24);
+    const float4 bump=float4(.62,.92,1.18,.42);
     roughness=dot(weights,float4(.94,.86,.79,lerp(.89,.62,blueIce)));
     [branch] if (materialMode.x>=.5 && detail>.012) {
         const float mipScale=exp2(materialDetail.w)/materialDetail.x;
         [unroll] for (uint choice=0;choice<2;++choice) {
             const uint layer=choice==0?a:b;
-            const float resolved=saturate((weights[layer]-third)*2.7)*detail*(1-.96*closeFace);
+            const float resolved=saturate(weights[layer]*1.65)*detail*(1-.92*closeFace);
             [branch] if (resolved>.012) {
                 // Snow reuses fine powder from the shared texture array.
                 const uint textureLayer=layer==3?0:layer;
                 const MaterialDetail tex=surfaceProjected(relative,normal,dx*mipScale,dy*mipScale,pixel,textureLayer);
                 const float microHeight=(tex.height-.46)*resolved;
                 const float4 mask=float4(layer==0,layer==1,layer==2,layer==3);
-                const float refined=weights[layer]*(1+microHeight*.89*(1-weights[layer]));
+                const float refined=weights[layer]*(1+microHeight*.95*(1-weights[layer]));
                 refinedWeights+=(refined-weights[layer])*mask;
-                modulation+=(clamp(1+((tex.color.r-.48)*resolved+microHeight*.51)*materialDetail.z*1.22,.60,1.45)-1)*mask;
+                modulation+=(clamp(1+((tex.color.r-.48)*resolved+microHeight*.56)*materialDetail.z*1.45,.52,1.55)-1)*mask;
                 const float normalWeight=resolved*bump[layer]*refined*materialDetail.y;
-                const float grainWeight=normalWeight*(1-iceCover*.92)*(1-.48*glacial);
+                const float grainWeight=normalWeight*(1-iceCover*.90)*(1-.42*glacial);
                 gradient+=tex.gradient*grainWeight;
                 variance+=max(0,tex.moment-dot(tex.gradient,tex.gradient))*grainWeight*grainWeight;
             }
@@ -185,6 +183,29 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     float3 color=0;
     [unroll] for(uint layer=0;layer<4;++layer) color+=palette[layer]*refinedWeights[layer]*modulation[layer];
     color/=max(dot(refinedWeights,1),1e-6);
+    // Multi-scale analytic mid/macro relief bridges the 2 m detail tile and 48 m province noise
+    // so hillsides, forest floors, and distant ridges retain crisp micro-topography.
+    [branch] if (materialMode.x>=.5 && footprint<36) {
+        float3 midGrad=0, macroGrad=0;
+        const float midFade=1-smoothstep(1.2,9.5,footprint);
+        const float macroFade=1-smoothstep(5.5,36.0,footprint);
+        float reliefTone=1;
+        const float reliefScale=materialDetail.y*(1-iceCover*.75);
+        if (midFade>.01) {
+            const float midVal=alpineFracture(relative,5,3187,midGrad);
+            const float midBump=dot(weights,float4(.16,.24,.28,.10))*midFade*reliefScale;
+            gradient+=midGrad*midBump;
+            reliefTone*=1+(midVal-.5)*(.26*materialDetail.z)*midFade;
+            roughness=saturate(roughness+(midVal-.5)*.09*midFade);
+        }
+        if (macroFade>.01) {
+            const float macroVal=alpineFracture(relative,22,6143,macroGrad);
+            const float macroBump=dot(weights,float4(.13,.19,.24,.08))*macroFade*reliefScale;
+            gradient+=macroGrad*macroBump;
+            reliefTone*=1+(macroVal-.5)*(.24*materialDetail.z)*macroFade;
+        }
+        color*=clamp(reliefTone,.72,1.30);
+    }
     [branch] if (closeFace>.016) {
         // Trace thin mineral seams through the face, then break them up with
         // grain. The shared soil atlas does not supply the alpine relief here.

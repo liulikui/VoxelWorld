@@ -262,8 +262,9 @@ struct Dx12Renderer::Impl {
         // Generate pure-CPU procedural textures in parallel with D3D12 device/PSO init.
         auto cloudNoiseJob = studio ? std::future<std::vector<CloudNoiseMip>>{}
                                     : std::async(std::launch::async, makeCloudNoise);
+        auto planeMaterialJob = std::async(std::launch::async, [] { return makeTerrainMaterial(false, 512); });
         auto solidMaterialJob = std::async(std::launch::async, [] { return makeTerrainMaterial(true); });
-        auto surfaceLibraryJob = std::async(std::launch::async, [] { return makeSurfaceLibrary(); });
+        auto surfaceLibraryJob = std::async(std::launch::async, [] { return makeSurfaceLibrary(512); });
         ComPtr<ID3D12Debug> layer;
         if (debug && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)))) {
             layer->EnableDebugLayer();
@@ -344,7 +345,7 @@ struct Dx12Renderer::Impl {
         if (!completed) throw std::runtime_error("Create frame event failed");
         createCloudTextureView(nullptr,1,true,cloudWeatherSrv);
         if (!studio) uploadCloudTexture(cloudNoiseJob.get(),false,6,cloudNoise);
-        createTerrainMaterials(makeTerrainMaterial(false), solidMaterialJob.get(), surfaceLibraryJob.get());
+        createTerrainMaterials(planeMaterialJob.get(), solidMaterialJob.get(), surfaceLibraryJob.get());
         D3D12_QUERY_HEAP_DESC materialQueries{};
         materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=gpuTimingQueryCount;
         require(device->CreateQueryHeap(&materialQueries,IID_PPV_ARGS(&materialTimestamps)),"Create material timing queries");
@@ -766,7 +767,7 @@ struct Dx12Renderer::Impl {
         samplers[2].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
         samplers[3]=samplers[1];samplers[3].ShaderRegister=3;
         samplers[3].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
-        samplers[3].Filter=D3D12_FILTER_ANISOTROPIC;samplers[3].MaxAnisotropy=8;
+        samplers[3].Filter=D3D12_FILTER_ANISOTROPIC;samplers[3].MaxAnisotropy=16;
         desc.NumStaticSamplers = UINT(std::size(samplers)); desc.pStaticSamplers = samplers;
         desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
         ComPtr<ID3DBlob> data;
