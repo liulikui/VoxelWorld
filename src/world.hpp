@@ -34,6 +34,8 @@ struct ClipmapForecast {
     // expanding outer levels. Neither spacing nor the LOD0 range is reduced.
     std::vector<bool> centerOnly;
     std::optional<std::size_t> detailCamera;
+    // Client-only visual refinement hint (empty on headless servers).
+    std::optional<RenderCameraHint> renderCamera;
 };
 
 struct TerrainStreamingStatus {
@@ -75,6 +77,7 @@ private:
     Layout layout_;
     std::uint64_t windowRevision_{};
     std::vector<int> nearRolls_;
+    std::optional<RenderCameraHint> lastRenderCamera_;
     bool global_{};
 };
 

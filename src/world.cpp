@@ -254,8 +254,16 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
         }
         for (std::size_t i = sameRange ? windows.size() : 0; i < globalWindows_.size(); ++i)
             if (globalWindows_[i].enabled) dirty.push_back({globalWindows_[i].box, globalWindows_[i].lod});
-        changed = updatePlanetLayout(idealLayout_, layout_, windows, dirty, densityShift_, rebuild, visits, elevationRange_, planet_);
-        if (!dirty.empty() || rebuild) ++windowRevision_;
+        const bool cameraChanged = forecast.renderCamera.has_value() != lastRenderCamera_.has_value() ||
+            (forecast.renderCamera && lastRenderCamera_ &&
+             (length(forecast.renderCamera->eye - lastRenderCamera_->eye) > 64.0 ||
+              dot(forecast.renderCamera->forward, lastRenderCamera_->forward) < 0.94));
+        if (cameraChanged) lastRenderCamera_ = forecast.renderCamera;
+        const RenderCameraHint* cameraHint = lastRenderCamera_ ? &*lastRenderCamera_ : nullptr;
+        const bool rebuildLayout = rebuild || cameraChanged;
+        changed = updatePlanetLayout(idealLayout_, layout_, windows, dirty, densityShift_, rebuildLayout, visits,
+                                     elevationRange_, planet_, cameraHint);
+        if (!dirty.empty() || rebuildLayout) ++windowRevision_;
         globalAnchors_ = std::move(next);
         globalWindows_ = std::move(windows);
         lod0Cells_ = lod0Cells;

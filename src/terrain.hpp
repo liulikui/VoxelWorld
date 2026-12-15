@@ -375,9 +375,15 @@ struct LodSource {
 inline int layoutDensityShift(const Layout& layout) { return layout.empty() ? 0 : layout.begin()->first.densityShift; }
 Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits = nullptr, int densityShift = 0,
                     std::uint32_t lod0Cells = defaultLod0Cells);
+struct RenderCameraHint {
+    Vec eye{};
+    Vec forward{};
+    double cosHalfFov{0.45};
+};
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
-                                 TerrainElevationRange range = elevationRange(TerrainPreset::Classic), const Planet* planet = nullptr);
+                                 TerrainElevationRange range = elevationRange(TerrainPreset::Classic), const Planet* planet = nullptr,
+                                 const RenderCameraHint* renderCamera = nullptr);
 class AdaptiveLayout {
 public:
     AdaptiveLayout(const Planet& planet, const std::vector<LodSource>& sources,

@@ -185,7 +185,7 @@ std::set<Key> balanceLayout(const Layout& ideal, Layout& balanced, const std::se
 
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
-                                 TerrainElevationRange range, const Planet* planet) {
+                                 TerrainElevationRange range, const Planet* planet, const RenderCameraHint* renderCamera) {
     visits = 0;
     if (!rebuild && dirty.empty()) return {};
     std::array<std::vector<Box>, lodCount - 1> levels;
@@ -195,13 +195,43 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         fallbackLod = std::max(fallbackLod, window.lod + 1);
     }
     if (!fallbackLod) fallbackLod = gridRootLevel(densityShift);
+    const double baseSpacing = gridSpacing(densityShift);
+    const bool ecologyTerrain = planet && planet->preset() == TerrainPreset::Ecology;
     const auto requestedLod = [&](Box box, bool surface) {
         // Subdividing a uniformly solid or empty node adds no SDF information.
         if (!surface) return lodCount - 1;
-        for (int lod = 0; lod < int(levels.size()); ++lod) {
-            for (Box window : levels[lod]) if (overlaps(box, window)) return lod;
+        int lod = fallbackLod;
+        for (int l = 0; l < int(levels.size()); ++l) {
+            for (Box window : levels[l]) if (overlaps(box, window)) { lod = l; break; }
+            if (lod == l) break;
         }
-        return fallbackLod;
+        // Client-only visual refinement: refine steep alpine ridges inside the camera
+        // view frustum by screen-space geometric error without affecting headless servers.
+        // Start at LOD4 (16 m) so distant 4-12 km snow peaks gain 2-4x sharper ridge silhouettes
+        // without exploding fine-chunk counts on nearby slopes.
+        if (renderCamera && ecologyTerrain && lod > 4) {
+            const Vec center = box.center();
+            const Vec rel = center - renderCamera->eye;
+            const double dist = length(rel);
+            const double halfDiag = length(box.hi - box.lo) * 0.5;
+            if (dist > 1.0 && dist - halfDiag < 26000.0 &&
+                dot(rel, renderCamera->forward) >= dist * renderCamera->cosHalfFov - halfDiag) {
+                const double relief = planet->alpineDetail(center, halfDiag);
+                if (relief > 0.25) {
+                    const double ridge = std::clamp((relief - 0.65) / 0.35, 0.0, 1.0);
+                    const double viewScale = 155.0 + 95.0 * relief + 85.0 * ridge;
+                    for (int candidate = 4; candidate < lod; ++candidate) {
+                        const double spacing = std::ldexp(baseSpacing, candidate);
+                        const double reach = std::min(26000.0, spacing * viewScale);
+                        if (dist - halfDiag <= reach) {
+                            lod = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return lod;
     };
 
     std::set<Key> idealChanges;

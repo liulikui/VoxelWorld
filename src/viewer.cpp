@@ -1043,6 +1043,8 @@ private:
         // All configured Invokers always request the full LOD hierarchy.
         // Attaching a camera changes the view, never source admission/quality.
         forecast.minimumLod.assign(invokers_.size() + 1, 0);
+        const auto view = camera();
+        forecast.renderCamera = RenderCameraHint{view.eye, view.forward, 0.45};
         return forecast;
     }
 
