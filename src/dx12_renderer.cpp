@@ -81,7 +81,7 @@ struct EcologyDrawCommand {
 };
 static_assert(sizeof(EcologyDrawCommand) == 28);
 constexpr UINT ecologyMeshTiers = ecologyTiers + 1;
-constexpr UINT ecologyCommandCount = (2 * ecologyMeshTiers + 2) * plantKinds;
+constexpr UINT ecologyCommandCount = (2 * ecologyMeshTiers + 4) * plantKinds;
 constexpr UINT ecologyArgsBytes = ecologyCommandCount * (sizeof(EcologyDrawCommand) + sizeof(UINT));
 constexpr UINT ecologyVisibleStride = 8 * sizeof(float);
 
@@ -288,6 +288,12 @@ struct Dx12Renderer::Impl {
         if (debugLayer) require(device.As(&infoQueue), "Get D3D12 validation queue");
         D3D12_COMMAND_QUEUE_DESC queueDesc{};
         require(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())), "Create command queue");
+        D3D12_COMMAND_QUEUE_DESC computeQueueDesc{};
+        computeQueueDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        require(device->CreateCommandQueue(&computeQueueDesc, IID_PPV_ARGS(computeQueue.GetAddressOf())), "Create compute command queue");
+        D3D12_COMMAND_QUEUE_DESC copyQueueDesc{};
+        copyQueueDesc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        require(device->CreateCommandQueue(&copyQueueDesc, IID_PPV_ARGS(copyQueue.GetAddressOf())), "Create copy command queue");
         RECT rect{};
         GetClientRect(window, &rect);
         width = std::max<LONG>(1, rect.right);
@@ -325,7 +331,15 @@ struct Dx12Renderer::Impl {
         require(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf())), "Create command allocator");
         require(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())), "Create command list");
         require(list->Close(), "Close initial command list");
+        require(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(computeAllocator.GetAddressOf())), "Create compute allocator");
+        require(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, computeAllocator.Get(), nullptr, IID_PPV_ARGS(computeList.GetAddressOf())), "Create compute command list");
+        require(computeList->Close(), "Close initial compute command list");
+        require(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(copyAllocator.GetAddressOf())), "Create copy allocator");
+        require(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, copyAllocator.Get(), nullptr, IID_PPV_ARGS(copyList.GetAddressOf())), "Create copy command list");
+        require(copyList->Close(), "Close initial copy command list");
         require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())), "Create frame fence");
+        require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(computeFence.GetAddressOf())), "Create compute fence");
+        require(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(copyFence.GetAddressOf())), "Create copy fence");
         completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!completed) throw std::runtime_error("Create frame event failed");
         createCloudTextureView(nullptr,1,true,cloudWeatherSrv);
@@ -338,6 +352,32 @@ struct Dx12Renderer::Impl {
         require(device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&queryBytes,D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr,IID_PPV_ARGS(&materialTimestampReadback)),"Create material timing readback");
         require(queue->GetTimestampFrequency(&timestampFrequency),"Get GPU timestamp frequency");
+        {
+            D3D12_QUERY_HEAP_DESC computeQueries{};
+            computeQueries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            computeQueries.Count = 2;
+            require(device->CreateQueryHeap(&computeQueries, IID_PPV_ARGS(&computeTimestamps)), "Create compute timing queries");
+            const auto pairBytes = buffer(2 * sizeof(UINT64));
+            require(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &pairBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(&computeTimestampReadback)), "Create compute timing readback");
+            require(computeQueue->GetTimestampFrequency(&computeTimestampFrequency), "Get compute timestamp frequency");
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+            if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3))) &&
+                options3.CopyQueueTimestampQueriesSupported) {
+                D3D12_QUERY_HEAP_DESC copyQueries{};
+                copyQueries.Type = D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
+                copyQueries.Count = 2;
+                if (SUCCEEDED(device->CreateQueryHeap(&copyQueries, IID_PPV_ARGS(&copyTimestamps))) &&
+                    SUCCEEDED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &pairBytes, D3D12_RESOURCE_STATE_COPY_DEST,
+                        nullptr, IID_PPV_ARGS(&copyTimestampReadback))) &&
+                    SUCCEEDED(copyQueue->GetTimestampFrequency(&copyTimestampFrequency)) && copyTimestampFrequency > 0) {
+                    copyQueueTimingSupported = true;
+                } else {
+                    copyTimestamps.Reset();
+                    copyTimestampReadback.Reset();
+                }
+            }
+        }
     }
 
     ~Impl() {
@@ -1022,7 +1062,7 @@ struct Dx12Renderer::Impl {
         std::copy_if(snapshot->instances.begin(), snapshot->instances.end(), std::back_inserter(ecologyCasters),
                      ecologyDistanceCaster);
         ecologyFieldDirty = true;
-        ecologyBuffer(ecologyInput, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ecologyBuffer(ecologyInput, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
         struct EcologyArgsPayload {
             std::array<EcologyDrawCommand, ecologyCommandCount> commands{};
             std::array<UINT, ecologyCommandCount> capacities{};
@@ -1033,10 +1073,11 @@ struct Dx12Renderer::Impl {
             return std::min(count, std::max(floorCap, UINT((UINT64(count) * num + den - 1) / den)));
         };
         UINT visibleSlots = 0;
-        for (UINT group = 0; group < 2 * ecologyMeshTiers + 2; ++group) {
+        for (UINT group = 0; group < 2 * ecologyMeshTiers + 4; ++group) {
             const bool shadowGroup = group >= 2 * ecologyMeshTiers;
             const bool ditherGroup = !shadowGroup && group >= ecologyMeshTiers;
-            const UINT tier = shadowGroup ? 1u : (group % ecologyMeshTiers);
+            // Use LOD2 meshes for CSM shadows (~5x fewer tris than LOD1, identical PCF silhouette).
+            const UINT tier = shadowGroup ? 2u : (group % ecologyMeshTiers);
             for (UINT kind = 0; kind < plantKinds; ++kind) {
                 const UINT cmd = group * plantKinds + kind;
                 const auto range = ecologyRanges[tier * plantKinds + kind];
@@ -1046,19 +1087,23 @@ struct Dx12Renderer::Impl {
                 UINT cap = 0;
                 if (range.count > 0 && count > 0) {
                     if (shadowGroup) {
-                        if (!grass && kind >= 5) {
-                            cap = group == 2 * ecologyMeshTiers ? capFor(count, 1, 5, 256) : capFor(count, 1, 7, 128);
+                        const UINT shadowIdx = group - 2 * ecologyMeshTiers;
+                        if (shadowIdx < 2) {
+                            if (!grass && kind >= 5)
+                                cap = shadowIdx == 0 ? capFor(count, 1, 8, 128) : capFor(count, 1, 16, 64);
+                        } else if (tree || kind == unsigned(PlantKind::Boulder)) {
+                            cap = shadowIdx == 2 ? capFor(count, 1, 5, 256) : capFor(count, 1, 7, 128);
                         }
                     } else if (tier == 3) {
                         if (tree) cap = capFor(count, 2, 5, 256);
                     } else if (!ditherGroup) {
                         if (tier == 0) cap = capFor(count, 1, 5, 256);
                         else if (tier == 1) cap = capFor(count, 1, 4, 256);
-                        else cap = capFor(count, 1, 3, 256);
+                        else cap = capFor(count, grass ? 1 : 1, grass ? 5 : 3, 256);
                     } else {
                         if (tier == 0) cap = capFor(count, 1, 8, 128);
                         else if (tier == 1) cap = capFor(count, 1, 6, 128);
-                        else cap = capFor(count, 1, 3, 256);
+                        else cap = capFor(count, grass ? 1 : 1, grass ? 8 : 3, 256);
                     }
                 }
                 payload.commands[cmd] = {visibleSlots, tier, {range.count, 0, range.first, 0, 0}};
@@ -1070,33 +1115,65 @@ struct Dx12Renderer::Impl {
         if (ecologyVisible && ecologyVisible->GetDesc().Width > visibleBytes * 2 &&
             ecologyVisible->GetDesc().Width > 16u * 1024u * 1024u) ecologyVisible.Reset();
         ecologyBuffer(ecologyVisible, visibleBytes, D3D12_HEAP_TYPE_DEFAULT,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         writeEcologyUpload(ecologyTemplate, &payload, sizeof(payload));
         ecologyBuffer(ecologyArgs, sizeof(payload), D3D12_HEAP_TYPE_DEFAULT,
-                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ecologyUploadPending = true;
     }
 
-    void dispatchEcology() {
-        if (ecologyUploadPending) {
-            transition(*list.Get(), ecologyInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(ecologyInput.Get(), 0, ecologyStaging.Get(), 0, UINT64(ecologyCount) * sizeof(EcologyGpuInstance));
-            transition(*list.Get(), ecologyInput.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    bool submitCopyQueue(bool copyTerrain, bool drawPlants) {
+        const bool copyEcoInput = drawPlants && ecologyUploadPending;
+        if (!copyTerrain && !drawPlants) return false;
+        require(copyAllocator->Reset(), "Reset copy allocator");
+        require(copyList->Reset(copyAllocator.Get(), nullptr), "Reset copy command list");
+        if (copyTimestamps) copyList->EndQuery(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (copyTerrain) {
+            copyTerrainPages(terrainPages);
+            copyTerrainPages(stagedTerrainPages);
+            copyTerrainPages(modelPages);
+            terrainCopiesPending = false;
+        }
+        if (copyEcoInput) {
+            copyList->CopyBufferRegion(ecologyInput.Get(), 0, ecologyStaging.Get(), 0, UINT64(ecologyCount) * sizeof(EcologyGpuInstance));
             ecologyUploadPending = false;
         }
-        transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyArgsBytes);
-        transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        transition(*list.Get(), ecologyVisible.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->SetComputeRootSignature(root.Get());
-        list->SetComputeRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
-        list->SetComputeRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(7, ecologyArgs->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(8, ecologyVisible->GetGPUVirtualAddress());
-        list->SetPipelineState(ecologyCull.Get());
-        list->Dispatch((ecologyCount + 127) / 128, 1, 1);
-        transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        transition(*list.Get(), ecologyVisible.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (drawPlants) {
+            copyList->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyArgsBytes);
+        }
+        if (copyTimestamps) {
+            copyList->EndQuery(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            copyList->ResolveQueryData(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, copyTimestampReadback.Get(), 0);
+        }
+        require(copyList->Close(), "Close copy command list");
+        ID3D12CommandList* cmds[]{copyList.Get()};
+        copyQueue->ExecuteCommandLists(1, cmds);
+        ++copyFenceValue;
+        require(copyQueue->Signal(copyFence.Get(), copyFenceValue), "Signal copy queue fence");
+        return true;
+    }
+
+    bool submitComputeQueue(bool drawPlants, bool waitForCopy) {
+        if (!drawPlants) return false;
+        if (waitForCopy) require(computeQueue->Wait(copyFence.Get(), copyFenceValue), "Compute queue wait on copy queue");
+        require(computeAllocator->Reset(), "Reset compute allocator");
+        require(computeList->Reset(computeAllocator.Get(), nullptr), "Reset compute command list");
+        computeList->EndQuery(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        computeList->SetComputeRootSignature(root.Get());
+        computeList->SetComputeRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
+        computeList->SetComputeRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
+        computeList->SetComputeRootUnorderedAccessView(7, ecologyArgs->GetGPUVirtualAddress());
+        computeList->SetComputeRootUnorderedAccessView(8, ecologyVisible->GetGPUVirtualAddress());
+        computeList->SetPipelineState(ecologyCull.Get());
+        computeList->Dispatch((ecologyCount + 127) / 128, 1, 1);
+        computeList->EndQuery(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        computeList->ResolveQueryData(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, computeTimestampReadback.Get(), 0);
+        require(computeList->Close(), "Close compute command list");
+        ID3D12CommandList* cmds[]{computeList.Get()};
+        computeQueue->ExecuteCommandLists(1, cmds);
+        ++computeFenceValue;
+        require(computeQueue->Signal(computeFence.Get(), computeFenceValue), "Signal compute queue fence");
+        return true;
     }
 
     void prepareEcologyShadow(const Camera& camera, Vec sun, FrameConstants& frame) {
@@ -1125,15 +1202,16 @@ struct Dx12Renderer::Impl {
         }
     }
 
-    void drawEcology(bool shadowPass, bool countFragments=false) {
+    void drawEcology(bool shadowPass, bool countFragments=false, UINT shadowCascade=0) {
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
         list->IASetVertexBuffers(0, 1, &ecologyVertexView);
         list->IASetIndexBuffer(&ecologyIndexView);
         if (shadowPass) {
-            constexpr UINT64 opaqueOffset = UINT64(2 * ecologyMeshTiers * plantKinds) * sizeof(EcologyDrawCommand);
-            constexpr UINT64 ditherOffset = UINT64((2 * ecologyMeshTiers + 1) * plantKinds) * sizeof(EcologyDrawCommand);
+            const UINT baseGroup = 2 * ecologyMeshTiers + (shadowCascade == 0 ? 0u : 2u);
+            const UINT64 opaqueOffset = UINT64(baseGroup * plantKinds) * sizeof(EcologyDrawCommand);
+            const UINT64 ditherOffset = UINT64((baseGroup + 1) * plantKinds) * sizeof(EcologyDrawCommand);
             list->SetPipelineState(ecologyShadowOpaque.Get());
             list->ExecuteIndirect(ecologySignature.Get(), plantKinds, ecologyArgs.Get(), opaqueOffset, nullptr, 0);
             list->SetPipelineState(ecologyShadow.Get());
@@ -1210,13 +1288,11 @@ struct Dx12Renderer::Impl {
                 const auto properties = heap(D3D12_HEAP_TYPE_DEFAULT);
                 const auto desc = buffer(page.staging.capacity);
                 require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
-                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr,
                     IID_PPV_ARGS(page.vertices.ReleaseAndGetAddressOf())), "Allocate device terrain buffer");
             }
             const auto size = page.staging.view.SizeInBytes;
-            transition(*list.Get(), page.vertices.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(page.vertices.Get(), 0, page.staging.resource.Get(), 0, size);
-            transition(*list.Get(), page.vertices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            copyList->CopyBufferRegion(page.vertices.Get(), 0, page.staging.resource.Get(), 0, size);
             page.view = {page.vertices->GetGPUVirtualAddress(), size, UINT(sizeof(GpuVertex))};
             page.dirty = false;
         }
@@ -1402,6 +1478,9 @@ struct Dx12Renderer::Impl {
                << "\ngpu_clouds_ms=" << lastMaterialTiming.cloudsMs
                << "\ngpu_deferred_ms=" << lastMaterialTiming.deferredMs
                << "\ngpu_post_ms=" << lastMaterialTiming.postMs
+               << "\ngpu_direct_queue_ms=" << lastMaterialTiming.directQueueMs
+               << "\ngpu_compute_queue_ms=" << lastMaterialTiming.computeQueueMs
+               << "\ngpu_copy_queue_ms=" << lastMaterialTiming.copyQueueMs
                << "\ngpu_lighting_ms=" << lastMaterialTiming.lightingMs
                << "\nvsync_enabled=" << lastMaterialTiming.vsyncEnabled
                << "\ntearing_enabled=" << lastMaterialTiming.tearingEnabled
@@ -1444,6 +1523,7 @@ struct Dx12Renderer::Impl {
     struct PendingFrame {
         double presentMs;
         bool copiedTerrain, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
+        bool copyQueueUsed, computeQueueUsed;
         unsigned stormCacheUpdates;
     };
 
@@ -1487,8 +1567,26 @@ struct Dx12Renderer::Impl {
             lastMaterialTiming.geometryMs=(ticks[1]-ticks[0])*ms;lastMaterialTiming.atlasMs=(ticks[2]-ticks[1])*ms;
             lastMaterialTiming.materialMs=(ticks[3]-ticks[2])*ms;lastMaterialTiming.lightingMs=(ticks[4]-ticks[3])*ms;
             lastMaterialTiming.frameMs=(ticks[5]-ticks[0])*ms;
-            lastMaterialTiming.totalMs=(ticks[7]-ticks[6])*ms;
-            lastMaterialTiming.uploadMs=(ticks[8]-ticks[6])*ms;
+            lastMaterialTiming.directQueueMs=(ticks[7]-ticks[6])*ms;
+            lastMaterialTiming.computeQueueMs=0;
+            lastMaterialTiming.copyQueueMs=0;
+            lastMaterialTiming.copyQueueTimingSupported=copyQueueTimingSupported;
+            if (frame.computeQueueUsed && computeTimestampFrequency>0) {
+                void* cData=nullptr;const D3D12_RANGE cRead{0,2*sizeof(UINT64)};
+                require(computeTimestampReadback->Map(0,&cRead,&cData),"Read compute timestamps");
+                const auto* cTicks=static_cast<const UINT64*>(cData);
+                if (cTicks[1]>=cTicks[0]) lastMaterialTiming.computeQueueMs=(cTicks[1]-cTicks[0])*(1000.0/double(computeTimestampFrequency));
+                computeTimestampReadback->Unmap(0,&noWrites);
+            }
+            if (frame.copyQueueUsed && copyTimestamps && copyTimestampFrequency>0) {
+                void* kData=nullptr;const D3D12_RANGE kRead{0,2*sizeof(UINT64)};
+                require(copyTimestampReadback->Map(0,&kRead,&kData),"Read copy timestamps");
+                const auto* kTicks=static_cast<const UINT64*>(kData);
+                if (kTicks[1]>=kTicks[0]) lastMaterialTiming.copyQueueMs=(kTicks[1]-kTicks[0])*(1000.0/double(copyTimestampFrequency));
+                copyTimestampReadback->Unmap(0,&noWrites);
+            }
+            lastMaterialTiming.uploadMs=(ticks[8]-ticks[6])*ms+lastMaterialTiming.copyQueueMs+lastMaterialTiming.computeQueueMs;
+            lastMaterialTiming.totalMs=lastMaterialTiming.directQueueMs+lastMaterialTiming.copyQueueMs+lastMaterialTiming.computeQueueMs;
             lastMaterialTiming.shadowMs=(ticks[0]-ticks[8])*ms;
             lastMaterialTiming.terrainMs=(ticks[9]-ticks[0])*ms;
             lastMaterialTiming.ecologyMs=(ticks[1]-ticks[9])*ms;
@@ -1801,19 +1899,14 @@ struct Dx12Renderer::Impl {
         require(frameUpload->Map(0, &noReads, &mapped), "Map frame constants");
         std::memcpy(mapped, &frame, sizeof(frame));
         frameUpload->Unmap(0, nullptr);
+        const bool copiedTerrain = terrainCopiesPending;
+        const bool copyQueueUsed = submitCopyQueue(copiedTerrain, drawPlants);
+        const bool computeQueueUsed = submitComputeQueue(drawPlants, copyQueueUsed);
         require(allocator->Reset(), "Reset command allocator");
         require(list->Reset(allocator.Get(), nullptr), "Reset command list");
-        // Queries 6/7 bracket the full frame; 8 separates uploads from CSM.
+        // Queries 6/7 bracket the full Direct queue frame; 8 separates setup from CSM.
         // Keep queries 0..5 unchanged for existing material benchmark comparisons.
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,6);
-        const bool copiedTerrain = terrainCopiesPending;
-        if (terrainCopiesPending) {
-            copyTerrainPages(terrainPages);
-            copyTerrainPages(stagedTerrainPages);
-            copyTerrainPages(modelPages);
-            terrainCopiesPending = false;
-        }
-        if (drawPlants) dispatchEcology();
         list->SetGraphicsRootSignature(root.Get());
         ID3D12DescriptorHeap* heaps[]{srv.Get()}; list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
@@ -1871,7 +1964,7 @@ struct Dx12Renderer::Impl {
                 if (frame.shadow[0] > 0) {
                     list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
                     geometry(casters[i]);
-                    if (drawPlants && i < 2) drawEcology(true);
+                    if (drawPlants && i < 2) drawEcology(true, false, i);
                 }
             }
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2032,13 +2125,16 @@ struct Dx12Renderer::Impl {
         transition(*list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         const auto closeResult=list->Close();checkValidation();
         require(closeResult, "Close draw command list");
+        if (computeQueueUsed) require(queue->Wait(computeFence.Get(), computeFenceValue), "Direct queue wait on compute queue");
+        else if (copyQueueUsed) require(queue->Wait(copyFence.Get(), copyFenceValue), "Direct queue wait on copy queue");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
         const auto presentStart = Clock::now();
         const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
         pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, settings.vsyncEnabled, presentFlags != 0,
                                     settings.materialAtlas != MaterialAtlas::Off,
-                                    cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,stormCacheUpdates};
+                                    cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,
+                                    copyQueueUsed, computeQueueUsed, stormCacheUpdates};
         require(presented, "Present frame");
         ecologyPickReady = drawPlants;
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
@@ -2070,7 +2166,9 @@ struct Dx12Renderer::Impl {
                     draws[3 * plantKinds + i].draw.InstanceCount +
                     draws[(ecologyMeshTiers + 3) * plantKinds + i].draw.InstanceCount;
                 ecologyReadStats.shadowInstances += draws[2 * ecologyMeshTiers * plantKinds + i].draw.InstanceCount +
-                    draws[(2 * ecologyMeshTiers + 1) * plantKinds + i].draw.InstanceCount;
+                    draws[(2 * ecologyMeshTiers + 1) * plantKinds + i].draw.InstanceCount +
+                    draws[(2 * ecologyMeshTiers + 2) * plantKinds + i].draw.InstanceCount +
+                    draws[(2 * ecologyMeshTiers + 3) * plantKinds + i].draw.InstanceCount;
             }
             ecologyReadback->Unmap(0, &noWrites);
         } else if (!capture.empty()) ecologyReadStats = {};
@@ -2119,7 +2217,15 @@ struct Dx12Renderer::Impl {
     UINT64 lastFence{};
     HANDLE completed{};
     ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandQueue> queue, computeQueue, copyQueue;
+    ComPtr<ID3D12CommandAllocator> computeAllocator, copyAllocator;
+    ComPtr<ID3D12GraphicsCommandList> computeList, copyList;
+    ComPtr<ID3D12Fence> computeFence, copyFence;
+    UINT64 computeFenceValue{}, copyFenceValue{};
+    ComPtr<ID3D12QueryHeap> computeTimestamps, copyTimestamps;
+    ComPtr<ID3D12Resource> computeTimestampReadback, copyTimestampReadback;
+    UINT64 computeTimestampFrequency{}, copyTimestampFrequency{};
+    bool copyQueueTimingSupported{};
     ComPtr<IDXGISwapChain3> swap;
     ComPtr<ID3D12DescriptorHeap> rtv, dsv, srv;
     ComPtr<ID3D12InfoQueue> infoQueue;

@@ -69,6 +69,9 @@ struct MaterialGpuTiming {
     double totalMs{}, uploadMs{}, shadowMs{};
     // Per-pass breakdown summing to totalMs for the graphical GPU profiler.
     double terrainMs{}, ecologyMs{}, cloudsMs{}, deferredMs{}, postMs{};
+    // Per-queue hardware GPU timings (Direct / Compute / Copy).
+    double directQueueMs{}, computeQueueMs{}, copyQueueMs{};
+    bool copyQueueTimingSupported{};
     double presentMs{}, fenceWaitMs{};
     bool vsyncEnabled{true}, tearingEnabled{};
     unsigned charts{}, graphErrors{}, packFailures{}, packingFeatures{};

@@ -60,6 +60,9 @@ R"voxelshader(
 @VOXEL_ECOLOGY_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_ECOLOGY_SHADOW_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_RENDER_DEBUG_SHADER@
 )voxelshader"
 R"voxelshader(

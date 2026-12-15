@@ -17,6 +17,12 @@ struct PassMeta {
     COLORREF color;
 };
 
+constexpr std::array<PassMeta, 3> kQueues{{
+    {L"Direct Queue", RGB(66, 165, 245)},
+    {L"Compute Queue", RGB(38, 198, 218)},
+    {L"Copy Queue", RGB(255, 183, 77)},
+}};
+
 constexpr std::array<PassMeta, 9> kPasses{{
     {L"Upload / Cull", RGB(120, 144, 156)},
     {L"Shadows (CSM)", RGB(255, 167, 38)},
@@ -75,7 +81,7 @@ void GpuProfilerWindow::ensureWindow() {
 
     RECT ownerRect{};
     GetWindowRect(owner_, &ownerRect);
-    const int width = 620, height = 430;
+    const int width = 640, height = 520;
     const int x = std::max(0, int(ownerRect.right) - width - 24);
     const int y = std::max(0, int(ownerRect.top) + 72);
     hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW, kProfilerClass,
@@ -101,6 +107,9 @@ bool GpuProfilerWindow::visible() const {
 
 void GpuProfilerWindow::push(const MaterialGpuTiming& timing, double fps) {
     Sample s{};
+    s.queues[0] = clampNonNeg(timing.directQueueMs);
+    s.queues[1] = clampNonNeg(timing.computeQueueMs);
+    s.queues[2] = clampNonNeg(timing.copyQueueMs);
     s.passes[0] = clampNonNeg(timing.uploadMs);
     s.passes[1] = clampNonNeg(timing.shadowMs);
     s.passes[2] = clampNonNeg(timing.terrainMs);
@@ -115,6 +124,7 @@ void GpuProfilerWindow::push(const MaterialGpuTiming& timing, double fps) {
     s.fenceWaitMs = clampNonNeg(timing.fenceWaitMs);
     s.fps = clampNonNeg(fps);
     s.vsync = timing.vsyncEnabled;
+    s.copyTimingSupported = timing.copyQueueTimingSupported;
 
     history_[head_] = s;
     head_ = (head_ + 1) % kHistorySize;
@@ -180,10 +190,13 @@ void GpuProfilerWindow::paint(HDC hdc) {
 
     // Aggregate statistics over the rolling window
     double sumTotal = 0.0, maxTotal = 0.0;
+    std::array<double, kQueueCount> sumQueues{};
     std::array<double, kPassCount> sumPasses{};
     std::vector<double> totalSamples;
+    std::array<std::vector<double>, kQueueCount> queueSamples;
     std::array<std::vector<double>, kPassCount> passSamples;
     totalSamples.reserve(count_);
+    for (auto& v : queueSamples) v.reserve(count_);
     for (auto& v : passSamples) v.reserve(count_);
 
     const std::size_t oldest = (head_ + kHistorySize - count_) % kHistorySize;
@@ -192,6 +205,10 @@ void GpuProfilerWindow::paint(HDC hdc) {
         sumTotal += s.totalMs;
         maxTotal = std::max(maxTotal, s.totalMs);
         totalSamples.push_back(s.totalMs);
+        for (std::size_t q = 0; q < kQueueCount; ++q) {
+            sumQueues[q] += s.queues[q];
+            queueSamples[q].push_back(s.queues[q]);
+        }
         for (std::size_t p = 0; p < kPassCount; ++p) {
             sumPasses[p] += s.passes[p];
             passSamples[p].push_back(s.passes[p]);
@@ -220,11 +237,12 @@ void GpuProfilerWindow::paint(HDC hdc) {
     RECT subRect{12, 26, W - 12, 42};
     DrawTextW(mem, sub.str().c_str(), -1, &subRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
-    // Layout: stacked history graph on top, pass breakdown bars below
+    // Layout: stacked history graph on top, 3-queue panel in middle, pass breakdown below
     const int margin = 12;
+    const int queueHeight = int(kQueueCount) * 19 + 26;
     const int breakdownHeight = int(kPassCount) * 19 + 26;
     const int graphTop = 48;
-    const int graphBottom = std::max(graphTop + 80, H - breakdownHeight - margin - 6);
+    const int graphBottom = std::max(graphTop + 72, H - breakdownHeight - queueHeight - margin - 14);
     const int graphLeft = margin + 42;
     const int graphRight = W - margin;
 
@@ -299,8 +317,63 @@ void GpuProfilerWindow::paint(HDC hdc) {
         for (HBRUSH b : passBrushes) DeleteObject(b);
     }
 
+    // Middle panel: 3 DX12 hardware queues (Direct / Compute / Copy)
+    const int queueTop = graphBottom + 8;
+    const int queueBottom = queueTop + queueHeight;
+    SelectObject(mem, panelBrush);
+    SelectObject(mem, borderPen);
+    Rectangle(mem, margin, queueTop, W - margin, queueBottom);
+
+    SelectObject(mem, monoFont_);
+    SetTextColor(mem, mutedColor);
+    RECT qHdr{margin + 26, queueTop + 4, W - margin - 8, queueTop + 20};
+    DrawTextW(mem, L"Hardware Queue     Avg ms   P95 ms   Share", -1, &qHdr, DT_LEFT | DT_SINGLELINE);
+
+    const int barAreaLeft = margin + 315;
+    const int barAreaRight = W - margin - 10;
+    const int barAreaW = std::max(20, barAreaRight - barAreaLeft);
+
+    for (std::size_t q = 0; q < kQueueCount; ++q) {
+        const int rowY = queueTop + 22 + int(q) * 19;
+        if (rowY + 16 > queueBottom) break;
+        const double avg = count_ ? sumQueues[q] / double(count_) : 0.0;
+        const double p95 = percentile95(queueSamples[q]);
+        const double share = avgTotal > 1e-6 ? (avg / avgTotal) * 100.0 : 0.0;
+
+        RECT swatch{margin + 10, rowY + 3, margin + 20, rowY + 13};
+        HBRUSH sb = CreateSolidBrush(kQueues[q].color);
+        FillRect(mem, &swatch, sb);
+        DeleteObject(sb);
+
+        SetTextColor(mem, textColor);
+        std::wostringstream row;
+        if (q == 2 && count_ > 0 && !latest.copyTimingSupported) {
+            row << std::left << std::setw(15) << kQueues[q].name << L"     N/A      N/A    N/A";
+        } else {
+            row << std::left << std::setw(15) << kQueues[q].name
+                << std::right << std::fixed << std::setprecision(2)
+                << std::setw(8) << avg << std::setw(9) << p95
+                << std::setprecision(1) << std::setw(6) << share << L"%";
+        }
+        RECT textRect{margin + 26, rowY, barAreaLeft - 8, rowY + 16};
+        DrawTextW(mem, row.str().c_str(), -1, &textRect, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+        RECT track{barAreaLeft, rowY + 4, barAreaRight, rowY + 12};
+        HBRUSH tb = CreateSolidBrush(RGB(34, 45, 58));
+        FillRect(mem, &track, tb);
+        DeleteObject(tb);
+
+        const int fillW = int(std::lround(std::clamp(share / 100.0, 0.0, 1.0) * barAreaW));
+        if (fillW > 0) {
+            RECT fill{barAreaLeft, rowY + 4, barAreaLeft + fillW, rowY + 12};
+            HBRUSH fb = CreateSolidBrush(kQueues[q].color);
+            FillRect(mem, &fill, fb);
+            DeleteObject(fb);
+        }
+    }
+
     // Lower panel: per-pass breakdown bars
-    const int breakTop = graphBottom + 8;
+    const int breakTop = queueBottom + 8;
     const int breakBottom = H - margin;
     SelectObject(mem, panelBrush);
     SelectObject(mem, borderPen);
@@ -309,11 +382,7 @@ void GpuProfilerWindow::paint(HDC hdc) {
     SelectObject(mem, monoFont_);
     SetTextColor(mem, mutedColor);
     RECT colHdr{margin + 26, breakTop + 4, W - margin - 8, breakTop + 20};
-    DrawTextW(mem, L"Pass               Avg ms   P95 ms   Share", -1, &colHdr, DT_LEFT | DT_SINGLELINE);
-
-    const int barAreaLeft = margin + 305;
-    const int barAreaRight = W - margin - 10;
-    const int barAreaW = std::max(20, barAreaRight - barAreaLeft);
+    DrawTextW(mem, L"Render Pass        Avg ms   P95 ms   Share", -1, &colHdr, DT_LEFT | DT_SINGLELINE);
 
     for (std::size_t p = 0; p < kPassCount; ++p) {
         const int rowY = breakTop + 22 + int(p) * 19;

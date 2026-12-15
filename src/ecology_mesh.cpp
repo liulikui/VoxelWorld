@@ -119,7 +119,7 @@ struct Builder {
         const Vec forward=unit(direction);
         const Vec side=unit(cross(forward,Vec{0,0,1}),{0,1,0});
         const Vec normal=unit(cross(side,forward));
-        const int segments=tier==0?4:tier==1?3:2,columns=2;
+        const int segments=tier==0?3:2,columns=tier==2?1:2;
         const bool maple=kind==PlantKind::Maple,birch=kind==PlantKind::Birch,willow=kind==PlantKind::Willow;
         const bool fern=kind==PlantKind::Fern;
         const double wave=noise(seed+29)*tau;
@@ -148,7 +148,7 @@ struct Builder {
     }
 
     void blade(Vec root, Vec rise, Vec lean, Vec side, double width, double thickness, Vec tint, unsigned tier) {
-        const int sides = tier == 2 ? 3 : 4;
+        const int sides = 3;
         const int rings = 3 - int(tier);
         std::array<std::array<Vec,4>,3> section;
         for (int row=0; row<rings; ++row) {
@@ -178,7 +178,7 @@ struct Builder {
     void grass(PlantKind kind, unsigned tier) {
         const bool carpet = kind == PlantKind::Carpet, flowers = kind == PlantKind::Meadow;
         const bool clover = kind == PlantKind::Clover, tussock = kind == PlantKind::Tussock;
-        const int blades = tier == 0 ? (carpet ? 17 : tussock ? 19 : 13) : tier == 1 ? 7 : 5;
+        const int blades = tier == 0 ? (carpet ? 17 : tussock ? 19 : 13) : tier == 1 ? 5 : 3;
         const auto baseTint = (tussock ? Vec{.25,.335,.078} : clover ? Vec{.15,.32,.083} : grassGreen);
         surface = EcologySurface::Flat;
         for(int i=0;i<blades;++i) {
@@ -187,7 +187,7 @@ struct Builder {
             const Vec along{std::cos(a),std::sin(a),0}, crosswise{-along.y,along.x,0};
             const Vec root = along*r - Vec{0,0,.06};
             const double height = (carpet?.61:clover?.30:tussock?.84:.67) * (.56+.77*noise(seed+117));
-            const double width = (tussock?.024:carpet?.021:.027) * (.74+.47*noise(seed+311)) * (1+.61*tier);
+            const double width = (tussock?.024:carpet?.021:.027) * (.74+.47*noise(seed+311)) * (1+.76*tier);
             const Vec rise{0,0,height};
             const Vec lean = along*(height*(.18+.59*noise(seed+151))) + crosswise*(height*(noise(seed+213)-.5)*.22);
             const Vec tip = root+rise+lean;

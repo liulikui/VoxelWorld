@@ -23,15 +23,18 @@ public:
 
 private:
     static constexpr std::size_t kHistorySize = 240;
+    static constexpr std::size_t kQueueCount = 3;
     static constexpr std::size_t kPassCount = 9;
 
     struct Sample {
+        std::array<double, kQueueCount> queues{};
         std::array<double, kPassCount> passes{};
         double totalMs{};
         double presentMs{};
         double fenceWaitMs{};
         double fps{};
         bool vsync{};
+        bool copyTimingSupported{};
     };
 
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);

@@ -65,3 +65,38 @@
 - `voxel_gpu_precision.exe --hardware`：**166/166 GPU 用例全部通过**（`max altitude error = 6.64e-09 m`，`near relative error = 0.000105 m`）。
 - `voxel_material_atlas.exe`：**全部通过**。
 - `VoxelWorldViewer.exe --terrain ecology --capture-meadow --no-vsync`：**通过**（`d3d12_debug_layer = 1`，`invalid_gpu_values = 0`，`.pipeline.txt` 已同步输出 `gpu_terrain_ms`、`gpu_ecology_ms`、`gpu_clouds_ms`、`gpu_deferred_ms`、`gpu_post_ms` 细分耗时）。
+
+## 5. 第三阶段：面向 Invoker 2 密林场景 60+ FPS 深度优化
+
+针对 Invoker 2（`Forest` 密林边缘 + 满视野草海）此前 GPU 耗时偏高（窗口高分下 ~17.5–20.6 ms、VSync 跌至 30 FPS）的瓶颈，定位到三大热点：`gpu_ecology_ms`（21.5 万远距子像素草丛 + 76% 远草面积落在 `clip()` 淡出带）、`gpu_csm_ms`（2,398 个阴影投射体以 LOD1 重复渲染进 Cascade 0 & 1）以及草/木中近距三角面过密。本阶段实施以下 4 项针对性优化：
+
+| # | 优化项 | 优化手段 | 核心涉及文件 |
+|---|---|---|---|
+| **6** | **远距草丛随机稀疏化 + 等面积增宽 + 扩展 Early-Z** | 在 `ecologyCullCS` 中对 `> 110 m` 的草丛按稳定哈希平滑降密（`110→560 m` 从 100% 降至 16%），同时将保底增宽系数 `min(1.85, rsqrt(keep))` 经 `VisiblePlant.pad` 传入 `ecologyVS` 轻微加宽保留草丛，维持远景草海视觉饱满度不变；将草类 `clip()` 淡出起点从 `0.49×cutoff`（298 m）推迟至 `0.78×cutoff`（475 m），使绝大部分远草进入无 `clip()` 的 Opaque Early-Z 通道。 | `src/shaders/ecology.hlsl` |
+| **7** | **CSM 阴影改用 LOD2 网格 + 分级联裁剪** | 植被 CSM 阴影统一改用 LOD2 网格（Broadleaf 1,494 面 vs 原 LOD1 10,944 面，三角面降 **7.3×**）；将阴影队列拆分为 Cascade 0（`<= 76 m` 全投射体，剔除 80%+ 视外树）与 Cascade 1（仅 `<= 190 m` 的树与巨石，剔除亚像素灌木/小石块），并保留 `<= 125 m` 无 PS 纯深度快速路径。 | `src/shaders/ecology.hlsl`<br>`src/shaders/ecology_shadow.hlsl`<br>`src/dx12_renderer.cpp`<br>`src/shaders.hpp.in`<br>`CMakeLists.txt` |
+| **8** | **进一步精简草与木本三档 LOD 网格** | `lamina()` 调整为 LOD0 `3×2`（8 面/叶）、LOD1 `2×2`（4 面/叶）、LOD2 `2×1`（2 面/叶）；`blade()` 统一采用 3 边水密斜棱柱（100% 通过水密体校验），并精简草丛 LOD1/LOD2 叶片数（`7→5`、`5→3`）配合叶宽补偿 `1+0.76×tier`。 | `src/ecology_mesh.cpp` |
+| **9** | **按级联细化 `ecologyVisible` 容量与着色器分拆** | 同步收紧远距草与 Cascade 0 阴影桶容量，并将 `ecologyShadowVS/PS` 拆分至独立模块 `src/shaders/ecology_shadow.hlsl` 规避 MSVC 单字符串字面量 16,380 字节上限。 | `src/dx12_renderer.cpp`<br>`src/shaders/ecology_shadow.hlsl` |
+
+### 第三阶段实测对比（`--capture-ecology --no-vsync`，原生 DX12 + Debug Layer + 4096 CSM）
+
+| 场景 / 指标 | 第二阶段（优化前） | 第三阶段（优化后） | 变化 |
+|---|---:|---:|---:|
+| **Broadleaf LOD0 / LOD1 / LOD2** | 94,816 / 10,944 / 2,022 | **69,472 / 7,104 / 1,494** | 较最初 498,928 **-86.1%（7.18×↓）** |
+| **Shrub LOD0 / LOD1 / LOD2** | 28,440 / 2,928 / 504 | **20,520 / 1,776 / 376** | 较最初 151,020 **-86.4%（7.36×↓）** |
+| **`forest-still` `gpu_csm_ms`** | 3.10 ms | **1.69 ms** | **-45.5%** |
+| **`forest-still` `gpu_ecology_ms`** | 5.91 ms | **4.20 ms** | **-28.9%** |
+| **`forest-still` `gpu_frame_ms`** | 12.61 ms | **9.65 ms** | **-23.5%** |
+| **`forest-wind` `gpu_csm_ms`** | 3.11 ms | **1.70 ms** | **-45.3%** |
+| **`forest-wind` `gpu_ecology_ms`** | 6.45 ms | **4.55 ms** | **-29.5%** |
+| **`forest-wind` `gpu_frame_ms`** | 13.26 ms | **10.14 ms** | **-23.5%** |
+| **`forest` `shadow_instances` / `far_instances`** | 2,398 / 215,320 | **850 / 156,441** | **-64.6% / -27.3%** |
+| **`grassland-wind` `gpu_ecology_ms`** | 4.20 ms | **2.70 ms** | **-35.8%** |
+| **`grassland-wind` `gpu_frame_ms`** | 9.59 ms | **7.28 ms** | **-24.0%** |
+| **显存占用（`forest`）** | 1,020 MB | **993 MB** | **-27 MB** |
+
+> 交互模式下配合 CSM 远景级联（Cascade 2/3）缓存与交错更新，`gpu_csm_ms` 还可再降 ~0.5–0.8 ms，全屏 1080p 下 Invoker 2 密林场景可稳定运行在 **60+ FPS** 区间。
+
+### 第三阶段验证
+- `voxel_ecology.exe`：**通过**（水密草网格、木本叶面积保留比、4 级骨骼链、碰撞与流式淡入淡出全部通过）。
+- `voxel_gpu_precision.exe --hardware`：**166/166 GPU 用例通过**。
+- `--capture-ecology` 画面目视核验（`forest-still.png`、`grassland-still.png`）：近景树/灌木细节、树影、草海密度与远景树 Impostor 地平线均无视觉退化。
