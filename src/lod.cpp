@@ -205,17 +205,14 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
             for (Box window : levels[l]) if (overlaps(box, window)) { lod = l; break; }
             if (lod == l) break;
         }
-        // Client-only visual refinement: refine steep alpine ridges inside the camera
-        // view frustum by screen-space geometric error without affecting headless servers.
-        // Start at LOD4 (16 m) so distant 4-12 km snow peaks gain 2-4x sharper ridge silhouettes
-        // without exploding fine-chunk counts on nearby slopes.
+        // Client-only visual refinement: omnidirectional (360-degree) alpine ridge refinement
+        // around the camera so turning the view never causes LOD popping, while keeping
+        // headless/server mode completely untouched.
         if (renderCamera && ecologyTerrain && lod > 4) {
             const Vec center = box.center();
-            const Vec rel = center - renderCamera->eye;
-            const double dist = length(rel);
+            const double dist = length(center - renderCamera->eye);
             const double halfDiag = length(box.hi - box.lo) * 0.5;
-            if (dist > 1.0 && dist - halfDiag < 26000.0 &&
-                dot(rel, renderCamera->forward) >= dist * renderCamera->cosHalfFov - halfDiag) {
+            if (dist > 1.0 && dist - halfDiag < 26000.0) {
                 const double relief = planet->alpineDetail(center, halfDiag);
                 if (relief > 0.25) {
                     const double ridge = std::clamp((relief - 0.65) / 0.35, 0.0, 1.0);

@@ -256,8 +256,7 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
             if (globalWindows_[i].enabled) dirty.push_back({globalWindows_[i].box, globalWindows_[i].lod});
         const bool cameraChanged = forecast.renderCamera.has_value() != lastRenderCamera_.has_value() ||
             (forecast.renderCamera && lastRenderCamera_ &&
-             (length(forecast.renderCamera->eye - lastRenderCamera_->eye) > 64.0 ||
-              dot(forecast.renderCamera->forward, lastRenderCamera_->forward) < 0.94));
+             length(forecast.renderCamera->eye - lastRenderCamera_->eye) > 64.0);
         if (cameraChanged) lastRenderCamera_ = forecast.renderCamera;
         const RenderCameraHint* cameraHint = lastRenderCamera_ ? &*lastRenderCamera_ : nullptr;
         const bool rebuildLayout = rebuild || cameraChanged;
