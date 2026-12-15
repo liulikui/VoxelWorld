@@ -57,7 +57,7 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
         source.a=meadow;
     } else if(terrainParams.x>0.5 && sunlight.w<0.5)
         albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);
-    else albedo=terrainAlbedo(code,source.rg,detail);
+    else albedo=sunlight.w>0.5?voxelDensityGrid(code,relative,derivativeX,derivativeY,terrainAlbedo(code,source.rg,detail)):terrainAlbedo(code,source.rg,detail);
     if(sunlight.w<0.5 && terrainParams.x<2.5)applyMaterialDetail(relative,derivativeX,derivativeY,screenPixel,albedo,normal,roughness);
     result.color=float4(albedo,source.a);result.normal=float4(normal,roughness);return result;
 }

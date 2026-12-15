@@ -1432,14 +1432,23 @@ private:
             const Vec tangent = basis[0] * std::cos(bearing_) + basis[1] * std::sin(bearing_);
             const Vec offset = radial * std::sin(elevation_) + tangent * std::cos(elevation_);
             center = target + radial;
-            eye = center + offset * distance;
+            const Vec desiredEye = center + offset * distance;
+            eye = desiredEye;
+            if (world_ && distance > 0.6) {
+                const Shape probe{ShapeKind::Sphere, {0.32, 0.32, 0.32}, basis};
+                const Hit hit = world_->physics.sweep(probe, center, desiredEye);
+                if (hit.state == Hit::State::Contact && !hit.initial && hit.fraction < 1.0) {
+                    const double safeDist = std::max(0.55, distance * hit.fraction - 0.08);
+                    eye = center + offset * safeDist;
+                }
+            }
             Vec ground = eye;
             const bool visibleGround = world_ && groundOnTerrain(ground, cameraGround_);
-            const double clearance = visibleGround ? length(ground) + 0.3 - invokerGroundClearance - length(eye)
-                                                  : length(planet_.surface(unit(eye))) + 0.3 - length(eye);
+            const double clearance = visibleGround ? length(ground) + 0.35 - invokerGroundClearance - length(eye)
+                                                  : length(planet_.surface(unit(eye))) + 0.35 - length(eye);
             if (clearance > 0) eye = eye + unit(eye) * clearance;
             nominalUp = radial;
-            nearPlane = std::max(0.05, distance * 0.004);
+            nearPlane = std::max(0.05, std::min(distance, length(eye - center)) * 0.004);
         } else {
             const Vec orbit = radial * (std::cos(yaw_) * std::cos(pitch_)) + basis[0] * (std::sin(yaw_) * std::cos(pitch_))
                               + basis[1] * std::sin(pitch_);
@@ -4845,7 +4854,7 @@ private:
                         app->flight_.look(dx, -dy);
                     } else if (app->surface_) {
                         app->bearing_ = std::remainder(app->bearing_ - dx, 2 * pi);
-                        app->elevation_ = std::clamp(app->elevation_ + dy, 0.24, 1.46);
+                        app->elevation_ = std::clamp(app->elevation_ + dy, -1.48, 1.48);
                     } else {
                         app->yaw_ = std::remainder(app->yaw_ - dx, 2 * pi);
                         app->pitch_ = std::clamp(app->pitch_ + dy, -1.35, 1.35);

@@ -243,3 +243,12 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     roughness=saturate(roughness+.37*variance*materialMode.z);
     return color;
 }
+float3 voxelDensityGrid(uint lod,float3 relative,float3 dx,float3 dy,float3 albedo) {
+    const float s=exp2(float(min(lod,14u)));
+    const float3 p=(materialOrigin.xyz+relative)/s+float3(detailCell.xyz)*(materialDetail.x/s);
+    const float3 fw=max(abs(dx/s)+abs(dy/s),1e-4);
+    const float3 g=abs(frac(p+0.5)-0.5)/fw;
+    const float lineW=1-saturate(min(min(g.x,g.y),g.z));
+    const float fade=1-smoothstep(0.35,1.2,max(max(fw.x,fw.y),fw.z));
+    return lerp(albedo,albedo*0.28+0.04,lineW*fade*0.75);
+}
