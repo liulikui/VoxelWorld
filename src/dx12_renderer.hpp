@@ -3,6 +3,7 @@
 #include "render_coordinates.hpp"
 #include "render_settings.hpp"
 #include "ecology.hpp"
+#include "voxel_animation.hpp"
 
 #include <windows.h>
 
@@ -99,6 +100,9 @@ public:
     void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
     void setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices);
     void setEcology(const EcologySnapshot* ecology);
+    // Hardware GPU skinning: upload static bind-pose LOD meshes once, then update only bone palettes per frame.
+    void setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes);
+    void setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones);
     std::optional<std::uint32_t> pickEcology(int x, int y);
     EcologyDrawStats ecologyDrawStats() const;
     bool terrainUploadsReady() const;

@@ -21,24 +21,12 @@ GBuffer surfaceTransitionPS(Surface input,uint primitive:SV_PrimitiveID) {
     return surfacePS(input,primitive);
 }
 
-float3 terrainAlbedo(int lod, float2 profile, float detail) {
-    if (sunlight.w > 0.5) {
-        if (lod == 0) return float3(0.19, 0.72, 0.83);
-        if (lod == 1) return float3(0.28, 0.63, 0.38);
-        if (lod == 2) return float3(0.81, 0.63, 0.29);
-        if (lod == 3) return float3(0.53, 0.43, 0.64);
-        return lerp(float3(0.95, 0.35, 0.22), float3(0.12, 0.22, 0.46), saturate((lod - 4) / 8.0));
-    }
-    float height = lerp(660.0 / 850.0, profile.x, detail);
-    return float3(0.35, 0.41, 0.47) + float3(0.31, 0.18, 0.06) * height +
-           float3(0.09, 0.04, 0.03) * (profile.y * detail);
-}
-
 struct MaterialTargets { float4 color : SV_Target0; float4 normal : SV_Target1; };
 MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 derivativeY,float4 normalData,float4 source,float2 screenPixel) {
     MaterialTargets result;
     result.color=source;result.normal=normalData;
     uint code=(uint)round(source.a*255);
+    if(code==250){float3 fn=normalize(normalData.xyz);float fr=.82;result.color=float4(wildlifeFurMaterial(relative,length(relative),source.rgb,fn,fr),source.a);result.normal=float4(fn,fr);return result;}
     if(code>=252 || normalData.w<=0)return result;
     float distance=length(relative),metersPerPixel=distance/max(1,0.5*renderParams.y*projection.y);
     float detail=1-smoothstep(32,256,metersPerPixel);
@@ -169,7 +157,8 @@ float4 deferredPS(Sky input) : SV_Target {
     float3 shadowNormal = normal;
     float roughness = normalData.w;
     float3 albedo = material.rgb;
-    [branch] if (code < 252) {
+    const bool terrain=code<252 && code!=250;
+    [branch] if (terrain) {
         float metersPerPixel = distance / max(1, 0.5 * renderParams.y * projection.y);
         float detail = 1 - smoothstep(32, 256, metersPerPixel);
         float3 radial = normalize(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
@@ -196,17 +185,18 @@ float4 deferredPS(Sky input) : SV_Target {
     if (terrainParams.x > 2.5) {
         shadow=min(shadow,ecologyDistanceVisibility(relative,distance));
         float canopy=0;
-        if (code<252 && sunlight.w<.5) canopy=resolved.a;
+        if (terrain && sunlight.w<.5) canopy=resolved.a;
         else if (grass) canopy=1;
         shadow=min(shadow,ecologyGroundVisibility(relative,viewDepth,distance,canopy));
     }
-    if (code < 252) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
+    if (terrain) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
     const float ambient=grass?.179:.12;
     const float sss=grass?.26:code==252?.32:0;
-    const bool glacialIce=terrainParams.x>2.5 && code<252 && roughness<.61 && (albedo.b-albedo.r)>.024;
+    const bool glacialIce=terrainParams.x>2.5 && terrain && roughness<.61 && (albedo.b-albedo.r)>.024;
     const float f0=code==252?.032:glacialIce?.020:(terrainParams.x>1.5 && terrainParams.x<2.5)?.055:.04;
     float3 eyeDirection = -viewDirection;
     float3 radiance=albedo*ambient+pbrDirect(normal,eyeDirection,sunlight.xyz,albedo,roughness,f0,sss,grass)*shadow;
+    if(code==250) radiance+=wildlifeFurSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
     [branch] if (debugLighting.y>.5 && cameraRight.w>.5)
         radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness);
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {

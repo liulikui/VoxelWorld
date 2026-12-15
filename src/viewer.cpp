@@ -1,5 +1,6 @@
 #include "dx12_renderer.hpp"
 #include "gpu_profiler_window.hpp"
+#include "voxel_wildlife.hpp"
 #include "cloud_noise.hpp"
 #include "ecology_mesh.hpp"
 #include "terrain_material_data.hpp"
@@ -541,6 +542,7 @@ public:
     }
     ~App() {
         gpuProfiler_.reset();
+        wildlife_.reset();
         ecology_.reset();
         world_.reset();
         renderer_.reset();
@@ -732,7 +734,7 @@ public:
             }
             const double statusMs = milliseconds(statusStart);
             updateCameraInfo(frameCamera);
-            buildObjects();
+            buildObjects(elapsed);
             const auto drawStart = Clock::now();
             drawTerrain(frameCamera, objects_);
             if (gpuProfiler_) gpuProfiler_->push(renderer_->materialGpuTiming(), fps_);
@@ -905,9 +907,15 @@ private:
         if (selectedEcology_) modelStatus_.clear();
         selectedEcology_ = 0;
         ecology_.reset();
+        wildlife_.reset();
         renderer_->setEcology(nullptr);
-        if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects)
+        if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects) {
             ecology_ = std::make_unique<EcologyStream>(planet_, opts_.seed);
+            wildlife_ = std::make_unique<WildlifeManager>(planet_, opts_.seed);
+            renderer_->setSkinnedMeshes(wildlife_->gpuLodMeshes());
+        } else {
+            renderer_->setSkinnedInstances({}, {});
+        }
         world_.reset();
         clipmapPositions_.clear();
         clipmapForecast_ = {};
@@ -1391,7 +1399,7 @@ private:
         renderer_->setClipmapLines(lines);
     }
 
-    void buildObjects() {
+    void buildObjects(double wildlifeDt = 0.0) {
         objects_.clear();
         if (surface_ || freeView_) {
             const Vec focus = freeView_ ? flight_.position() : invokers_[selected_];
@@ -1405,6 +1413,20 @@ private:
                 else appendRound(objects_, shape, pose.position, body.material);
                 for (auto i = first; i < objects_.size(); ++i) objects_[i].motionId = body.index + 1;
             }
+            if (wildlife_) {
+                std::vector<Vec> spawnSources = invokers_;
+                if (freeView_) spawnSources.push_back(flight_.position());
+                // GPU Hardware Skinning: CPU computes only compact bone palettes (<0.15ms), GPU skins in VS!
+                wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, paused_ ? 0.0 : wildlifeDt,
+                                                      skinnedInstances_, skinnedBones_);
+                renderer_->setSkinnedInstances(skinnedInstances_, skinnedBones_);
+            } else {
+                wildlifeStats_ = {};
+                renderer_->setSkinnedInstances({}, {});
+            }
+        } else {
+            wildlifeStats_ = {};
+            renderer_->setSkinnedInstances({}, {});
         }
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             const auto first = objects_.size();
@@ -3949,6 +3971,7 @@ private:
                     Planet next(opts_.seed, preset);
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
+                    wildlife_.reset();
                     ecology_.reset();
                     world_.reset();
                     planet_ = std::move(next);
@@ -4557,6 +4580,10 @@ private:
                      << weather.temperature << L" C | Elevation " << height << L" m | Moisture " << weather.moisture * 100
                      << L"% | Ecology " << (ec ? ec->activeTiles : 0) << L" tiles / "
                      << (ec ? ec->instances.size() : 0) << L" instances";
+            if (wildlifeStats_.activeWolves)
+                overview << L" | Wolves " << wildlifeStats_.activeWolves << L" (" << wildlifeStats_.activePacks
+                         << L" packs, anim " << wildlifeStats_.animation.updateMs << L" ms / "
+                         << wildlifeStats_.animation.workerThreads << L"T)";
         }
         footerPages_[FooterOverview] = overview.str();
 
@@ -4895,6 +4922,10 @@ private:
     Options opts_;
     std::array<std::vector<SurfaceMaterialEdit>, terrainPresets.size()> materialPaint_;
     std::unique_ptr<EcologyStream> ecology_;
+    std::unique_ptr<WildlifeManager> wildlife_;
+    WildlifeStats wildlifeStats_{};
+    std::vector<GpuSkinnedInstance> skinnedInstances_;
+    std::vector<GpuSkinMatrix> skinnedBones_;
     int standardShadowResolution_{shadowResolutions.front()};
     struct CameraTerrainCache {Vec eye{},direction{};double analyticRadius{},radius{};std::uint64_t revision{};InvokerGround support;bool valid{};};
     CameraTerrainCache cameraTerrain_;

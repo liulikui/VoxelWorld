@@ -732,7 +732,7 @@ struct Dx12Renderer::Impl {
         ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
         ranges[7]=ranges[5];
         ranges[7].BaseShaderRegister=ecologyPbrSrv;ranges[7].OffsetInDescriptorsFromTableStart=ecologyPbrSrv;
-        D3D12_ROOT_PARAMETER parameters[13]{};
+        D3D12_ROOT_PARAMETER parameters[15]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -750,6 +750,8 @@ struct Dx12Renderer::Impl {
             parameters[10+i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
             parameters[10+i].Descriptor.ShaderRegister=40+i;
         }
+        parameters[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[13].Descriptor.ShaderRegister = 44;
+        parameters[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[14].Descriptor.ShaderRegister = 45;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -860,6 +862,29 @@ struct Dx12Renderer::Impl {
         wire.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
         wire.RasterizerState.DepthBias = 2; wire.RasterizerState.SlopeScaledDepthBias = 1;
         create(wire, wireframePipeline, "Create G-buffer wireframe pipeline");
+
+        // GPU Hardware Skinning pipelines (static bind-pose mesh in VRAM + per-frame bone palette SRV)
+        static constexpr D3D12_INPUT_ELEMENT_DESC skinnedInputs[] = {
+            {"POSITION",     0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"NORMAL",       0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"COLOR",        0, DXGI_FORMAT_R8G8B8A8_UNORM,     0, 24, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"BLENDINDICES", 0, DXGI_FORMAT_R8G8B8A8_UINT,      0, 28, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+            {"BLENDWEIGHT",  0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        };
+        const auto skinVS = compile("skinnedSurfaceVS", "vs_5_0");
+        const auto skinShadowVS = compile("skinnedShadowVS", "vs_5_0");
+        auto skinState = state;
+        skinState.InputLayout = {skinnedInputs, UINT(std::size(skinnedInputs))};
+        skinState.VS = skinVS.bytecode();
+        create(skinState, skinnedPipeline, "Create GPU skinning G-buffer pipeline");
+        auto skinWire = skinState;
+        skinWire.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+        skinWire.RasterizerState.DepthBias = 2; skinWire.RasterizerState.SlopeScaledDepthBias = 1;
+        create(skinWire, skinnedWireframePipeline, "Create GPU skinning wireframe pipeline");
+        auto skinShadow = depthOnly;
+        skinShadow.InputLayout = {skinnedInputs, UINT(std::size(skinnedInputs))};
+        skinShadow.VS = skinShadowVS.bytecode();
+        create(skinShadow, skinnedShadowPipeline, "Create GPU skinning CSM shadow pipeline");
         auto overlay = state;
         overlay.NumRenderTargets = 1; overlay.RTVFormats[0] = hdrFormat;
         for (int i = 1; i < 8; ++i) overlay.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
@@ -1930,6 +1955,10 @@ struct Dx12Renderer::Impl {
         list->SetGraphicsRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
         for (unsigned i=0;i<3;++i) list->SetGraphicsRootShaderResourceView(10+i,
             frame.ecologyField[0] > 0 ? ecologyFieldBuffers[i]->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(13,
+            skinnedBoneUpload.resource ? skinnedBoneUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(14,
+            skinnedInstanceUpload.resource ? skinnedInstanceUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRoot32BitConstant(1, 0, 0);
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
         list->SetGraphicsRoot32BitConstant(1, 0, 4);
@@ -1982,6 +2011,7 @@ struct Dx12Renderer::Impl {
                 if (frame.shadow[0] > 0) {
                     list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
                     geometry(casters[i]);
+                    if (i < 3) drawSkinned(true, false);
                     if (drawPlants && i < 2) drawEcology(true, false, i);
                 }
             }
@@ -2011,6 +2041,7 @@ struct Dx12Renderer::Impl {
         list->OMSetRenderTargets(4, targets, FALSE, &sceneDsv);
         list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() :
                               weight?surfaceTransitionPipeline.Get():surfacePipeline.Get()); geometry(visible);
+        drawSkinned(false, camera.wireframe);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,9);
         if (drawPlants) drawEcology(false, false, 0, camera.wireframe);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2290,7 +2321,82 @@ struct Dx12Renderer::Impl {
     bool ecologyUploadPending{};
     EcologyDrawStats ecologyReadStats{};
     float lastEcologyTime{};
+    void uploadSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes) {
+        wait();
+        for (std::size_t lod = 0; lod < 3; ++lod) {
+            skinnedLods[lod] = {};
+            const auto& verts = lodMeshes[lod];
+            if (verts.empty()) continue;
+            const UINT64 bytes = UINT64(verts.size() * sizeof(GpuSkinnedVertex));
+            const auto defHeap = heap(D3D12_HEAP_TYPE_DEFAULT);
+            const auto upHeap = heap(D3D12_HEAP_TYPE_UPLOAD);
+            const auto desc = buffer(bytes);
+            ComPtr<ID3D12Resource> staging;
+            require(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&skinnedLods[lod].resource)), "Create VRAM skinned LOD buffer");
+            require(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging)), "Create skinned LOD staging");
+            void* ptr = nullptr; const D3D12_RANGE noRead{0, 0};
+            require(staging->Map(0, &noRead, &ptr), "Map skinned LOD staging");
+            std::memcpy(ptr, verts.data(), std::size_t(bytes));
+            staging->Unmap(0, nullptr);
+            require(allocator->Reset(), "Reset allocator for skinned LOD upload");
+            require(list->Reset(allocator.Get(), nullptr), "Reset list for skinned LOD upload");
+            list->CopyBufferRegion(skinnedLods[lod].resource.Get(), 0, staging.Get(), 0, bytes);
+            transition(*list.Get(), skinnedLods[lod].resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            require(list->Close(), "Close skinned LOD upload list");
+            ID3D12CommandList* cmd[]{list.Get()};
+            queue->ExecuteCommandLists(1, cmd);
+            submitted = true;
+            wait();
+            skinnedLods[lod].view = {skinnedLods[lod].resource->GetGPUVirtualAddress(), UINT(bytes), sizeof(GpuSkinnedVertex)};
+            skinnedLods[lod].count = UINT(verts.size());
+        }
+    }
+
+    void uploadSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones) {
+        skinnedDrawLods.clear();
+        if (instances.empty() || bones.empty()) return;
+        auto uploadRaw = [&](Upload& target, const void* data, UINT64 bytes, const char* label) {
+            if (target.capacity < bytes) {
+                const auto up = heap(D3D12_HEAP_TYPE_UPLOAD);
+                const auto desc = buffer(std::max<UINT64>(bytes, 256));
+                require(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(target.resource.ReleaseAndGetAddressOf())), label);
+                target.capacity = std::max<UINT64>(bytes, 256);
+            }
+            void* ptr = nullptr; const D3D12_RANGE noRead{0, 0};
+            require(target.resource->Map(0, &noRead, &ptr), label);
+            std::memcpy(ptr, data, std::size_t(bytes));
+            target.resource->Unmap(0, nullptr);
+        };
+        uploadRaw(skinnedBoneUpload, bones.data(), UINT64(bones.size() * sizeof(GpuSkinMatrix)), "Upload skinned bone palette");
+        uploadRaw(skinnedInstanceUpload, instances.data(), UINT64(instances.size() * sizeof(GpuSkinnedInstance)), "Upload skinned instances");
+        skinnedDrawLods.reserve(instances.size());
+        for (const auto& inst : instances) skinnedDrawLods.push_back(std::min<UINT>(inst.lod, 2u));
+    }
+
+    void drawSkinned(bool shadowPass, bool wireframe) {
+        if (skinnedDrawLods.empty() || !skinnedBoneUpload.resource || !skinnedInstanceUpload.resource) return;
+        list->SetPipelineState(shadowPass ? skinnedShadowPipeline.Get()
+            : (wireframe ? skinnedWireframePipeline.Get() : skinnedPipeline.Get()));
+        list->SetGraphicsRoot32BitConstant(1, 0, 1);
+        for (UINT idx = 0; idx < UINT(skinnedDrawLods.size()); ++idx) {
+            const auto& lodBuf = skinnedLods[skinnedDrawLods[idx]];
+            if (!lodBuf.count) continue;
+            list->SetGraphicsRoot32BitConstant(1, idx, 2); // primitiveBase = instance index for t45
+            list->IASetVertexBuffers(0, 1, &lodBuf.view);
+            list->DrawInstanced(lodBuf.count, 1, 0, 0);
+        }
+    }
+
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
+    ComPtr<ID3D12PipelineState> skinnedPipeline, skinnedWireframePipeline, skinnedShadowPipeline;
+    struct SkinnedLodBuffer { ComPtr<ID3D12Resource> resource; D3D12_VERTEX_BUFFER_VIEW view{}; UINT count{}; };
+    std::array<SkinnedLodBuffer, 3> skinnedLods{};
+    Upload skinnedBoneUpload, skinnedInstanceUpload;
+    std::vector<UINT> skinnedDrawLods;
     ComPtr<ID3D12PipelineState> surfaceTransitionPipeline,depthTransitionPipeline,shadowTransitionPipeline;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -2319,6 +2425,13 @@ Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug, Mode mode)
     : impl_(std::make_unique<Impl>(target, forceWarp, debug, mode)) {}
 Dx12Renderer::~Dx12Renderer() = default;
 void Dx12Renderer::setEcology(const EcologySnapshot* ecology) { impl_->uploadEcology(ecology); }
+void Dx12Renderer::setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes) {
+    impl_->uploadSkinnedMeshes(lodMeshes);
+}
+void Dx12Renderer::setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances,
+                                       const std::vector<GpuSkinMatrix>& bones) {
+    impl_->uploadSkinnedInstances(instances, bones);
+}
 void Dx12Renderer::setCaptureResolution(unsigned width,unsigned height) {
     if (!width || !height || width>8192 || height>8192) throw std::invalid_argument("Invalid capture resolution");
     impl_->captureResolution=std::array<UINT,2>{width,height};
