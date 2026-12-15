@@ -3,25 +3,25 @@ enum class AtlasKernel { Clear,Visibility,Edges,Connect,Compress,Bounds,Charts,B
     Cuckoo,Order,FastPack,Choose,ProxyClear,ProxyShape,ProxyFinish,Gaps,TabiPack,GridPack,Count };
 struct AtlasBatch { D3D12_VERTEX_BUFFER_VIEW view;UINT base;ID3D12Resource* resource;bool deviceBuffer; };
 
-void createAtlasPipelines(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& geometryState,
-                          const D3D12_GRAPHICS_PIPELINE_STATE_DESC& screenState) {
+void createAtlasPipelines() {
     const char* entries[]{"atlasClearCS","atlasVisibilityCS","atlasEdgesCS","atlasConnectCS","atlasCompressCS",
         "atlasBoundsCS","atlasChartsCS","atlasBucketOffsetsCS","atlasSlotClearCS","atlasCuckooCS","atlasOrderCS",
         "atlasFastPackCS","atlasChooseCS","atlasProxyClearCS","atlasProxyShapeCS","atlasProxyFinishCS","atlasGapsCS","atlasTabiPackCS","atlasGridPackCS"};
     static_assert(std::size(entries)==std::size_t(AtlasKernel::Count));
     for(std::size_t i=0;i<std::size(entries);++i) {
         const auto shader=compile(entries[i],"cs_5_0");D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
-        state.pRootSignature=root.Get();state.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
+        state.pRootSignature=root.Get();state.CS=shader.bytecode();
         require(device->CreateComputePipelineState(&state,IID_PPV_ARGS(&atlasCompute[i])),entries[i]);
     }
-    auto state=geometryState;
+    auto state=atlasGeometryDescription;
     const auto vs=compile("atlasSurfaceVS","vs_5_0"),ps=compile("atlasMaterialPS","ps_5_0");
-    state.VS={vs->GetBufferPointer(),vs->GetBufferSize()};state.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+    state.VS=vs.bytecode();state.PS=ps.bytecode();
     state.NumRenderTargets=2;state.RTVFormats[0]=state.RTVFormats[1]=hdrFormat;
     for(unsigned i=2;i<8;++i)state.RTVFormats[i]=DXGI_FORMAT_UNKNOWN;
     require(device->CreateGraphicsPipelineState(&state,IID_PPV_ARGS(&atlasBakePipeline)),"Create atlas material baking pipeline");
-    state=screenState;const auto resolve=compile("atlasResolvePS","ps_5_0");
-    state.PS={resolve->GetBufferPointer(),resolve->GetBufferSize()};
+    state=atlasScreenDescription;
+    const auto screenVS=compile("skyVS","vs_5_0"),resolve=compile("atlasResolvePS","ps_5_0");
+    state.VS=screenVS.bytecode();state.PS=resolve.bytecode();
     state.NumRenderTargets=2;state.RTVFormats[0]=state.RTVFormats[1]=hdrFormat;
     require(device->CreateGraphicsPipelineState(&state,IID_PPV_ARGS(&atlasResolvePipeline)),"Create atlas material resolve pipeline");
 }
@@ -90,6 +90,7 @@ void atlasSources(AtlasKernel kernel,const std::vector<AtlasBatch>& batches) {
     }
 }
 void prepareMaterialAtlas(const std::vector<AtlasBatch>& batches,const RenderSettings& settings) {
+    if(!atlasResolvePipeline)createAtlasPipelines();
     UINT triangles=0;for(const auto& batch:batches)triangles+=batch.view.SizeInBytes/(sizeof(GpuVertex)*3);
     ensureAtlas(triangles,settings);
     transition(*list.Get(),atlasScratch.Get(),atlasScratchState,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

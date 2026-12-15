@@ -34,13 +34,13 @@ UINT64 uploadColorTexture(ComPtr<ID3D12Resource>& destination,const std::vector<
         device->CreateShaderResourceView(destination.Get(),&view,shaderView(slot));
         return allocation;
 }
-void createTerrainMaterials() {
+void createTerrainMaterials(const std::vector<TerrainMaterialMip>& legacy,
+                            const std::vector<TerrainMaterialMip>& solid,
+                            const std::array<SurfaceLayerData, surfaceLayerCount>& library) {
     const auto uploadTexture=[&](ComPtr<ID3D12Resource>& destination,const std::vector<TextureUploadSource>& sources,
                                   unsigned width,unsigned height,unsigned depth,unsigned mipCount,bool volume,unsigned slot) {
         terrainMaterialBytes += uploadColorTexture(destination,sources,width,height,depth,mipCount,volume,slot);
     };
-    const auto legacy=makeTerrainMaterial(false),solid=makeTerrainMaterial(true);
-    const auto library=makeSurfaceLibrary();
     for(unsigned channel=0;channel<2;++channel) {
         std::vector<TextureUploadSource> array;
         for(const auto& mip:legacy)array.push_back({mip.edge,mip.edge,1,channel?&mip.gradient:&mip.color});

@@ -57,12 +57,6 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
             accepted = all(isfinite(oldColor)) && oldColor.a >= 0 && oldColor.a <= 1;
         }
     }
-    [branch] if (missing && !accepted) {
-        CloudOutput traced = traceCloud(makeCloudRay(uv), pixel);
-        current = traced.light; data = traced.distances;
-        distance = data.x; fallbackSteps = data.w;
-        missing = false;
-    }
     float age = 1;
     if (accepted) {
         // Only current, actually traced samples may constrain history. Sparse
@@ -89,9 +83,7 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
             oldColor.rgb = max(0, fromYCoCg(clipHistory(toYCoCg(oldColor.rgb), lo, hi)));
             oldColor.a = clamp(oldColor.a, minT, maxT);
         } else if (count == 0 && missing) {
-            CloudOutput traced = traceCloud(makeCloudRay(uv), pixel);
-            current = traced.light; data = traced.distances; distance = data.x;
-            fallbackSteps = data.w; missing = false; accepted = false;
+            accepted = false;
         }
         if (accepted) {
             float motion = length((oldUv - uv) * cloudRender.zw);
@@ -103,6 +95,13 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
             }
             age = min(64, oldData.z + (missing ? 0 : 1));
         }
+    }
+    // Single fallback trace site avoids FXC inlining traceCloud() twice.
+    [branch] if (missing && !accepted) {
+        CloudOutput traced = traceCloud(makeCloudRay(uv), pixel);
+        current = traced.light; data = traced.distances;
+        distance = data.x; fallbackSteps = data.w;
+        missing = false;
     }
     CloudResolvedOutput result;
     result.light = missing ? oldColor : lerp(current, oldColor, feedback);

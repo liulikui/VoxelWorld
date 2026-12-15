@@ -7,10 +7,14 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#include <atomic>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using namespace voxel;
@@ -41,18 +45,46 @@ void close(double actual, double expected, double tolerance, const std::string& 
 }
 int main(int argc, char** argv) {
     try {
-        // Compile the production entry points, including precise transforms, with release flags.
-        for (const auto& entry : {std::pair{"surfaceVS", "vs_5_0"}, {"surfacePS", "ps_5_0"},
-                                  {"atlasSurfaceVS","vs_5_0"}, {"atlasMaterialPS","ps_5_0"}, {"atlasResolvePS","ps_5_0"},
-                                  {"skyVS", "vs_5_0"}, {"deferredPS", "ps_5_0"}, {"materialPS", "ps_5_0"},
-                                  {"shadowVS", "vs_5_0"}, {"toneMapPS", "ps_5_0"}, {"linePS", "ps_5_0"}, {"cloudPS", "ps_5_0"},
-                                  {"cloudResolvePS", "ps_5_0"}, {"temporalPS", "ps_5_0"}})
-            compile(shaderSource, entry.first, entry.second);
-        for(const auto* entry:{"atlasClearCS","atlasVisibilityCS","atlasEdgesCS","atlasConnectCS","atlasCompressCS","atlasBoundsCS","atlasChartsCS"})
-            compile(shaderSource,entry,"cs_5_0");
-        for(const auto* entry:{"atlasBucketOffsetsCS","atlasSlotClearCS","atlasCuckooCS","atlasOrderCS","atlasFastPackCS","atlasChooseCS",
-                              "atlasProxyClearCS","atlasProxyShapeCS","atlasProxyFinishCS","atlasGapsCS","atlasTabiPackCS","atlasGridPackCS"})
-            compile(shaderSource,entry,"cs_5_0");
+        // Compile the production entry points, including precise transforms, with release flags in parallel.
+        const std::vector<std::pair<const char*, const char*>> productionEntries{
+            {"cloudResolvePS", "ps_5_0"}, {"cloudPS", "ps_5_0"}, {"atlasResolvePS", "ps_5_0"},
+            {"materialPS", "ps_5_0"}, {"atlasMaterialPS", "ps_5_0"}, {"atlasTabiPackCS", "cs_5_0"},
+            {"atlasProxyFinishCS", "cs_5_0"}, {"deferredPS", "ps_5_0"}, {"atlasEdgesCS", "cs_5_0"},
+            {"atlasProxyShapeCS", "cs_5_0"}, {"atlasFastPackCS", "cs_5_0"}, {"atlasGapsCS", "cs_5_0"},
+            {"surfaceVS", "vs_5_0"}, {"surfacePS", "ps_5_0"}, {"atlasSurfaceVS", "vs_5_0"},
+            {"skyVS", "vs_5_0"}, {"shadowVS", "vs_5_0"}, {"toneMapPS", "ps_5_0"},
+            {"linePS", "ps_5_0"}, {"temporalPS", "ps_5_0"}, {"atlasClearCS", "cs_5_0"},
+            {"atlasVisibilityCS", "cs_5_0"}, {"atlasConnectCS", "cs_5_0"}, {"atlasCompressCS", "cs_5_0"},
+            {"atlasBoundsCS", "cs_5_0"}, {"atlasChartsCS", "cs_5_0"}, {"atlasBucketOffsetsCS", "cs_5_0"},
+            {"atlasSlotClearCS", "cs_5_0"}, {"atlasCuckooCS", "cs_5_0"}, {"atlasOrderCS", "cs_5_0"},
+            {"atlasChooseCS", "cs_5_0"}, {"atlasProxyClearCS", "cs_5_0"}, {"atlasGridPackCS", "cs_5_0"},
+        };
+        {
+            const std::string source(shaderSource, sizeof(shaderSource) - 1);
+            std::atomic<std::size_t> nextEntry{0};
+            std::mutex errorMutex;
+            std::string errorMessage;
+            const unsigned workers = std::max(1u, std::min<unsigned>(std::thread::hardware_concurrency(),
+                                                                     static_cast<unsigned>(productionEntries.size())));
+            std::vector<std::thread> threads;
+            threads.reserve(workers);
+            for (unsigned t = 0; t < workers; ++t) {
+                threads.emplace_back([&] {
+                    for (;;) {
+                        const std::size_t i = nextEntry.fetch_add(1, std::memory_order_relaxed);
+                        if (i >= productionEntries.size()) break;
+                        try {
+                            compile(source, productionEntries[i].first, productionEntries[i].second);
+                        } catch (const std::exception& e) {
+                            std::lock_guard<std::mutex> lock(errorMutex);
+                            if (errorMessage.empty()) errorMessage = e.what();
+                        }
+                    }
+                });
+            }
+            for (auto& thread : threads) thread.join();
+            if (!errorMessage.empty()) throw std::runtime_error(errorMessage);
+        }
         const auto noise = makeCloudNoise();
         if (noise.size() != 7 || noise.front().edge != 64 || noise.back().edge != 1)
             throw std::runtime_error("Cloud noise mip chain is incomplete");

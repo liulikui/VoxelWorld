@@ -1,4 +1,5 @@
 #include "dx12_renderer.hpp"
+#include "precompiled_shaders.hpp"
 #include "shaders.hpp"
 #include "shadow_cascades.hpp"
 #include "cloud_noise.hpp"
@@ -121,16 +122,29 @@ void require(HRESULT result, const char* operation) {
     throw std::runtime_error(error.str());
 }
 
-ComPtr<ID3DBlob> compile(const char* entry, const char* profile) {
+struct ShaderBlob {
+    ComPtr<ID3DBlob> owned;
+    const void* data{};
+    std::size_t size{};
+    D3D12_SHADER_BYTECODE bytecode() const { return {data, size}; }
+};
+
+ShaderBlob compile(const char* entry, const char* profile) {
+    constexpr UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+    static const std::uint64_t expectedHash =
+        hashShaderSource(std::string_view(shaderSource, sizeof(shaderSource) - 1), flags);
+    if (const auto precompiled = findPrecompiledShader(entry, profile, expectedHash);
+        precompiled.data && precompiled.size) {
+        return {{}, precompiled.data, precompiled.size};
+    }
     ComPtr<ID3DBlob> shader, message;
     const HRESULT result = D3DCompile(shaderSource, sizeof(shaderSource) - 1, "VoxelWorld", nullptr, nullptr,
-                                      entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                                      0, shader.GetAddressOf(), message.GetAddressOf());
+                                      entry, profile, flags, 0, shader.GetAddressOf(), message.GetAddressOf());
     if (FAILED(result) && message) {
         throw std::runtime_error(std::string(static_cast<const char*>(message->GetBufferPointer()), message->GetBufferSize()));
     }
     require(result, entry);
-    return shader;
+    return {shader, shader->GetBufferPointer(), shader->GetBufferSize()};
 }
 
 D3D12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE type) {
@@ -243,6 +257,11 @@ struct Dx12Renderer::Impl {
 
     Impl(HWND target, bool forceWarp, bool debug, Mode mode) : window(target) {
         const bool studio=mode==Mode::Studio;
+        // Generate pure-CPU procedural textures in parallel with D3D12 device/PSO init.
+        auto cloudNoiseJob = studio ? std::future<std::vector<CloudNoiseMip>>{}
+                                    : std::async(std::launch::async, makeCloudNoise);
+        auto solidMaterialJob = std::async(std::launch::async, [] { return makeTerrainMaterial(true); });
+        auto surfaceLibraryJob = std::async(std::launch::async, [] { return makeSurfaceLibrary(); });
         ComPtr<ID3D12Debug> layer;
         if (debug && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)))) {
             layer->EnableDebugLayer();
@@ -308,8 +327,8 @@ struct Dx12Renderer::Impl {
         completed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!completed) throw std::runtime_error("Create frame event failed");
         createCloudTextureView(nullptr,1,true,cloudWeatherSrv);
-        if (!studio) uploadCloudTexture(makeCloudNoise(),false,6,cloudNoise);
-        createTerrainMaterials();
+        if (!studio) uploadCloudTexture(cloudNoiseJob.get(),false,6,cloudNoise);
+        createTerrainMaterials(makeTerrainMaterial(false), solidMaterialJob.get(), surfaceLibraryJob.get());
         D3D12_QUERY_HEAP_DESC materialQueries{};
         materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=gpuTimingQueryCount;
         require(device->CreateQueryHeap(&materialQueries,IID_PPV_ARGS(&materialTimestamps)),"Create material timing queries");
@@ -597,7 +616,7 @@ struct Dx12Renderer::Impl {
         const auto shader=compile("stormOpticalCS","cs_5_0");
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
         compute.pRootSignature=root.Get();
-        compute.CS={shader->GetBufferPointer(),shader->GetBufferSize()};
+        compute.CS=shader.bytecode();
         require(device->CreateComputePipelineState(&compute,IID_PPV_ARGS(&stormOpticalPipeline)),"Create storm optical pipeline");
     }
 
@@ -721,8 +740,8 @@ struct Dx12Renderer::Impl {
         const auto vs = compile("surfaceVS", "vs_5_0"), ps = compile("surfacePS", "ps_5_0");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC state{};
         state.pRootSignature = root.Get();
-        state.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-        state.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        state.VS = vs.bytecode();
+        state.PS = ps.bytecode();
         state.SampleMask = std::numeric_limits<UINT>::max();
         state.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
         state.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -760,12 +779,12 @@ struct Dx12Renderer::Impl {
         blend.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_RED;
         ecologyOverdrawDescription=countState;
         const auto countPS=compile("surfaceOverdrawPS","ps_5_0");
-        countState.PS={countPS->GetBufferPointer(),countPS->GetBufferSize()};
+        countState.PS=countPS.bytecode();
         create(countState,surfaceOverdraw,"Create surface overdraw pipeline");
         const auto fadeSurface=compile("surfaceTransitionPS","ps_5_0");
         const auto fadeDepth=compile("terrainDepthPS","ps_5_0");
         auto fadeState=state;
-        fadeState.PS={fadeSurface->GetBufferPointer(),fadeSurface->GetBufferSize()};
+        fadeState.PS=fadeSurface.bytecode();
         create(fadeState,surfaceTransitionPipeline,"Create terrain overlap G-buffer pipeline");
         ecologyDrawDescription = state;
         ecologyDrawDescription.VS = {}; ecologyDrawDescription.PS = {};
@@ -774,15 +793,15 @@ struct Dx12Renderer::Impl {
         for (auto& format : depthOnly.RTVFormats) format = DXGI_FORMAT_UNKNOWN;
         create(depthOnly, depthPipeline, "Create reverse-Z depth prepass");
         auto fadeDepthState=depthOnly;
-        fadeDepthState.PS={fadeDepth->GetBufferPointer(),fadeDepth->GetBufferSize()};
+        fadeDepthState.PS=fadeDepth.bytecode();
         create(fadeDepthState,depthTransitionPipeline,"Create terrain overlap depth prepass");
         const auto shadowVS = compile("shadowVS", "vs_5_0");
-        depthOnly.VS = {shadowVS->GetBufferPointer(), shadowVS->GetBufferSize()};
+        depthOnly.VS = shadowVS.bytecode();
         depthOnly.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
         depthOnly.RasterizerState.DepthBias = 2; depthOnly.RasterizerState.SlopeScaledDepthBias = 1.5f;
         create(depthOnly, shadowPipeline, "Create CSM depth pipeline");
         fadeDepthState=depthOnly;
-        fadeDepthState.PS={fadeDepth->GetBufferPointer(),fadeDepth->GetBufferSize()};
+        fadeDepthState.PS=fadeDepth.bytecode();
         create(fadeDepthState,shadowTransitionPipeline,"Create terrain overlap CSM pipeline");
         ecologyShadowDescription = depthOnly;
         ecologyShadowDescription.VS = {};
@@ -798,40 +817,43 @@ struct Dx12Renderer::Impl {
         overlay.DSVFormat = DXGI_FORMAT_UNKNOWN;
         overlay.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
         const auto linePS = compile("linePS", "ps_5_0");
-        overlay.PS = {linePS->GetBufferPointer(), linePS->GetBufferSize()};
+        overlay.PS = linePS.bytecode();
         create(overlay, linePipeline, "Create HDR line overlay pipeline");
         overlay.InputLayout = {};
         overlay.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         const auto screenVS = compile("skyVS", "vs_5_0"), lightingPS = compile(studio?"modelStudioPS":"deferredPS", "ps_5_0");
-        overlay.VS = {screenVS->GetBufferPointer(), screenVS->GetBufferSize()};
-        overlay.PS = {lightingPS->GetBufferPointer(), lightingPS->GetBufferSize()};
+        overlay.VS = screenVS.bytecode();
+        overlay.PS = lightingPS.bytecode();
         create(overlay, lightingPipeline, "Create deferred HDR lighting pipeline");
         auto materialState=overlay;
         const auto materialPS=compile("materialPS","ps_5_0");
-        materialState.PS={materialPS->GetBufferPointer(),materialPS->GetBufferSize()};
+        materialState.PS=materialPS.bytecode();
         materialState.NumRenderTargets=2;materialState.RTVFormats[0]=materialState.RTVFormats[1]=hdrFormat;
         create(materialState,materialPipeline,"Create terrain material comparison pipeline");
         auto clouds = overlay;
         clouds.NumRenderTargets = 2; clouds.RTVFormats[1] = DXGI_FORMAT_R32G32B32A32_FLOAT;
         if (!studio) {
-            createAtlasPipelines(state,materialState);
+            atlasGeometryDescription = state;
+            atlasGeometryDescription.VS = {}; atlasGeometryDescription.PS = {};
+            atlasScreenDescription = materialState;
+            atlasScreenDescription.VS = {}; atlasScreenDescription.PS = {};
             const auto cloudPS = compile("cloudPS", "ps_5_0");
-            clouds.PS = {cloudPS->GetBufferPointer(), cloudPS->GetBufferSize()};
+            clouds.PS = cloudPS.bytecode();
             create(clouds, cloudPipeline, "Create half-resolution planetary cloud pipeline");
             const auto cloudResolve = compile("cloudResolvePS", "ps_5_0");
-            clouds.PS = {cloudResolve->GetBufferPointer(), cloudResolve->GetBufferSize()};
+            clouds.PS = cloudResolve.bytecode();
             create(clouds, cloudResolvePipeline, "Create cloud temporal reconstruction pipeline");
         }
         const auto temporal = compile("temporalPS", "ps_5_0");
-        clouds.PS = {temporal->GetBufferPointer(), temporal->GetBufferSize()};
+        clouds.PS = temporal.bytecode();
         clouds.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
         create(clouds, temporalPipeline, "Create HDR temporal anti-aliasing pipeline");
         const auto postPS = compile("toneMapPS", "ps_5_0");
-        overlay.PS = {postPS->GetBufferPointer(), postPS->GetBufferSize()};
+        overlay.PS = postPS.bytecode();
         overlay.RTVFormats[0] = pixelFormat;
         create(overlay, tonePipeline, "Create HDR tone mapping pipeline");
         const auto debugPS=compile("renderDebugPS","ps_5_0");
-        overlay.PS={debugPS->GetBufferPointer(),debugPS->GetBufferSize()};
+        overlay.PS=debugPS.bytecode();
         create(overlay,renderDebugPipeline,"Create render debug display pipeline");
     }
 
@@ -846,19 +868,21 @@ struct Dx12Renderer::Impl {
         const auto cs = compile("ecologyCullCS", "cs_5_0");
         D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
         compute.pRootSignature = root.Get();
-        compute.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        compute.CS = cs.bytecode();
         require(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&ecologyCull)), "Create ecology culling pipeline");
-        const auto build = [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const char* vertex, const char* pixel,
+        const auto build = [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const ShaderBlob& vs, const char* pixel,
                                ComPtr<ID3D12PipelineState>& pipeline) {
-            const auto vs = compile(vertex, "vs_5_0"), ps = compile(pixel, "ps_5_0");
+            const auto ps = compile(pixel, "ps_5_0");
             desc.InputLayout = {inputs, UINT(std::size(inputs))};
-            desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-            desc.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+            desc.VS = vs.bytecode();
+            desc.PS = ps.bytecode();
             require(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create ecology draw pipeline");
         };
-        build(ecologyDrawDescription, "ecologyVS", "ecologyPS", ecologyDraw);
-        build(ecologyOverdrawDescription,"ecologyVS","ecologyOverdrawPS",ecologyOverdraw);
-        build(ecologyShadowDescription, "ecologyShadowVS", "ecologyShadowPS", ecologyShadow);
+        const auto ecoVS = compile("ecologyVS", "vs_5_0");
+        const auto ecoShadowVS = compile("ecologyShadowVS", "vs_5_0");
+        build(ecologyDrawDescription, ecoVS, "ecologyPS", ecologyDraw);
+        build(ecologyOverdrawDescription, ecoVS, "ecologyOverdrawPS", ecologyOverdraw);
+        build(ecologyShadowDescription, ecoShadowVS, "ecologyShadowPS", ecologyShadow);
         D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
         args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
         args[0].Constant = {1, 2, 2};
@@ -2013,6 +2037,7 @@ struct Dx12Renderer::Impl {
     std::vector<EcologyGpuInstance> ecologyCasters;
     EcologyShadowField ecologyField;
     bool ecologyFieldDirty{true};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC atlasGeometryDescription{}, atlasScreenDescription{};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC ecologyDrawDescription{}, ecologyShadowDescription{}, ecologyOverdrawDescription{};
     std::array<EcologyMeshRange, ecologyTiers * plantKinds> ecologyRanges{};
     ComPtr<ID3D12Resource> ecologyGeometry,ecologyIndices;

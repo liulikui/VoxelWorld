@@ -56,15 +56,21 @@ MaterialTargets atlasResolvePS(Sky input) {
     float3 relative=cameraRay(input.clip.xy/renderParams.xy)*(projection.z/max(1e-12,depth));
     float3 derivativeX=ddx(relative),derivativeY=ddy(relative);
     uint chart=atlasPixelChart(triangleIds.Load(int3(int2(input.clip.xy),0))-1),candidate=atlasData.Load(24);
-    if(chart>=atlasRanges[0].w || candidate==ATLAS_EMPTY || atlasData.Load(8)>0)return evaluateSurfaceGrad(relative,derivativeX,derivativeY,normalData,source,input.clip.xy);
-    uint address=atlasPlacement(candidate,chart);
-    uint4 packed=atlasData.Load4(address),info=atlasData.Load4(address+16),box=atlasData.Load4(A_CHART+chart*32);
-    float2 local=atlasToLocal(input.clip.xy,box,info.x);
-    float2 uv=(float2(packed.xy)+1+local*asfloat(info.y))/materialAtlas.xy;
-    float4 color=atlasColor.SampleLevel(historySampler,uv,0);
-    // Boundary samples that would cross a hole or chart gutter are evaluated
-    // directly, preserving silhouettes without leaking a neighboring chart.
-    if(color.a<0.999)return evaluateSurfaceGrad(relative,derivativeX,derivativeY,normalData,source,input.clip.xy);
+    bool hit=chart<atlasRanges[0].w && candidate!=ATLAS_EMPTY && atlasData.Load(8)==0;
+    float2 uv=0;
+    float4 color=0;
+    [branch] if(hit) {
+        uint address=atlasPlacement(candidate,chart);
+        uint4 packed=atlasData.Load4(address),info=atlasData.Load4(address+16),box=atlasData.Load4(A_CHART+chart*32);
+        float2 local=atlasToLocal(input.clip.xy,box,info.x);
+        uv=(float2(packed.xy)+1+local*asfloat(info.y))/materialAtlas.xy;
+        color=atlasColor.SampleLevel(historySampler,uv,0);
+        // Boundary samples that would cross a hole or chart gutter are evaluated
+        // directly, preserving silhouettes without leaking a neighboring chart.
+        hit=color.a>=0.999;
+    }
+    // Single fallback site avoids FXC inlining evaluateSurfaceGrad() twice.
+    [branch] if(!hit)return evaluateSurfaceGrad(relative,derivativeX,derivativeY,normalData,source,input.clip.xy);
     MaterialTargets result;result.color=color;
     result.normal=atlasNormal.SampleLevel(historySampler,uv,0);
     if (terrainParams.x>2.5 && sunlight.w<.5 && source.a*255<251.5) {
