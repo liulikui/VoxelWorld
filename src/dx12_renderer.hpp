@@ -67,6 +67,8 @@ struct MaterialGpuTiming {
     double geometryMs{}, atlasMs{}, materialMs{}, lightingMs{}, frameMs{};
     // Full rendering scope includes GPU uploads and CSM, excludes capture copies and Present.
     double totalMs{}, uploadMs{}, shadowMs{};
+    // Per-pass breakdown summing to totalMs for the graphical GPU profiler.
+    double terrainMs{}, ecologyMs{}, cloudsMs{}, deferredMs{}, postMs{};
     double presentMs{}, fenceWaitMs{};
     bool vsyncEnabled{true}, tearingEnabled{};
     unsigned charts{}, graphErrors{}, packFailures{}, packingFeatures{};

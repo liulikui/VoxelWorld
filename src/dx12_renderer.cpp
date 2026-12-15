@@ -32,7 +32,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT buffers = 2;
-constexpr UINT gpuTimingQueryCount = 9;
+constexpr UINT gpuTimingQueryCount = 11;
 constexpr DXGI_FORMAT pixelFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT depthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr DXGI_FORMAT hdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1421,6 +1421,11 @@ struct Dx12Renderer::Impl {
             lastMaterialTiming.totalMs=(ticks[7]-ticks[6])*ms;
             lastMaterialTiming.uploadMs=(ticks[8]-ticks[6])*ms;
             lastMaterialTiming.shadowMs=(ticks[0]-ticks[8])*ms;
+            lastMaterialTiming.terrainMs=(ticks[9]-ticks[0])*ms;
+            lastMaterialTiming.ecologyMs=(ticks[1]-ticks[9])*ms;
+            lastMaterialTiming.cloudsMs=(ticks[10]-ticks[3])*ms;
+            lastMaterialTiming.deferredMs=(ticks[4]-ticks[10])*ms;
+            lastMaterialTiming.postMs=(ticks[7]-ticks[4])*ms;
             materialTimestampReadback->Unmap(0,&noWrites);
         }
         if (frame.cloudTiming) {
@@ -1795,6 +1800,7 @@ struct Dx12Renderer::Impl {
         list->OMSetRenderTargets(4, targets, FALSE, &sceneDsv);
         list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() :
                               weight?surfaceTransitionPipeline.Get():surfacePipeline.Get()); geometry(visible);
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,9);
         if (drawPlants) drawEcology(false);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1865,6 +1871,7 @@ struct Dx12Renderer::Impl {
             }
             list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
         }
+        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,10);
         // Linear HDR lighting, sky and aerial perspective share one HDR target.
         transition(*list.Get(), hdr.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const auto hdrTarget = target(buffers + 2);

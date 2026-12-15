@@ -371,7 +371,7 @@ struct EcologyStream::State {
         for (unsigned family = 0; family < ecologyFocusRanges.size(); ++family) {
             const bool carpet = family == carpetFamily;
             if (!carpet) request(plan, family);
-            if (camera) request(desiredTiles({*camera}, ecologyFocusRanges[family], family == 0 ? 2800 : 950,
+            if (camera) request(desiredTiles({*camera}, ecologyFocusRanges[family], family == 0 ? 3200 : 950,
                                              carpet ? carpetTileSize : tileSize), family);
         }
         bool changed = !missing.empty();
@@ -400,7 +400,7 @@ struct EcologyStream::State {
         if (!changed) return {};
         std::vector<Tile> generated(missing.size());
         if (!missing.empty()) {
-            tbb::task_arena arena(4);
+            tbb::task_arena arena(8);
             arena.execute([&] {
                 tbb::parallel_for(std::size_t(0), missing.size(), [&](std::size_t i) {
                     const auto [tile, family] = missing[i];

@@ -1,4 +1,5 @@
 #include "dx12_renderer.hpp"
+#include "gpu_profiler_window.hpp"
 #include "cloud_noise.hpp"
 #include "ecology_mesh.hpp"
 #include "terrain_material_data.hpp"
@@ -539,6 +540,7 @@ public:
         }
     }
     ~App() {
+        gpuProfiler_.reset();
         ecology_.reset();
         world_.reset();
         renderer_.reset();
@@ -604,6 +606,7 @@ public:
         ShowWindow(window_, show);
         UpdateWindow(window_);
         renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, !opts_.captures.empty());
+        gpuProfiler_ = std::make_unique<GpuProfilerWindow>(window_);
         if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0)
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
@@ -732,6 +735,7 @@ public:
             buildObjects();
             const auto drawStart = Clock::now();
             drawTerrain(frameCamera, objects_);
+            if (gpuProfiler_) gpuProfiler_->push(renderer_->materialGpuTiming(), fps_);
             if (profile.is_open()) {
                 const auto& windows = world_->clipmapWindows();
                 const auto point = invokers_[selected_];
@@ -4255,8 +4259,12 @@ private:
             updateFooter();
         }
         else if (code == 'G' && (GetKeyState(VK_CONTROL)&0x8000)) {
-            opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
-            updateFooter();
+            if (GetKeyState(VK_SHIFT) & 0x8000) {
+                if (gpuProfiler_) gpuProfiler_->toggle();
+            } else {
+                opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
+                updateFooter();
+            }
         }
         else if (code == 'O' && (GetKeyState(VK_CONTROL)&0x8000)) {
             opts_.render.renderDebug=opts_.render.renderDebug==RenderDebug::Overdraw?RenderDebug::Off:RenderDebug::Overdraw;
@@ -4625,7 +4633,7 @@ private:
                  << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
-                 << L"\r\nF11 pick path endpoints | F12 clear path"
+                 << L"\r\nF11 pick path endpoints | F12 clear path | Ctrl+Shift+G: GPU timing chart"
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
@@ -4894,6 +4902,7 @@ private:
     HFONT font_{};
     HBRUSH background_{};
     std::unique_ptr<Dx12Renderer> renderer_;
+    std::unique_ptr<GpuProfilerWindow> gpuProfiler_;
     std::unique_ptr<World> world_;
     std::vector<Vec> invokers_;
     std::vector<Vec> invokerLodSources_;

@@ -26,7 +26,7 @@ MeadowCommunity meadowCommunity(Vec referenceSurface, std::uint32_t seed);
 double foxtailHabitat(double moisture);
 constexpr unsigned ecologyTiers = 3;
 constexpr float ecologyFadeSeconds = 2.1f;
-constexpr std::array ecologyFocusRanges{1075.0, 590.0, 345.0, 560.0, 76.0};
+constexpr std::array ecologyFocusRanges{2100.0, 740.0, 660.0, 560.0, 148.0};
 
 struct EcologyTileKey {
     int face, u, v;
