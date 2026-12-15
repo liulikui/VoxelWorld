@@ -15,6 +15,7 @@ struct VisiblePlant {
 StructuredBuffer<EcologyInstance> ecologyInput : register(t34);
 StructuredBuffer<VisiblePlant> ecologyVisible : register(t35);
 Texture2DArray<float4> ecologyAlbedo : register(t36);
+Texture2DArray<float4> ecologyPbr : register(t43);
 StructuredBuffer<EcologyJoint> ecologyJoints : register(t37);
 RWByteAddressBuffer ecologyArgs : register(u1);
 RWStructuredBuffer<VisiblePlant> ecologyCompact : register(u2);
@@ -294,22 +295,28 @@ void clipEcologyCoverage(EcoSurface input) {
 }
 
 GBuffer ecologyShade(EcoSurface input) {
-    float3 tex=1;
-    if (input.surface!=0) tex=ecologyAlbedo.Sample(materialSampler,float3(input.uv,input.surface-1)).rgb;
     GBuffer result;
     const bool rock=input.surface==3;
     const bool foliage=!rock && input.material.a<253.0/255;
-    result.albedo=float4(input.material.rgb*tex,foliage?252.0/255:input.material.a);
-    const float3 normal=normalize(input.normal);
     const bool grass=input.leafFilter.w<0;
     const float filter=foliage ? (grass?-input.leafFilter.w-1:input.leafFilter.w) : 0;
-    result.normal=float4(normalize(lerp(normal,input.leafFilter.xyz,filter)),foliage?lerp(.80,1,filter):.73);
+    const uint slice=input.surface!=0 ? (input.surface-1) : (grass ? 4u : 3u);
+    const float3 uvw=float3(input.uv, slice);
+    const float3 tex=ecologyAlbedo.Sample(materialSampler,uvw).rgb;
+    const float4 pbr=ecologyPbr.Sample(materialSampler,uvw);
+    const float ao=lerp(1.0, pbr.a, foliage ? (1.0 - filter * 0.75) : 1.0);
+    const float bumpStrength=foliage ? (1.0 - filter * 0.85) * 0.65 : 0.85;
+    const float3 baseNormal=normalize(input.normal);
+    const float3 normal=perturbEcologyNormal(baseNormal, input.local, input.uv, pbr.rg, bumpStrength);
+    result.albedo=float4(input.material.rgb*tex*ao,foliage?252.0/255:input.material.a);
+    const float rough=foliage ? lerp(pbr.b, 0.88, filter * 0.55) : pbr.b;
+    result.normal=float4(normalize(lerp(normal,input.leafFilter.xyz,filter)),rough);
     result.motion=float4(clipUv(input.previous),input.previous.z>.5?input.previous.w:-1,foliage?(grass?257:256):254);
     if (rock) {
         const float height=input.local.z/max(.01,input.leafFilter.w);
         const float exposed=smoothstep(.22,.74,height+(tex.r-.79)*.30);
-        result.albedo=input.material;
-        result.normal=float4(normalize(lerp(input.leafFilter.xyz,normal,.69+.31*exposed)),1+exposed);
+        result.albedo=float4(input.material.rgb*lerp(.84,1.14,tex.r)*ao,input.material.a);
+        result.normal=float4(normalize(lerp(input.leafFilter.xyz,normal,.69+.31*exposed)),lerp(pbr.b,.64,exposed*.35));
         result.motion.w=251;
     }
     result.primitiveRecord=input.identity;

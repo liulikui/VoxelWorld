@@ -85,12 +85,14 @@ void applyLayeredSurface(float3 relative,float3 dx,float3 dy,float2 pixel,inout 
         [unroll] for(uint h=0;h<4;++h)blended[h]=weights[h]*max(0.001,weights[h]+samples[h].height*fade-maximum+surfaceParams.x);
         blended/=max(dot(blended,1),1e-8);
     }
-    float3 color=0,gradient=0;float moment=0,r=0;
+    float3 color=0,gradient=0;float moment=0,r=0,ao=0;
     [unroll] for(uint m=0;m<4;++m) {
         float3 modulation=max(0.12,1+(samples[m].color.rgb-0.5)*materialDetail.z*1.8*fade);
         color+=surfacePalette(m)*modulation*blended[m];gradient+=samples[m].gradient*blended[m];
         moment+=samples[m].moment*blended[m];r+=samples[m].color.a*blended[m];
+        ao+=lerp(1.0,smoothstep(0.05,0.60,samples[m].height),0.42*fade)*blended[m];
     }
+    color*=ao;
     // Retain a small amount of the existing large-scale elevation/geology tint.
     float luminance=dot(albedo,float3(0.2126,0.7152,0.0722));
     color*=lerp(0.85,1.15,saturate(luminance*2));

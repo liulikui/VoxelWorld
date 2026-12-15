@@ -1,3 +1,31 @@
+// Cook-Torrance GGX microfacet BRDF with energy-conserving diffuse + foliage SSS.
+float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float f0Val,float sss,bool thinGrass) {
+    const float NdotV=max(dot(N,V),1e-4);
+    const float rawNdotL=dot(N,L);
+    const float NdotL=saturate(rawNdotL);
+    const float3 H=normalize(V+L);
+    const float NdotH=saturate(dot(N,H));
+    const float VdotH=saturate(dot(V,H));
+    const float r=clamp(roughness,.045,1.0);
+    const float a=r*r, a2=a*a;
+    const float dDen=NdotH*NdotH*(a2-1.0)+1.0;
+    const float D=a2/max(3.14159265*dDen*dDen,1e-6);
+    const float gv=NdotL*sqrt(NdotV*NdotV*(1.0-a2)+a2);
+    const float gl=NdotV*sqrt(NdotL*NdotL*(1.0-a2)+a2);
+    const float Vis=0.5/max(gv+gl,1e-5);
+    const float F=f0Val+(1.0-f0Val)*pow(1.0-VdotH,5.0);
+    const float spec=D*Vis*F;
+    const float diffNdotL=thinGrass ? lerp(NdotL,saturate((rawNdotL+.47)/1.47),.78) : NdotL;
+    const float sunIrradiance=5.65;
+    float3 direct=((1.0-F)/3.14159265)*albedo*(diffNdotL*sunIrradiance)+spec*(NdotL*sunIrradiance);
+    if (sss>0.0) {
+        const float back=saturate(-rawNdotL);
+        const float viewScatter=pow(saturate(dot(V,-L)),3.0)*.55+.45;
+        direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));
+    }
+    return direct;
+}
+
 // Low-frequency sky irradiance in the local planetary frame. The Rayleigh and
 // aerosol lobes share the atmosphere's optical coefficients and scale heights.
 float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,float roughness) {
@@ -16,8 +44,10 @@ float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,flo
     const float3 diffuse=(.25*hemisphere+.75*hemisphere*hemisphere)*zenith+horizon*(.43+.37*hemisphere);
     const float3 reflection=reflect(view,normal);
     const float skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection));
-    const float grazing=1-saturate(dot(normal,-view));
-    const float fresnel=.035+.40*pow(grazing,5);
-    const float3 specular=skyMask*fresnel*(horizon+.64*zenith)*(1-.65*saturate(roughness));
-    return albedo*diffuse+specular;
+    const float r=clamp(roughness,.045,1.0);
+    const float NdotV=saturate(dot(normal,-view));
+    const float f0=.04;
+    const float fresnel=f0+(max(1.0-r,f0)-f0)*pow(1.0-NdotV,5.0);
+    const float3 specular=skyMask*fresnel*(horizon+.64*zenith)*(1.0-.55*r);
+    return (1.0-fresnel)*albedo*diffuse+specular;
 }

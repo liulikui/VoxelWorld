@@ -37,7 +37,14 @@ std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind, doub
 ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance);
 
 struct EcologyTextureLevel { unsigned edge; std::vector<std::uint8_t> pixels; };
-using EcologyTextures = std::array<std::vector<EcologyTextureLevel>, unsigned(EcologySurface::Count) - 1>;
+// 5 seamless PBR slices: 0=Bark, 1=BirchBark, 2=Rock, 3=Foliage (leaves), 4=Grass (blades).
+constexpr unsigned ecologyPbrSlices = 5;
+using EcologyTextures = std::array<std::vector<EcologyTextureLevel>, ecologyPbrSlices>;
+struct EcologyPbrSet {
+    EcologyTextures albedo; // RGB = seamless albedo, A = 255
+    EcologyTextures pbr;    // RG = tangent normal XY, B = roughness, A = AO
+};
 EcologyTextures makeEcologyTextures();
+EcologyPbrSet makeEcologyPbrSet();
 
 } // namespace voxel

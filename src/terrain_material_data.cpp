@@ -148,7 +148,10 @@ std::array<SurfaceLayerData,surfaceLayerCount> makeSurfaceLibrary(unsigned edge)
             const float gy=std::clamp((heights[at(x,y+1)]-heights[at(x,y-1)])*gradScale,-1.0f,1.0f);
             const auto value=byte(intensities[i]);++histogram[value];
             for(int c=0;c<3;++c)base.color[i*4+c]=value;
-            base.color[i*4+3]=byte((layer==0?0.95f:layer==1?0.88f:layer==2?0.78f:0.66f)+(intensities[i]-0.5f)*0.12f);
+            const float baseRough = layer==0 ? 0.92f : layer==1 ? 0.80f : layer==2 ? 0.72f : 0.64f;
+            // Crevices (low height) are dustier/rougher; exposed rock/mineral facets are smoother.
+            const float roughVal = std::clamp(baseRough + (0.5f - heights[i]) * 0.28f + (intensities[i] - 0.5f) * 0.10f, 0.38f, 0.98f);
+            base.color[i*4+3]=byte(roughVal);
             base.gradient[i*4]=byte(gx*0.5f+0.5f);base.gradient[i*4+1]=byte(gy*0.5f+0.5f);
             base.gradient[i*4+2]=byte(heights[i]);base.gradient[i*4+3]=byte((gx*gx+gy*gy)/3);
         }

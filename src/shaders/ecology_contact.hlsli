@@ -1,5 +1,20 @@
 Texture2D<float4> gAlbedo : register(t0);
 
+float3 perturbEcologyNormal(float3 N, float3 pos, float2 uv, float2 mapXY, float strength) {
+    if (strength <= 0.001) return N;
+    const float3 dp1 = ddx(pos), dp2 = ddy(pos);
+    const float2 duv1 = ddx(uv), duv2 = ddy(uv);
+    const float3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    const float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+    const float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+    const float maxLen = max(dot(T, T), dot(B, B));
+    if (maxLen < 1e-10) return N;
+    const float invmax = rsqrt(maxLen);
+    const float2 xy = (mapXY * 2.0 - 1.0) * strength;
+    const float z = sqrt(saturate(1.0 - dot(xy, xy)));
+    return normalize(T * (invmax * xy.x) + B * (invmax * xy.y) + N * z);
+}
+
 float ecologyContactOcclusion(float3 relative,float3 radial,float depth) {
     const float3 origin=relative+radial*.021;
     const float3 slopes=float3(dot(sunlight.xyz,cameraRight.xyz)*projection.x,

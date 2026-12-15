@@ -158,7 +158,8 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     [unroll] for(uint j=0;j<4;++j) if(j!=a && weights[j]>weights[b]) b=j;
     float4 refinedWeights=weights, modulation=1;
     const float4 bump=float4(.62,.92,1.18,.42);
-    roughness=dot(weights,float4(.94,.86,.79,lerp(.89,.62,blueIce)));
+    roughness=dot(weights,float4(.92,.82,.74,lerp(.88,.54,blueIce)));
+    float texRoughSum=0, texRoughWeight=0, creviceAo=1;
     [branch] if (materialMode.x>=.5 && detail>.012) {
         const float mipScale=exp2(materialDetail.w)/materialDetail.x;
         [unroll] for (uint choice=0;choice<2;++choice) {
@@ -177,12 +178,19 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
                 const float grainWeight=normalWeight*(1-iceCover*.90)*(1-.42*glacial);
                 gradient+=tex.gradient*grainWeight;
                 variance+=max(0,tex.moment-dot(tex.gradient,tex.gradient))*grainWeight*grainWeight;
+                const float layerRough=layer==3 ? lerp(tex.color.a*.95,.46,blueIce) : tex.color.a;
+                const float rw=resolved*refined;
+                texRoughSum+=layerRough*rw;
+                texRoughWeight+=rw;
+                const float layerAo=lerp(1.0,smoothstep(.05,.62,tex.height),resolved*(layer==2?.55:layer==1?.45:.32));
+                creviceAo=min(creviceAo,lerp(1.0,layerAo,saturate(refined*1.4)));
             }
         }
     }
+    if (texRoughWeight>.001) roughness=lerp(roughness,texRoughSum/texRoughWeight,saturate(texRoughWeight*1.35));
     float3 color=0;
     [unroll] for(uint layer=0;layer<4;++layer) color+=palette[layer]*refinedWeights[layer]*modulation[layer];
-    color/=max(dot(refinedWeights,1),1e-6);
+    color=color/max(dot(refinedWeights,1),1e-6)*creviceAo;
     // Multi-scale analytic mid/macro relief bridges the 2 m detail tile and 48 m province noise
     // so hillsides, forest floors, and distant ridges retain crisp micro-topography.
     [branch] if (materialMode.x>=.5 && footprint<36) {

@@ -69,7 +69,8 @@ struct Builder {
         }
     }
 
-    // Connected rings share a smooth cross-section, including the grooves in the bark.
+    // Connected rings share a smooth parallel-transport frame and arc-length V
+    // so bark UVs wrap seamlessly around curved trunks and branches without twisting.
     template<class Curve, class Radius>
     void woody(Curve curve, Radius radius, int rings, int sides, unsigned seed, Vec tint) {
         if (collisionTubes) {
@@ -83,25 +84,47 @@ struct Builder {
         const Vec start=curve(0), axis=unit(curve(1)-start);
         const Vec reference=std::abs(axis.z)<.82 ? Vec{0,0,1} : Vec{0,1,0};
         const double phase=noise(seed)*tau;
-        const double grainLength=length(curve(1)-start)/std::max(.25,4*radius(0));
-        const auto profile=[&](double t,double a) {
-            const Vec tangent=unit(curve(std::min(t+.002,1.0))-curve(std::max(t-.002,0.0)),axis);
-            const Vec u=unit(cross(reference,tangent));
-            const Vec v=cross(tangent,u);
+        const double circ=std::max(.25, tau*radius(0));
+        struct Frame { Vec p, t, u, v; double s; };
+        std::vector<Frame> frames(std::size_t(rings+1));
+        for (int y=0;y<=rings;++y) {
+            const double t=double(y)/rings;
+            const Vec p=curve(t);
+            const Vec tang=unit(curve(std::min(t+.002,1.0))-curve(std::max(t-.002,0.0)),axis);
+            if (y==0) {
+                const Vec u=unit(cross(reference,tang));
+                frames[0]={p,tang,u,cross(tang,u),0.0};
+            } else {
+                const auto& prev=frames[std::size_t(y-1)];
+                // Parallel transport previous u onto plane orthogonal to new tangent.
+                Vec u=prev.u - tang*dot(prev.u, tang);
+                u = length(u) > 1e-6 ? unit(u) : unit(cross(reference, tang));
+                frames[std::size_t(y)]={p,tang,u,cross(tang,u),prev.s + length(p - prev.p)};
+            }
+        }
+        const auto profile=[&](int y,double a) {
+            const double t=double(y)/rings;
+            const auto& f=frames[std::size_t(y)];
             const double flare=std::pow(1-t,6)*.14*std::sin(5*a+phase);
             const double swirl=.32*std::sin(t*9+phase);
             const double ribs=.049*std::sin(9*a+1.8*t+phase+swirl)+.025*std::sin(17*a-3*t-phase);
-            return curve(t)+(u*std::cos(a)+v*std::sin(a))*radius(t)*(1+flare+ribs);
+            return f.p+(f.u*std::cos(a)+f.v*std::sin(a))*radius(t)*(1+flare+ribs);
         };
         struct RingVertex { Vec p,n,color; UV uv; };
         std::vector<RingVertex> samples;
         samples.reserve(std::size_t(rings+1)*(sides+1));
-        for (int y=0;y<=rings;++y) for (int x=0;x<=sides;++x) {
-            const double t=double(y)/rings,a=tau*(x%sides)/sides;
-            const Vec across=profile(t,a+.008)-profile(t,a-.008);
-            const Vec along=profile(std::min(1.0,t+.004),a)-profile(std::max(0.0,t-.004),a);
-            const double grain=.93+.082*std::sin(9*a+2*t+phase)+.06*std::sin(t*23-3*a+phase);
-            samples.push_back({profile(t,a),unit(cross(across,along)),tint*grain,{float(x)/sides,float(t*grainLength)}});
+        for (int y=0;y<=rings;++y) {
+            const double t=double(y)/rings;
+            const float vCoord=float(frames[std::size_t(y)].s / circ);
+            const int y0=std::max(0,y-1), y1=std::min(rings,y+1);
+            for (int x=0;x<=sides;++x) {
+                const double a=tau*(x%sides)/sides;
+                const Vec p=profile(y,a);
+                const Vec across=profile(y,a+.008)-profile(y,a-.008);
+                const Vec along=profile(y1,a)-profile(y0,a);
+                const double grain=.94+.07*std::sin(9*a+2*t+phase)+.05*std::sin(t*23-3*a+phase);
+                samples.push_back({p,unit(cross(across,along)),tint*grain,{float(x)/sides,vCoord}});
+            }
         }
         const auto emit=[&](int y,int x) {
             const auto& p=samples[std::size_t(y)*(sides+1)+x];
@@ -140,7 +163,10 @@ struct Builder {
             const double veins=.036*std::cos(t*54-10*std::abs(u))+.14*(1-std::min(1.0,4*std::abs(u)));
             grid[y][x]={point(t,u),unit(cross(widthVector,along),normal),tint*(.90+veins+.09*t)};
         }
-        const auto emit=[&](int y,int x) { const auto& p=grid[y][x]; vertex(p.p,p.n,p.color,{}); };
+        const auto emit=[&](int y,int x) {
+            const auto& p=grid[y][x];
+            vertex(p.p,p.n,p.color,{float(x)/columns,float(y)/segments});
+        };
         for (int y=0;y<segments;++y) for (int x=0;x<columns;++x) {
             if (y>0) { emit(y,x); emit(y,x+1); emit(y+1,x+1); }
             if (y+1<segments) { emit(y,x); emit(y+1,x+1); emit(y+1,x); }
@@ -162,16 +188,22 @@ struct Builder {
                 section[row][i] = center + side*(width*profile*std::cos(angle)) + ridge*(thickness*profile*std::sin(angle));
             }
         }
-        const auto face = [&](Vec a, Vec b, Vec c, Vec color) { tri(a,b,c,color,unit(cross(b-a,c-a))); };
-        for (int i=1; i<sides-1; ++i) face(section[0][0],section[0][i+1],section[0][i],tint*.66);
+        const auto face = [&](Vec a, Vec b, Vec c, Vec color, UV ua, UV ub, UV uc) {
+            tri(a,b,c,color,unit(cross(b-a,c-a)),ua,ub,uc);
+        };
+        for (int i=1; i<sides-1; ++i)
+            face(section[0][0],section[0][i+1],section[0][i],tint*.66,{0,0},{float(i+1)/sides,0},{float(i)/sides,0});
         for (int i=0; i<sides; ++i) {
             const int next = (i+1)%sides;
+            const float u0 = float(i)/sides, u1 = float(i+1)/sides;
             for (int row=1; row<rings; ++row) {
                 const auto color = tint*(.77+.20*row/rings);
-                face(section[row-1][i],section[row-1][next],section[row][next],color);
-                face(section[row-1][i],section[row][next],section[row][i],color);
+                const float v0 = float(row-1)/rings, v1 = float(row)/rings;
+                face(section[row-1][i],section[row-1][next],section[row][next],color,{u0,v0},{u1,v0},{u1,v1});
+                face(section[row-1][i],section[row][next],section[row][i],color,{u0,v0},{u1,v1},{u0,v1});
             }
-            face(section[rings-1][i],section[rings-1][next],root+rise+lean,tint*1.08);
+            const float vLast = float(rings-1)/rings;
+            face(section[rings-1][i],section[rings-1][next],root+rise+lean,tint*1.08,{u0,vLast},{u1,vLast},{(u0+u1)*.5f,1.0f});
         }
     }
 
@@ -605,31 +637,170 @@ struct Builder {
     }
 };
 
-std::vector<std::uint8_t> ecologyTexture(EcologySurface material,unsigned edge) {
-    std::vector<std::uint8_t> result(std::size_t(edge)*edge*4);
-    for (unsigned y=0;y<edge;++y) for (unsigned x=0;x<edge;++x) {
-        const double u=(x+.5)/edge-.5,v=.5-(y+.5)/edge;
-        const double grain=noise(x+y*edge);
-        double tone;
-        if (material==EcologySurface::Rock) {
-            const double band=std::sin(36*v+4*std::sin(17*u+3*v));
-            tone=.79+.10*band+.09*grain+.07*std::sin(67*u-21*v);
-        } else {
-            const double ridge=std::sin(101*u+2.8*std::sin(15*v+13*u)+.68*std::sin(51*u-12*v));
-            const double fiber=std::sin(330*u+2.0*std::sin(63*v));
-            if (material==EcologySurface::BirchBark) {
-                const double wrinkle=std::pow(std::max(0.0,std::sin(132*v+6*std::cos(13*u)+.8*fiber)),10);
-                tone=.88+.09*ridge+.06*grain-.62*wrinkle*smooth(-.7,.75,std::sin(37*u+24*v));
-            } else {
-                tone=.64+.23*ridge+.11*fiber+.12*grain-.29*std::pow(std::max(0.0,-ridge),10);
+// Strictly periodic 2D tileable value noise (period must be a power of 2).
+double tileNoise(double u, double v, unsigned period, unsigned salt) {
+    const double fx = u * period, fy = v * period;
+    const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
+    const double tx = fx - ix, ty = fy - iy;
+    const double sx = tx * tx * (3.0 - 2.0 * tx), sy = ty * ty * (3.0 - 2.0 * ty);
+    const unsigned mask = period - 1;
+    const auto h = [&](int x, int y) {
+        return noise(((unsigned(x) & mask) * 1973u) ^ ((unsigned(y) & mask) * 9277u) ^ (salt * 26699u));
+    };
+    const double a = h(ix, iy) + (h(ix + 1, iy) - h(ix, iy)) * sx;
+    const double b = h(ix, iy + 1) + (h(ix + 1, iy + 1) - h(ix, iy + 1)) * sx;
+    return a + (b - a) * sy;
+}
+
+double tileFbm(double u, double v, unsigned basePeriod, unsigned salt) {
+    return 0.50 * tileNoise(u, v, basePeriod, salt) +
+           0.27 * tileNoise(u, v, basePeriod * 2, salt + 17) +
+           0.15 * tileNoise(u, v, basePeriod * 4, salt + 43) +
+           0.08 * tileNoise(u, v, basePeriod * 8, salt + 89);
+}
+
+struct GeneratedPbrSlice {
+    std::vector<std::uint8_t> albedo;
+    std::vector<std::uint8_t> pbr;
+};
+
+GeneratedPbrSlice generateEcologyPbrSlice(unsigned slice, unsigned edge) {
+    const std::size_t count = std::size_t(edge) * edge;
+    std::vector<double> heights(count);
+    GeneratedPbrSlice out{std::vector<std::uint8_t>(count * 4), std::vector<std::uint8_t>(count * 4)};
+    for (unsigned y = 0; y < edge; ++y) for (unsigned x = 0; x < edge; ++x) {
+        const double u = (x + 0.5) / edge;
+        const double v = (y + 0.5) / edge;
+        const std::size_t idx = std::size_t(y) * edge + x;
+        double h = 0.5, r = 0.8, g = 0.8, b = 0.8, rough = 0.78, ao = 1.0;
+
+        if (slice == 0) {
+            // Seamless oak/pine bark: strictly periodic integer multiples of tau.
+            const double warp = (tileFbm(u, v, 8, 11) - 0.5) * 0.16;
+            const double uW = u + warp;
+            const double ridge1 = std::sin(tau * (16.0 * uW + 0.35 * std::sin(tau * (3.0 * v + 2.0 * u))));
+            const double ridge2 = std::sin(tau * (32.0 * uW - 0.20 * std::sin(tau * (6.0 * v - 4.0 * u))));
+            const double fiber = tileFbm(u * 2.0, v * 0.5, 32, 31);
+            const double plate = tileNoise(u, v, 16, 53);
+            const double crack = std::pow(std::max(0.0, -ridge1), 6.0);
+            h = std::clamp(0.50 + 0.24 * ridge1 + 0.10 * ridge2 + 0.14 * (fiber - 0.5) + 0.08 * (plate - 0.5) - 0.32 * crack, 0.0, 1.0);
+            const double tone = std::clamp(0.56 + 0.36 * h + 0.08 * (fiber - 0.5) - 0.22 * crack, 0.18, 1.0);
+            const double moss = smooth(0.68, 0.88, tileFbm(u, v, 8, 79)) * (0.35 + 0.65 * crack);
+            r = tone * (1.0 - 0.25 * moss);
+            g = tone * (0.98 + 0.08 * moss);
+            b = tone * (0.91 - 0.28 * moss);
+            rough = std::clamp(0.95 - 0.18 * h + 0.06 * crack, 0.72, 0.98);
+            ao = std::clamp(0.45 + 0.55 * smooth(0.08, 0.72, h), 0.38, 1.0);
+        } else if (slice == 1) {
+            // Seamless papery birch bark with horizontal dark lenticels and peeling strips.
+            const double band = tileFbm(u, v * 2.0, 8, 101);
+            const double peel = std::sin(tau * (6.0 * v + 0.18 * std::sin(tau * (2.0 * u + band))));
+            const double lenticelMask = smooth(0.56, 0.82, tileNoise(u, v * 4.0, 16, 131));
+            const double lenticel = std::pow(std::max(0.0, std::sin(tau * (24.0 * v + 0.12 * std::sin(tau * 4.0 * u)))), 14.0) * lenticelMask;
+            const double grain = tileFbm(u, v, 32, 157);
+            h = std::clamp(0.64 + 0.14 * peel + 0.12 * (grain - 0.5) - 0.36 * lenticel, 0.0, 1.0);
+            const double tone = std::clamp(0.86 + 0.10 * (grain - 0.5) + 0.05 * peel - 0.58 * lenticel, 0.16, 1.0);
+            r = tone;
+            g = tone * 0.99;
+            b = tone * 0.94;
+            rough = std::clamp(0.60 + 0.26 * lenticel + 0.10 * (1.0 - grain), 0.54, 0.92);
+            ao = std::clamp(0.50 + 0.50 * (1.0 - 0.75 * lenticel), 0.42, 1.0);
+        } else if (slice == 2) {
+            // Seamless fractured rock: periodic Voronoi F2-F1 facets + mineral strata.
+            const unsigned cells = 8;
+            const int cx = int(std::floor(u * cells)), cy = int(std::floor(v * cells));
+            double d1 = 10.0, d2 = 10.0;
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+                const unsigned gx = unsigned(cx + i) & (cells - 1), gy = unsigned(cy + j) & (cells - 1);
+                const double px = cx + i + 0.15 + 0.7 * noise(gx * 73u + gy * 151u + 211u);
+                const double py = cy + j + 0.15 + 0.7 * noise(gx * 197u + gy * 89u + 307u);
+                const double dx = u * cells - px, dy = v * cells - py;
+                const double d = dx * dx + dy * dy;
+                if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
             }
+            const double facet = std::clamp((std::sqrt(d2) - std::sqrt(d1)) * 3.0, 0.0, 1.0);
+            const double strata = std::sin(tau * (6.0 * v + 0.25 * std::sin(tau * (2.0 * u + v))));
+            const double grit = tileFbm(u, v, 32, 223);
+            h = std::clamp(0.24 + 0.42 * facet + 0.14 * strata + 0.20 * grit, 0.0, 1.0);
+            const double tone = std::clamp(0.62 + 0.34 * h + 0.08 * (grit - 0.5), 0.25, 1.0);
+            r = tone; g = tone * 0.98; b = tone * 0.93;
+            rough = std::clamp(0.92 - 0.28 * facet + 0.08 * (grit - 0.5), 0.58, 0.96);
+            ao = std::clamp(0.42 + 0.58 * smooth(0.05, 0.55, facet), 0.38, 1.0);
+        } else if (slice == 3) {
+            // Botanical leaf PBR: central midrib at u=0.5, arched pinnate lateral veins, waxy cuticle.
+            const double du = std::abs(u - 0.5) * 2.0; // 0 at midrib, 1 at margin
+            const double midrib = std::exp(-du * du * 420.0) * (1.0 - 0.65 * v);
+            const double veinPhase = v * 9.0 - du * 2.6 + 0.12 * std::sin(tau * (2.0 * v + du));
+            const double distToVein = std::abs(veinPhase - std::round(veinPhase));
+            const double lateral = std::exp(-distToVein * distToVein * 95.0) * (1.0 - 0.35 * du) * (1.0 - 0.4 * v);
+            const double microCell = tileFbm(u, v, 32, 311);
+            const double edgeShade = smooth(0.72, 1.0, du);
+            h = std::clamp(0.45 + 0.36 * midrib + 0.22 * lateral + 0.10 * (microCell - 0.5), 0.0, 1.0);
+            const double tone = std::clamp(0.88 + 0.16 * midrib + 0.08 * lateral + 0.09 * (microCell - 0.5) - 0.12 * edgeShade, 0.55, 1.0);
+            r = tone * (1.0 + 0.05 * midrib);
+            g = tone * (1.0 + 0.04 * midrib);
+            b = tone * (0.94 - 0.06 * edgeShade);
+            rough = std::clamp(0.48 - 0.10 * microCell + 0.14 * midrib + 0.08 * lateral, 0.34, 0.68);
+            ao = std::clamp(0.76 + 0.24 * smooth(0.0, 0.35, v) - 0.10 * lateral, 0.62, 1.0);
+        } else {
+            // Grass blade PBR: parallel longitudinal vascular ribs, chlorophyll variation, root AO.
+            const double rib1 = std::sin(tau * 18.0 * u);
+            const double rib2 = std::sin(tau * 36.0 * u);
+            const double mottle = tileFbm(u, v, 16, 401);
+            h = std::clamp(0.50 + 0.24 * rib1 + 0.10 * rib2 + 0.12 * (mottle - 0.5), 0.0, 1.0);
+            const double tipBright = 0.88 + 0.16 * smooth(0.15, 0.92, v);
+            const double tone = std::clamp(tipBright * (0.94 + 0.08 * rib1 + 0.08 * (mottle - 0.5)), 0.60, 1.0);
+            r = tone * (0.97 + 0.06 * v);
+            g = tone;
+            b = tone * 0.93;
+            rough = std::clamp(0.44 - 0.08 * rib1 + 0.10 * (1.0 - v), 0.32, 0.62);
+            ao = std::clamp(0.70 + 0.30 * smooth(0.0, 0.42, v), 0.65, 1.0);
         }
-        const auto i=(std::size_t(y)*edge+x)*4;
-        result[i]=result[i+1]=byte(tone);
-        result[i+2]=byte(.93*tone);
-        result[i+3]=255;
+
+        heights[idx] = h;
+        const std::size_t p = idx * 4;
+        out.albedo[p + 0] = byte(r);
+        out.albedo[p + 1] = byte(g);
+        out.albedo[p + 2] = byte(b);
+        out.albedo[p + 3] = 255;
+        out.pbr[p + 2] = byte(rough);
+        out.pbr[p + 3] = byte(ao);
     }
-    return result;
+    const double slopeScale = (slice == 0 || slice == 2) ? 5.2 : (slice == 1 ? 3.8 : 2.6);
+    const unsigned mask = edge - 1;
+    for (unsigned y = 0; y < edge; ++y) for (unsigned x = 0; x < edge; ++x) {
+        const double hL = heights[std::size_t(y) * edge + ((x + edge - 1) & mask)];
+        const double hR = heights[std::size_t(y) * edge + ((x + 1) & mask)];
+        const double hD = heights[std::size_t((y + edge - 1) & mask) * edge + x];
+        const double hU = heights[std::size_t((y + 1) & mask) * edge + x];
+        const double nx = std::clamp((hL - hR) * slopeScale, -0.95, 0.95);
+        const double ny = std::clamp((hD - hU) * slopeScale, -0.95, 0.95);
+        const std::size_t p = (std::size_t(y) * edge + x) * 4;
+        out.pbr[p + 0] = byte(nx * 0.5 + 0.5);
+        out.pbr[p + 1] = byte(ny * 0.5 + 0.5);
+    }
+    return out;
+}
+
+std::vector<EcologyTextureLevel> buildTextureMipChain(unsigned edge, std::vector<std::uint8_t> base, bool forceOpaqueAlpha) {
+    std::vector<EcologyTextureLevel> mips;
+    mips.push_back({edge, std::move(base)});
+    for (unsigned e = edge / 2; e >= 2; e /= 2) {
+        std::vector<std::uint8_t> coarse(std::size_t(e) * e * 4);
+        const auto& fine = mips.back().pixels;
+        for (unsigned y = 0; y < e; ++y) for (unsigned x = 0; x < e; ++x) {
+            std::array<unsigned, 4> sum{};
+            for (unsigned j = 0; j < 2; ++j) for (unsigned i = 0; i < 2; ++i) {
+                const auto p = (std::size_t(2 * y + j) * e * 2 + 2 * x + i) * 4;
+                for (unsigned c = 0; c < 4; ++c) sum[c] += fine[p + c];
+            }
+            const auto p = (std::size_t(y) * e + x) * 4;
+            for (unsigned c = 0; c < 3; ++c) coarse[p + c] = std::uint8_t((sum[c] + 2) / 4);
+            coarse[p + 3] = forceOpaqueAlpha ? 255 : std::uint8_t((sum[3] + 2) / 4);
+        }
+        mips.push_back({e, std::move(coarse)});
+    }
+    return mips;
 }
 
 } // namespace
@@ -705,28 +876,19 @@ ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance) {
     return {position, {tangent * cosine + across * sine, across * cosine - tangent * sine, up}, instance.scale};
 }
 
-EcologyTextures makeEcologyTextures() {
-    EcologyTextures result;
-    for(unsigned slice=0;slice<result.size();++slice) {
-        auto& mips=result[slice];
-        mips.push_back({256,ecologyTexture(EcologySurface(slice+1),256)});
-        for(unsigned edge=128;edge>=2;edge/=2) {
-            std::vector<std::uint8_t> coarse(std::size_t(edge)*edge*4);
-            const auto& fine=mips.back().pixels;
-            for(unsigned y=0;y<edge;++y) for(unsigned x=0;x<edge;++x) {
-                std::array<unsigned,3> color{};
-                for (unsigned j=0;j<2;++j) for (unsigned i=0;i<2;++i) {
-                    const auto p=(std::size_t(2*y+j)*edge*2+2*x+i)*4;
-                    for (unsigned c=0;c<3;++c) color[c]+=fine[p+c];
-                }
-                const auto p=(std::size_t(y)*edge+x)*4;
-                for (unsigned c=0;c<3;++c) coarse[p+c]=std::uint8_t(color[c]/4);
-                coarse[p+3]=255;
-            }
-            mips.push_back({edge,std::move(coarse)});
-        }
+EcologyPbrSet makeEcologyPbrSet() {
+    constexpr unsigned edge = 512;
+    EcologyPbrSet set;
+    for (unsigned slice = 0; slice < ecologyPbrSlices; ++slice) {
+        auto raw = generateEcologyPbrSlice(slice, edge);
+        set.albedo[slice] = buildTextureMipChain(edge, std::move(raw.albedo), true);
+        set.pbr[slice] = buildTextureMipChain(edge, std::move(raw.pbr), false);
     }
-    return result;
+    return set;
+}
+
+EcologyTextures makeEcologyTextures() {
+    return makeEcologyPbrSet().albedo;
 }
 
 } // namespace voxel

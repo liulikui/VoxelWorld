@@ -191,8 +191,6 @@ float4 deferredPS(Sky input) : SV_Target {
     normal=normalize(shadedNormal.xyz);roughness=shadedNormal.w;
     const float4 resolved=resolvedMaterialColor.Load(int3(pixel,0));
     albedo=resolved.rgb;
-    const float sunDot=dot(normal,sunlight.xyz);
-    float diffuse=max(0,sunDot),ambient=.12;
     const bool grass=code==252 && gMotion.Load(int3(pixel,0)).w>256.5;
     float shadow = visibility(relative, shadowNormal, viewDepth);
     if (terrainParams.x > 2.5) {
@@ -203,16 +201,12 @@ float4 deferredPS(Sky input) : SV_Target {
         shadow=min(shadow,ecologyGroundVisibility(relative,viewDepth,distance,canopy));
     }
     if (code < 252) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
-    if (grass) {
-        // Thin blades receive diffuse light from both sides and retain
-        // luminance as their geometric normals move through grazing angles.
-        diffuse=lerp(diffuse,saturate((sunDot+.47)/1.47),.78)+.17*saturate(-sunDot);
-        ambient=.179;
-    } else if (code==252) diffuse+=.23*saturate(-sunDot);
+    const float ambient=grass?.179:.12;
+    const float sss=grass?.26:code==252?.32:0;
+    const bool glacialIce=terrainParams.x>2.5 && code<252 && roughness<.61 && (albedo.b-albedo.r)>.024;
+    const float f0=code==252?.032:glacialIce?.020:(terrainParams.x>1.5 && terrainParams.x<2.5)?.055:.04;
     float3 eyeDirection = -viewDirection;
-    float3 halfVector = normalize(sunlight.xyz + eyeDirection);
-    float specular = pow(saturate(dot(normal, halfVector)), lerp(96, 8, roughness)) * 0.08;
-    float3 radiance=albedo*(ambient+1.8*diffuse*shadow)+specular*shadow;
+    float3 radiance=albedo*ambient+pbrDirect(normal,eyeDirection,sunlight.xyz,albedo,roughness,f0,sss,grass)*shadow;
     [branch] if (debugLighting.y>.5 && cameraRight.w>.5)
         radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness);
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
@@ -242,11 +236,9 @@ float4 modelStudioPS(Sky input) : SV_Target {
         return float4(lerp(float3(.017,.023,.033),float3(.046,.058,.074),1-input.clip.y/renderParams.y),1);
     const float3 albedo=resolvedMaterialColor.Load(pixel).rgb;
     const float3 n=normalize(normal.xyz);
-    const float nl=dot(n,sunlight.xyz);
-    const float leaf=round(gAlbedo.Load(pixel).a*255)==252?.16:0;
+    const bool foliage=round(gAlbedo.Load(pixel).a*255)==252;
     const float3 eye=-normalize(cameraRay(input.clip.xy/renderParams.xy));
-    const float specular=.048*pow(saturate(dot(n,normalize(eye+sunlight.xyz))),lerp(64,6,saturate(normal.w)));
-    return float4(albedo*(.36+1.24*saturate(nl)+leaf*saturate(-nl))+specular,1);
+    return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,foliage?.032:.04,foliage?.24:0,false)*.72,1);
 }
 
 // ACES filmic fit (Narkowicz), then linear -> sRGB. Applied exactly once.

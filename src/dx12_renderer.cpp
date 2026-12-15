@@ -42,6 +42,7 @@ constexpr UINT stormLightWidth=48, stormLightHeight=32, stormLightDepth=32, stor
 constexpr UINT stormOpticalSrv=33, stormOpticalUav=41;
 constexpr UINT cloudWeatherSrv=38;
 constexpr UINT overdrawSrv=39, overdrawRtv=buffers+19;
+constexpr UINT ecologyPbrSrv=43;
 constexpr DXGI_FORMAT overdrawFormat=DXGI_FORMAT_R16_FLOAT;
 constexpr UINT ecologyPixelTag = 0x80000000u; // Matches the ecology tag in deferred.hlsl.
 static_assert(unsigned(PlantKind::Broadleaf)==9 && unsigned(PlantKind::Silvergrass)==15 &&
@@ -715,7 +716,7 @@ struct Dx12Renderer::Impl {
     }
 
     void createPipelines(bool studio) {
-        D3D12_DESCRIPTOR_RANGE ranges[7]{};
+        D3D12_DESCRIPTOR_RANGE ranges[8]{};
         ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=29;
         ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[1].NumDescriptors=4;
         ranges[1].BaseShaderRegister=30;ranges[1].OffsetInDescriptorsFromTableStart=30;
@@ -729,6 +730,8 @@ struct Dx12Renderer::Impl {
         ranges[5].BaseShaderRegister=cloudWeatherSrv;ranges[5].OffsetInDescriptorsFromTableStart=cloudWeatherSrv;
         ranges[6]=ranges[5];
         ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
+        ranges[7]=ranges[5];
+        ranges[7].BaseShaderRegister=ecologyPbrSrv;ranges[7].OffsetInDescriptorsFromTableStart=ecologyPbrSrv;
         D3D12_ROOT_PARAMETER parameters[13]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
@@ -930,6 +933,14 @@ struct Dx12Renderer::Impl {
         const auto ecoShadowVS = compile("ecologyShadowVS", "vs_5_0");
         build(ecologyDrawDescription, ecoVS, "ecologyPS", ecologyDraw);
         build(ecologyDrawDescription, ecoVS, "ecologyOpaquePS", ecologyDrawOpaque);
+        {
+            auto ecoWire = ecologyDrawDescription;
+            ecoWire.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+            ecoWire.RasterizerState.DepthBias = 2;
+            ecoWire.RasterizerState.SlopeScaledDepthBias = 1;
+            build(ecoWire, ecoVS, "ecologyPS", ecologyWireframe);
+            build(ecoWire, ecoVS, "ecologyOpaquePS", ecologyWireframeOpaque);
+        }
         build(ecologyOverdrawDescription, ecoVS, "ecologyOverdrawPS", ecologyOverdraw);
         build(ecologyShadowDescription, ecoShadowVS, "ecologyShadowPS", ecologyShadow);
         {
@@ -951,12 +962,16 @@ struct Dx12Renderer::Impl {
         require(device->CreateCommandSignature(&argumentSignature, root.Get(), IID_PPV_ARGS(&ecologySignature)),
                 "Create ecology indirect signature");
         uploadEcologyGeometry();
-        const auto textures = makeEcologyTextures();
-        std::vector<TextureUploadSource> sources;
-        for (const auto& layer : textures) for (const auto& mip : layer)
-            sources.push_back({mip.edge,mip.edge,1,&mip.pixels});
-        uploadColorTexture(ecologyAlbedo, sources, textures[0][0].edge, textures[0][0].edge, unsigned(textures.size()),
-                           unsigned(textures[0].size()), false, 36);
+        const auto pbrSet = makeEcologyPbrSet();
+        auto uploadEcoArray = [&](ComPtr<ID3D12Resource>& dest, const EcologyTextures& tex, unsigned slot) {
+            std::vector<TextureUploadSource> sources;
+            for (const auto& layer : tex) for (const auto& mip : layer)
+                sources.push_back({mip.edge, mip.edge, 1, &mip.pixels});
+            uploadColorTexture(dest, sources, tex[0][0].edge, tex[0][0].edge, unsigned(tex.size()),
+                               unsigned(tex[0].size()), false, slot);
+        };
+        uploadEcoArray(ecologyAlbedo, pbrSet.albedo, 36);
+        uploadEcoArray(ecologyPbr, pbrSet.pbr, ecologyPbrSrv);
     }
 
     void ecologyBuffer(ComPtr<ID3D12Resource>& resource, UINT64 size, D3D12_HEAP_TYPE type,
@@ -1203,7 +1218,7 @@ struct Dx12Renderer::Impl {
         }
     }
 
-    void drawEcology(bool shadowPass, bool countFragments=false, UINT shadowCascade=0) {
+    void drawEcology(bool shadowPass, bool countFragments=false, UINT shadowCascade=0, bool wireframe=false) {
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
@@ -1220,9 +1235,11 @@ struct Dx12Renderer::Impl {
         } else {
             constexpr UINT bucketCommands = ecologyMeshTiers * plantKinds;
             constexpr UINT64 ditherOffset = UINT64(bucketCommands) * sizeof(EcologyDrawCommand);
-            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() : ecologyDrawOpaque.Get());
+            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
+                                   wireframe ? ecologyWireframeOpaque.Get() : ecologyDrawOpaque.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), 0, nullptr, 0);
-            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() : ecologyDraw.Get());
+            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
+                                   wireframe ? ecologyWireframe.Get() : ecologyDraw.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), ditherOffset, nullptr, 0);
         }
     }
@@ -1995,7 +2012,7 @@ struct Dx12Renderer::Impl {
         list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() :
                               weight?surfaceTransitionPipeline.Get():surfacePipeline.Get()); geometry(visible);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,9);
-        if (drawPlants) drawEcology(false);
+        if (drawPlants) drawEcology(false, false, 0, camera.wireframe);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2246,13 +2263,13 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12Resource> stormOptical;
     ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyDrawOpaque, ecologyShadow, ecologyShadowOpaque;
+    ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyDrawOpaque, ecologyWireframe, ecologyWireframeOpaque, ecologyShadow, ecologyShadowOpaque;
     ComPtr<ID3D12PipelineState> renderDebugPipeline, surfaceOverdraw, ecologyOverdraw;
     ComPtr<ID3D12CommandSignature> ecologySignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
     ComPtr<ID3D12Resource> ecologyPickReadback;
     bool ecologyPickReady{};
-    ComPtr<ID3D12Resource> ecologyAlbedo, ecologyPivots;
+    ComPtr<ID3D12Resource> ecologyAlbedo, ecologyPbr, ecologyPivots;
     std::array<ComPtr<ID3D12Resource>,3> ecologyFieldBuffers;
     std::vector<EcologyGpuInstance> ecologyCasters;
     EcologyShadowField ecologyField;
