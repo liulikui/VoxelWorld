@@ -1,0 +1,1286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AMReX：把“局部加密”的簿记做成基础设施</title>
+<style>
+  :root{
+    --bg:#0f141b; --panel:#182029; --panel2:#1f2a35; --line:#2e3d4c;
+    --text:#e8eef4; --muted:#9fb2c2; --accent:#4fc3f7; --warn:#ffb74d;
+    --grid:#7cc4ff; --dag:#b78cff; --ok:#7ddc9a; --bad:#ff7b7b;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;line-height:1.65}
+  header{padding:30px 32px 20px;border-bottom:1px solid var(--line)}
+  header h1{margin:0 0 8px;font-size:26px;letter-spacing:.5px}
+  header p{margin:0;color:var(--muted);font-size:14.5px;max-width:960px}
+  nav.toc{position:sticky;top:0;z-index:5;background:rgba(15,20,27,.93);backdrop-filter:blur(6px);
+    border-bottom:1px solid var(--line);padding:9px 32px;display:flex;gap:6px 18px;flex-wrap:wrap;font-size:13px}
+  nav.toc a{color:var(--muted);text-decoration:none}
+  nav.toc a:hover,nav.toc a:focus-visible{color:var(--accent)}
+  main{max-width:1180px;margin:0 auto;padding:10px 32px 70px}
+  code{background:#0b1016;padding:1px 5px;border-radius:4px;color:var(--accent);font-size:.92em;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace}
+  h2{font-size:19px;margin:0 0 6px}
+  h2 .no{display:inline-block;min-width:26px;height:26px;line-height:26px;text-align:center;border-radius:8px;
+    background:rgba(79,195,247,.15);color:var(--accent);font-size:14px;margin-right:8px}
+  .sub{color:var(--muted);font-size:13.5px;margin-bottom:16px;max-width:980px}
+  section{margin-top:44px;scroll-margin-top:60px}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:6px}
+  @media(max-width:900px){.cards{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+  .card h3{margin:0 0 6px;font-size:15px}
+  .card p{margin:0 0 8px;font-size:13px;color:var(--muted)}
+  .card .k{font-size:12px;color:var(--accent);letter-spacing:.06em;display:block;margin-bottom:4px}
+  .card .you{font-size:12.5px;color:var(--text);border-top:1px dashed var(--line);padding-top:8px;margin-top:8px}
+  .card .you b{color:var(--warn);font-weight:600}
+  .box{background:#131a22;border:1px solid var(--line);border-radius:12px;padding:14px}
+  canvas{width:100%;height:auto;display:block;border-radius:8px;background:#0b1016}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .chip{background:#0b1016;border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:12.5px;color:var(--muted)}
+  .chip b{font-size:14px;color:var(--text);font-weight:600;margin-left:6px;font-variant-numeric:tabular-nums}
+  .event{margin-top:8px;font-size:13px;line-height:20px;color:var(--muted);min-height:42px}
+  ul{margin:10px 0 0;padding-left:18px;font-size:14px;color:var(--muted)}
+  li{margin:6px 0}
+  li b{color:var(--text);font-weight:600}
+  .tw{overflow-x:auto;margin-top:16px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{border-bottom:1px solid var(--line);padding:10px 12px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:13px}
+  td:first-child{color:var(--text);white-space:nowrap}
+  .callout{background:var(--panel2);border-left:3px solid var(--accent);border-radius:8px;padding:12px 16px;margin-top:18px;color:var(--muted);font-size:14px}
+  .callout.warn{border-left-color:var(--warn)}
+  .callout strong{color:var(--text)}
+  .foot{margin-top:40px;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
+  .foot a{color:var(--accent);text-decoration:none}
+  .ctl{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12.5px;color:var(--muted)}
+  .ctl button,.seg button{font:inherit;color:var(--text);background:#0b1016;border:1px solid var(--line);
+    border-radius:8px;padding:4px 11px;cursor:pointer}
+  .ctl button:hover,.seg button:hover{border-color:var(--accent)}
+  .ctl button:focus-visible,.seg button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  .ctl input[type=range]{flex:1;min-width:80px;accent-color:var(--accent)}
+  .ctl .tl{font-variant-numeric:tabular-nums;min-width:96px;text-align:right}
+  .opts{display:flex;gap:10px 22px;flex-wrap:wrap;align-items:center;margin-top:10px;font-size:13px;color:var(--muted)}
+  .opts label{display:flex;align-items:center;gap:8px}
+  .opts input[type=range]{accent-color:var(--warn);width:150px}
+  .opts b{color:var(--text);font-variant-numeric:tabular-nums;min-width:34px;display:inline-block}
+  .seg{display:inline-flex;gap:6px;align-items:center}
+  .seg>span{margin-right:2px}
+  .seg button.on{background:rgba(79,195,247,.16);border-color:var(--accent)}
+  pre.code{margin:14px 0 0;background:#0b1016;border:1px solid var(--line);border-radius:10px;padding:12px 16px;
+    overflow-x:auto;font-size:12.8px;line-height:1.6;color:#cfe3f1;font-family:Consolas,"SFMono-Regular",Menlo,monospace}
+  pre.code .c{color:#6f8496}
+  @media(max-width:700px){header,nav.toc,main{padding-left:16px;padding-right:16px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>AMReX：把“局部加密”的簿记做成基础设施</h1>
+  <p>AMReX 是一套<strong>块结构自适应网格加密（block-structured AMR）</strong>框架。它不提供任何物理方程，只接手三件事：<b>在哪里加密</b>、<b>盒子交给谁算</b>、<b>粗细两层怎么保持一致</b>。你只需要写“一个盒子上的 kernel”。本页的动画都是原理示意，不是 AMReX 的真实输出。</p>
+</header>
+<nav class="toc" aria-label="章节">
+  <a href="#problem">1 问题</a><a href="#roles">2 分工</a><a href="#data">3 数据结构</a><a href="#cycle">4 一个时间步</a>
+  <a href="#regrid">5 标记·聚类·建层</a><a href="#time">6 时间子循环</a><a href="#interface">7 粗细界面</a>
+  <a href="#balance">8 负载均衡</a><a href="#compare">9 与体素场对照</a>
+</nav>
+
+<main>
+
+<section id="problem">
+  <h2><span class="no">1</span>要解决的问题：分辨率只在局部值钱</h2>
+  <div class="sub">激波、火焰面、涡核、星系晕……真正需要最细分辨率的区域，往往只占整个计算域的一小部分，而且会随时间移动。下图红线是一个会移动的特征（一圈激波面加一个小涡），拖动滑块看盒子怎样追着它走。</div>
+  <div class="box">
+    <canvas id="cvProblem" width="1120" height="516" role="img" aria-label="左：全域均匀细网格；右：AMR 只在移动特征附近用 L1、L2 细盒子；下方对比每个粗步的单元更新数"></canvas>
+    <div class="opts">
+      <label>grid_eff（聚类效率）<input type="range" id="rEff" min="40" max="95" value="70"><b id="vEff">0.70</b></label>
+      <label>n_error_buf（标记外扩）<input type="range" id="rBuf" min="0" max="3" value="1"><b id="vBuf">1</b></label>
+    </div>
+    <div class="chips">
+      <span class="chip">被标记的格<b id="kTag">0</b></span>
+      <span class="chip">L1 盒子<b id="kB1">0</b></span>
+      <span class="chip">L2 盒子<b id="kB2">0</b></span>
+      <span class="chip">均匀细网格<b id="kUni">0</b></span>
+      <span class="chip">AMR 总格数<b id="kAmr">0</b></span>
+      <span class="chip">单步计算量节省<b id="kGain">0</b></span>
+    </div>
+    <div class="event" id="eProblem"></div>
+  </div>
+  <ul>
+    <li><b>均匀细网格的账</b>：格子数 ×r<sup>d</sup>（r 为加密倍数，d 为维数），CFL 又要求步长 ÷r，整段模拟的计算量约 ×r<sup>d+1</sup>。三维、r=4 就是 256 倍。</li>
+    <li><b>AMR 的做法</b>：只在“值得”的地方放细格子，其余保持粗格子；特征移动，细格子就跟着重划。</li>
+    <li><b>难点不在想法，而在簿记</b>：细格子的位置怎么表达？怎样高效并行？粗细两层之间怎样保持一致与守恒？——这正是下一节要拆开的三件事。</li>
+  </ul>
+  <div class="callout">示意图是二维；三维下加密区占的体积比例更小，节省比更大。注意粗层在被细层盖住的位置<strong>仍然存着数据</strong>，只是最后会被细层的平均值覆盖，所以 AMR 总格数 = 各层之和。</div>
+</section>
+
+<section id="roles">
+  <h2><span class="no">2</span>AMReX 的分工：三个难点，三套抽象</h2>
+  <div class="sub">框架把“每个 AMR 程序都要重写一遍”的部分做成通用设施，应用只剩物理本身。</div>
+  <div class="cards">
+    <div class="card">
+      <span class="k">难点 1 · 几何簿记</span>
+      <h3>哪里要细？盒子怎么切？</h3>
+      <p>用 <code>Box</code> / <code>BoxArray</code> 描述每层的网格，由标记→聚类→建层的 regrid 流程自动生成并保持嵌套。</p>
+      <div class="you"><b>你提供：</b>一个判据（哪些格子要加密）。</div>
+    </div>
+    <div class="card">
+      <span class="k">难点 2 · 并行与内存</span>
+      <h3>盒子归谁？ghost 怎么换？</h3>
+      <p><code>DistributionMapping</code> 把盒子分给 rank；<code>MultiFab</code> 是“每盒一块带 ghost 的连续内存”；<code>MFIter</code> + <code>ParallelFor</code> 对 MPI / OpenMP / GPU 一视同仁。</p>
+      <div class="you"><b>你提供：</b>单个盒子上的 kernel。</div>
+    </div>
+    <div class="card">
+      <span class="k">难点 3 · 跨层一致</span>
+      <h3>插值、时间、守恒</h3>
+      <p><code>FillPatch</code> 给细层补 ghost（空间 + 时间插值），<code>FluxRegister</code> 记录并回流界面通量差，<code>average_down</code> 让粗层与细层一致。</p>
+      <div class="you"><b>你提供：</b>把每个面的通量交出来。</div>
+    </div>
+  </div>
+  <div class="callout warn"><strong>AMReX 不做什么：</strong>它不含任何方程或离散格式（那是 CASTRO、Nyx、WarpX 等应用代码的事），也不是通用非结构网格——它假设“每一层网格 = 若干矩形盒子的并集”。这条假设换来了规则索引、连续内存与好用的 GPU 映射。</div>
+</section>
+
+<section id="data">
+  <h2><span class="no">3</span>数据结构：盒子是一切的单位</h2>
+  <div class="sub">一个层 = <code>BoxArray</code>（盒子在哪）+ <code>DistributionMapping</code>（盒子归谁）+ 数据（<code>MultiFab</code>：每个盒子一块带 ghost 的连续数组）。下图把 32×16 的一层切成盒子，颜色代表归属的 rank。试试改变盒子边长和 ghost 宽度。</div>
+  <div class="box">
+    <canvas id="cvMulti" width="1120" height="390" role="img" aria-label="一层网格被切成盒子并分配给 4 个 rank，演示 ghost 层与 FillBoundary 的邻居数据交换"></canvas>
+    <div class="opts">
+      <div class="seg" id="segN" role="group" aria-label="盒子边长"><span>盒子边长</span><button type="button" data-v="8" class="on" aria-pressed="true">8</button><button type="button" data-v="4" aria-pressed="false">4</button><button type="button" data-v="2" aria-pressed="false">2</button></div>
+      <div class="seg" id="segG" role="group" aria-label="ghost 宽度"><span>ghost 宽度</span><button type="button" data-v="1" class="on" aria-pressed="true">1</button><button type="button" data-v="2" aria-pressed="false">2</button></div>
+    </div>
+    <div class="chips">
+      <span class="chip">盒子数<b id="kNB">8</b></span>
+      <span class="chip">每盒内部格<b id="kIn">64</b></span>
+      <span class="chip">含 ghost<b id="kAll">100</b></span>
+      <span class="chip">ghost 额外内存<b id="kGh">+56%</b></span>
+      <span class="chip">跨 rank 邻接<b id="kX">0 / 0</b></span>
+    </div>
+    <div class="event" id="eMulti"></div>
+  </div>
+  <ul>
+    <li><b>盒子是并行与 kernel 的最小单位</b>：重新分配只能整盒搬，数据在盒内连续，搬一盒就是搬一段内存。</li>
+    <li><b>盒子大小是一个折中</b>：盒子越小，负载越容易均衡，但 ghost 占比越高、邻居越多、跨 rank 消息越多；盒子越大则相反。<code>max_grid_size</code> 调的就是它。</li>
+    <li><b>FillBoundary</b>：同一层里，把邻盒内部的边缘复制到自己的 ghost 里。邻居在同一 rank 是内存拷贝，不在同一 rank 就是一次 MPI 消息；域边界外的 ghost 由边界条件填充。</li>
+    <li><b>对 GPU 友好</b>：一个盒子是一段连续内存，可直接映射成一次 kernel launch，不必处理零碎的跨 rank 边界。</li>
+  </ul>
+  <pre class="code"><span class="c">// 应用代码面对的只是“一个盒子”，不关心它是第几层、邻居是谁</span>
+for (MFIter mfi(phi); mfi.isValid(); ++mfi) {
+    const Box& bx = mfi.validbox();           <span class="c">// 这个盒子不含 ghost 的范围</span>
+    Array4&lt;Real&gt; const&amp; a = phi.array(mfi);   <span class="c">// 指向这块连续内存</span>
+    amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k) {
+        <span class="c">/* 单格更新：CPU 线程或 GPU 线程都跑同一份代码 */</span>
+    });
+}</pre>
+</section>
+
+<section id="cycle">
+  <h2><span class="no">4</span>一个时间步里发生什么</h2>
+  <div class="sub">六个阶段分属两个循环：<b>regrid</b>（①–③）每隔 <code>regrid_int</code> 步才做一次；<b>推进</b>（④–⑥）每个时间步都做。下图先演示一个带 regrid 的步，再演示一个不带的步。你写的代码只有 ① 的判据和 ⑤ 的 kernel，其余都由框架接手。</div>
+  <div class="box">
+    <canvas id="cvPipe" width="1120" height="352" role="img" aria-label="标记、聚类、建层构成 regrid；填 ghost、推进、同步构成每步都做的推进循环"></canvas>
+    <div class="chips">
+      <span class="chip">当前阶段<b id="kStage">①</b></span>
+      <span class="chip">本步是否 regrid<b id="kPass">是</b></span>
+    </div>
+    <div class="event" id="ePipe"></div>
+  </div>
+  <ul>
+    <li><b>为什么不每步都 regrid</b>：聚类、建层、数据迁移都很贵。折中办法是标记时把格子向外多扩几圈（<code>n_error_buf</code>），让特征在下一次 regrid 前不会“跑出”细层。</li>
+    <li><b>标记永远基于当前解</b>：所以每次 regrid 后的盒子都可能不同——这正是 AMR 能“追着特征走”的原因。</li>
+  </ul>
+</section>
+
+<section id="regrid">
+  <h2><span class="no">5</span>标记 → 聚类 → 建层：散点怎么变成盒子</h2>
+  <div class="sub">最小的细分单元是矩形盒子，而不是单个格子。所以“哪里要细”先变成一个标记场，再由 <b>Berger–Rigoutsos</b> 算法压成尽量少、又尽量满的矩形。下图用一组固定的标记，逐步演示这个算法（目标效率 <code>grid_eff</code> = 70%）。</div>
+  <div class="box">
+    <canvas id="cvBR" width="1120" height="520" role="img" aria-label="Berger–Rigoutsos 聚类逐步演示：外包盒、签名、切分、接受"></canvas>
+    <div class="chips">
+      <span class="chip">标记格<b id="kBrTag">0</b></span>
+      <span class="chip">已接受盒子<b id="kBrBox">0</b></span>
+      <span class="chip">当前盒子效率<b id="kBrEff">–</b></span>
+      <span class="chip">递归深度<b id="kBrDepth">0</b></span>
+    </div>
+    <div class="event" id="eBR"></div>
+  </div>
+  <ul>
+    <li><b>效率 = 盒内被标记的格数 ÷ 盒内总格数</b>。盒子要覆盖所有标记，但每个盒子都会按整盒加密，所以“空”的格子就是浪费。</li>
+    <li><b>签名</b>：把盒子里每一列（每一行）的标记数加起来。签名为 0 的地方说明盒子在这里是“断开”的，可以直接切开；没有零就找签名“疏密变化最剧烈”的拐点；再不行就对半切。</li>
+    <li><b>proper nesting（正确嵌套）</b>：细层盒子必须落在粗层盒子内部，并且离粗层盒子边界至少 <code>n_proper</code> 个粗格。这样细层 ghost 总能从粗层的<em>内部</em>数据插值得到。</li>
+    <li><b>建层</b>：盒子确定后，按加密比 <code>ref_ratio</code> 加密即得到新一层；旧层的数据复制过来，新出现的区域从粗层插值。然后在新层上再重复一遍，得到更细的层。</li>
+  </ul>
+  <div class="tw">
+    <table>
+      <thead><tr><th>参数</th><th>含义</th><th>取大</th><th>取小</th></tr></thead>
+      <tbody>
+        <tr><td><code>grid_eff</code></td><td>聚类时盒内标记比例的下限</td><td>盒子更多更碎、更贴合，浪费少</td><td>盒子少而大，浪费细格子</td></tr>
+        <tr><td><code>max_grid_size</code></td><td>盒子每边的最大格数</td><td>ghost 占比低，但并行粒度粗、难均衡</td><td>易均衡，但 ghost 与消息开销高</td></tr>
+        <tr><td><code>blocking_factor</code></td><td>盒子边长与位置必须是它的整数倍</td><td>盒子更规整、可多层粗化，但加密区更“方”</td><td>更贴合，但规整性变差</td></tr>
+        <tr><td><code>n_error_buf</code></td><td>标记格向外扩的圈数</td><td>特征不易跑出细层，但加密区更大</td><td>加密区小，需要更频繁 regrid</td></tr>
+        <tr><td><code>n_proper</code></td><td>细层盒子与粗层盒子边界的最小间隔（粗格数）</td><td>嵌套更宽松，细层外围多一圈过渡</td><td>更省，但界面插值的模板可能不够</td></tr>
+        <tr><td><code>regrid_int</code></td><td>每隔多少步重新 regrid</td><td>开销小，但需要更大的 <code>n_error_buf</code></td><td>追踪紧，但 regrid 成本高</td></tr>
+        <tr><td><code>ref_ratio</code></td><td>相邻两层的加密倍数（常用 2 或 4）</td><td>层数少，但界面插值更剧烈</td><td>过渡平缓，但需要更多层</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="time">
+  <h2><span class="no">6</span>时间子循环：粗层先走，细层追上</h2>
+  <div class="sub">细格子更小，CFL 要求更小的步长。开子循环后，一个粗步里 L1 走 2 步、L2 走 4 步。动画按<b>真实的执行顺序</b>编号：先让粗层走满整个 Δt，再让细层分几步追上去。</div>
+  <div class="box">
+    <canvas id="cvTime" width="1120" height="350" role="img" aria-label="三层的时间推进顺序，方块中的数字是执行顺序，绿线是回流与平均下推"></canvas>
+    <div class="opts">
+      <div class="seg" id="segSub" role="group" aria-label="子循环"><span>子循环</span><button type="button" data-v="1" class="on" aria-pressed="true">开</button><button type="button" data-v="0" aria-pressed="false">关</button></div>
+    </div>
+    <div class="chips">
+      <span class="chip">L0 步数<b id="kS0">1</b></span>
+      <span class="chip">L1 步数<b id="kS1">2</b></span>
+      <span class="chip">L2 步数<b id="kS2">4</b></span>
+      <span class="chip">层级步数合计<b id="kSum">7</b></span>
+    </div>
+    <div class="event" id="eTime"></div>
+  </div>
+  <ul>
+    <li><b>为什么粗层必须先走</b>：细层的 ghost 要从粗层插值，而细层的子步落在 t 与 t+Δt 之间，所以需要粗层<em>两端时刻</em>的数据做时间插值。</li>
+    <li><b>每次细层追完就同步一次</b>：把界面通量差回流给粗层，再把细层的平均值覆盖到下面的粗格上。</li>
+    <li><b>关掉子循环</b>：所有层共用最细层的 Δt 同步推进。实现更简单、不需要时间插值，但粗层白白多走了步。细层覆盖区域占比大时差别不大，占比小时子循环更划算。</li>
+    <li><b>代价是同步</b>：粗层要等最细层走完，负载最重的 rank 决定整步时间（见第 8 节）。</li>
+  </ul>
+</section>
+
+<section id="interface">
+  <h2><span class="no">7</span>粗细界面：ghost 填充与回流</h2>
+  <div class="sub">这是块结构 AMR 里唯一真正麻烦的地方：细层要算差分就需要界外数据；而界面两侧各自算出的通量天然不相等，不处理就会让质量、能量随层数漂移。</div>
+  <div class="box">
+    <canvas id="cvFlux" width="1120" height="420" role="img" aria-label="细层边界的 ghost 填充、界面两侧通量不一致、FluxRegister 记账、回流与平均下推"></canvas>
+    <div class="chips">
+      <span class="chip">ghost 层<b id="kGhost">2</b></span>
+      <span class="chip">寄存器 Δ<b id="kReg">0.000</b></span>
+      <span class="chip">状态<b id="kState">缺数据</b></span>
+    </div>
+    <div class="event" id="eFlux"></div>
+  </div>
+  <ul>
+    <li><b>ghost 填充（FillPatch）</b>：细层边界外的格子由粗层数据插值而来，空间上插值，时间上也要插值（见第 6 节）。</li>
+    <li><b>通量不守恒</b>：同一个界面，粗层按“1 个大面”算一个通量，细层按“2 个小面 × 若干子步”累加另一个通量，离散误差让两者对不上。</li>
+    <li><b>回流（reflux）</b>：<code>FluxRegister</code> 只存界面这一圈：粗层记一笔，细层记一笔，差值 Δ 在同步时加回界面外侧、没被细层盖住的那一圈粗格。这就是 AMR 守恒的全部秘密。</li>
+    <li><b>平均下推（average down）</b>：细层覆盖的区域，用细格的平均值覆盖下面的粗格，让两层在重叠处一致。</li>
+  </ul>
+</section>
+
+<section id="balance">
+  <h2><span class="no">8</span>并行：盒子交给谁</h2>
+  <div class="sub"><code>BoxArray</code> 说“这一层被切成哪些盒子”，<code>DistributionMapping</code> 说“每个盒子归哪个 rank”。细层盒子每个粗步要走更多子步，同样大小的盒子成本更高——下面的工作量 = 面积 × 层级系数（L1 ×2）。</div>
+  <div class="box">
+    <canvas id="cvBal" width="1120" height="440" role="img" aria-label="10 个盒子按不同策略分配给 4 个 rank，右侧柱状图显示每个 rank 的负载"></canvas>
+    <div class="opts">
+      <div class="seg" id="segBal" role="group" aria-label="分配策略"><span>目标策略</span><button type="button" data-v="rr" aria-pressed="false">RoundRobin</button><button type="button" data-v="ks" class="on" aria-pressed="true">KnapSack</button><button type="button" data-v="sfc" aria-pressed="false">SFC</button></div>
+    </div>
+    <div class="chips">
+      <span class="chip">最大 / 平均<b id="kGImb">1.00</b></span>
+      <span class="chip">最重 rank<b id="kGMax">0</b></span>
+      <span class="chip">平均<b id="kGAvg">0</b></span>
+    </div>
+    <div class="event" id="eBal"></div>
+  </div>
+  <ul>
+    <li><b>RoundRobin</b>：按盒子顺序轮流发牌，最简单，但不看成本，容易失衡。</li>
+    <li><b>KnapSack</b>：按成本从大到小，每次给当前最轻的 rank，负载最均衡，但相邻盒子可能被分散到不同 rank，通信变多。</li>
+    <li><b>SFC（空间填充曲线）</b>：沿曲线把盒子排成一串再按成本切段，同一 rank 的盒子在空间上聚拢，通信少，均衡度略逊。</li>
+    <li><b>重新分配只能整盒搬</b>；regrid 后盒子变了，映射也要重算，数据随之迁移。盒子越碎越容易均衡，但 ghost 交换越贵（回看第 3 节）。</li>
+  </ul>
+</section>
+
+<section id="compare">
+  <h2><span class="no">9</span>和你的体素场对照</h2>
+  <div class="sub">两者都在“按需加细”，但优化的目标正好相反：AMReX 用规则性换并行与带宽，DAG 用去重换内存。</div>
+  <div class="tw">
+    <table>
+      <thead><tr><th>维度</th><th>AMReX（块结构 patch）</th><th>八叉树 / HashDAG</th></tr></thead>
+      <tbody>
+        <tr><td>细分单元</td><td>矩形盒子 Box，同层互不重叠，边长受 <code>max_grid_size</code> 约束</td><td>单个八叉节点或 32³ 砖，尺寸跟着层走</td></tr>
+        <tr><td>索引方式</td><td>层内规则 <code>(i,j,k)</code>，可直接 SIMD / 映射成 GPU block</td><td>无全局索引，靠哈希或 DAG 指针跳转</td></tr>
+        <tr><td>层间约束</td><td>proper nesting：细层盒子要嵌进粗层盒子内部并留有余量</td><td>2:1 邻域平衡：相邻节点层差 ≤ 1</td></tr>
+        <tr><td>层间一致性</td><td>FillPatch 插值 + FluxRegister 回流 + average_down，保证守恒</td><td>只需几何 / 渲染意义上的 LOD 过渡，没有守恒簿记</td></tr>
+        <tr><td>时间推进</td><td>分级子循环 + 回流；或所有层同步推进</td><td>通常单步同步，只在 LOD 变化时重建</td></tr>
+        <tr><td>并行单位</td><td>BoxArray → DistributionMapping，盒子到 rank</td><td>砖 / 节点到任务队列，粒度天然更碎</td></tr>
+        <tr><td>内存策略</td><td>稠密数组，重复内容照样存；用带宽换简单</td><td>节点去重（SVDAG / SSVDAG），用哈希换内存</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout">
+    <strong>能照搬的是判据，不能照搬的是布局。</strong>标记、聚类、嵌套约束、regrid 周期这几件事是纯几何逻辑，和“数据存在哪”无关——你的 refinement mask 生成器和 2:1 平衡，与这里是同一件事的两种写法。但把 MultiFab 那套稠密数组搬到体素场上会立刻输掉内存，反过来把 DAG 去重塞进 AMReX 又会毁掉它的规则性。分界线在数据布局，不在算法。
+  </div>
+</section>
+
+<div class="foot">
+  出处：W. Zhang, A. Almgren, V. Beckner, J. Bell, et al., “AMReX: a framework for block-structured adaptive mesh refinement”, <em>Journal of Open Source Software</em> 4(37):1370, 2019，
+  DOI <a href="https://doi.org/10.21105/joss.01370" target="_blank" rel="noopener noreferrer">10.21105/joss.01370</a>；多物理场扩展见 <em>IJHPCA</em> 35(6):508–526, 2021，DOI <a href="https://doi.org/10.1177/10943420211022811" target="_blank" rel="noopener noreferrer">10.1177/10943420211022811</a>。
+  代码 BSD-3，仓库 <a href="https://github.com/AMReX-Codes/amrex" target="_blank" rel="noopener noreferrer">github.com/AMReX-Codes/amrex</a>，文档 <a href="https://amrex-codes.github.io/amrex/docs_html/" target="_blank" rel="noopener noreferrer">amrex-codes.github.io/amrex</a>；前身为 BoxLib，应用包括 Nyx、CASTRO、Pele、IAMR、WarpX 等。
+  聚类算法见 M. Berger &amp; I. Rigoutsos, “An algorithm for point clustering and grid generation”, <em>IEEE Trans. Systems, Man, and Cybernetics</em> 21(5), 1991。
+  本页所有动画为原理示意（数值与形状均为演示用），不是 AMReX 的实际网格输出；参数名对应 AMReX 的 <code>amr.*</code> 输入项，实际默认值以所用版本文档为准。
+  <br>阅读提示：每个动画下方可暂停、拖动进度；URL 末尾加 <code>#t=秒数</code> 可把所有动画定格在同一时刻。
+</div>
+
+</main>
+
+<noscript><p style="padding:0 32px;color:#ffb74d">动画需要启用 JavaScript。</p></noscript>
+
+<script>
+(function(){
+  "use strict";
+
+  /* ============================================================ 公共 */
+  var C={bg:'#0b1016',line:'#2e3d4c',text:'#e8eef4',muted:'#9fb2c2',dim:'#6f8496',
+         accent:'#4fc3f7',warn:'#ffb74d',grid:'#7cc4ff',dag:'#b78cff',ok:'#7ddc9a',bad:'#ff7b7b',teal:'#68d6c0'};
+  var FONT="'Microsoft YaHei','PingFang SC','Noto Sans SC',sans-serif";
+  var MONO="Consolas,'SFMono-Regular',Menlo,monospace";
+  var DPR=Math.min(2,window.devicePixelRatio||1);
+  var REDUCED=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  var RC=['#7cc4ff','#b78cff','#ffb74d','#7ddc9a'];
+  var RCRGB=['124,196,255','183,140,255','255,183,77','125,220,154'];
+
+  function $(id){ return document.getElementById(id); }
+  function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+  function lerp(a,b,t){ return a+(b-a)*t; }
+  function smooth(e0,e1,x){ var t=clamp((x-e0)/(e1-e0),0,1); return t*t*(3-2*t); }
+  function setText(id,s){ var el=$(id); s=String(s); if(el&&el.textContent!==s) el.textContent=s; }
+  function fmt(n){ return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g,','); }
+  function rr(ctx,x,y,w,h,r){
+    r=Math.min(r,w/2,h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+    ctx.lineTo(x+w,y+h-r); ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+    ctx.lineTo(x+r,y+h); ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+    ctx.lineTo(x,y+r); ctx.quadraticCurveTo(x,y,x+r,y); ctx.closePath();
+  }
+  function txt(ctx,s,x,y,size,color,align,weight,mono){
+    ctx.font=(weight||400)+' '+size+'px '+(mono?MONO:FONT);
+    ctx.fillStyle=color; ctx.textAlign=align||'left'; ctx.fillText(s,x,y); ctx.textAlign='left';
+  }
+  function arrow(ctx,x1,y1,x2,y2,color,w,dash,head){
+    var L=head||6, a=Math.atan2(y2-y1,x2-x1);
+    ctx.save();
+    if(dash) ctx.setLineDash(dash);
+    ctx.strokeStyle=color; ctx.lineWidth=w||1.4;
+    ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2-L*0.6*Math.cos(a),y2-L*0.6*Math.sin(a)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(x2,y2);
+    ctx.lineTo(x2-L*Math.cos(a-0.45),y2-L*Math.sin(a-0.45));
+    ctx.lineTo(x2-L*Math.cos(a+0.45),y2-L*Math.sin(a+0.45));
+    ctx.closePath(); ctx.fillStyle=color; ctx.fill(); ctx.restore();
+  }
+  function polyArrow(ctx,pts,color,w,dash){
+    var n=pts.length, i;
+    ctx.save();
+    if(dash) ctx.setLineDash(dash);
+    ctx.strokeStyle=color; ctx.lineWidth=w||1.4;
+    ctx.beginPath(); ctx.moveTo(pts[0][0],pts[0][1]);
+    for(i=1;i<n-1;i++) ctx.lineTo(pts[i][0],pts[i][1]);
+    var p=pts[n-2], q=pts[n-1], a=Math.atan2(q[1]-p[1],q[0]-p[0]);
+    ctx.lineTo(q[0]-4*Math.cos(a),q[1]-4*Math.sin(a)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(q[0],q[1]);
+    ctx.lineTo(q[0]-7*Math.cos(a-0.45),q[1]-7*Math.sin(a-0.45));
+    ctx.lineTo(q[0]-7*Math.cos(a+0.45),q[1]-7*Math.sin(a+0.45));
+    ctx.closePath(); ctx.fillStyle=color; ctx.fill(); ctx.restore();
+  }
+  function pill(ctx,x,y,label,color,size,align){
+    size=size||12;
+    ctx.save(); ctx.font='600 '+size+'px '+FONT;
+    var w=ctx.measureText(label).width+14, h=size+8;
+    if(align==='center') x-=w/2;
+    rr(ctx,x,y,w,h,h/2); ctx.fillStyle='rgba(11,16,22,.9)'; ctx.fill();
+    ctx.strokeStyle=color; ctx.lineWidth=1; ctx.stroke();
+    ctx.restore();
+    txt(ctx,label,x+7,y+size+1,size,color,'left',600);
+    return w;
+  }
+  function mixHex(a,b,t){
+    function h(s){ return [parseInt(s.slice(1,3),16),parseInt(s.slice(3,5),16),parseInt(s.slice(5,7),16)]; }
+    var A=h(a),B=h(b);
+    return 'rgb('+Math.round(lerp(A[0],B[0],t))+','+Math.round(lerp(A[1],B[1],t))+','+Math.round(lerp(A[2],B[2],t))+')';
+  }
+  function seg(id,cb){
+    var el=$(id); if(!el) return;
+    var btns=el.querySelectorAll('button');
+    Array.prototype.forEach.call(btns,function(b){
+      b.addEventListener('click',function(){
+        Array.prototype.forEach.call(btns,function(o){
+          o.classList.toggle('on',o===b); o.setAttribute('aria-pressed',o===b?'true':'false');
+        });
+        cb(b.getAttribute('data-v'));
+      });
+    });
+  }
+
+  /* ---- 场景注册：每个场景有自己的时钟、暂停与进度条 */
+  var scenes=[];
+  function syncCtl(s){
+    s.btn.textContent=s.paused?'▶ 播放':'⏸ 暂停';
+    s.btn.setAttribute('aria-pressed',s.paused?'true':'false');
+  }
+  function buildCtl(s){
+    var ctl=document.createElement('div'); ctl.className='ctl';
+    var btn=document.createElement('button'); btn.type='button';
+    var rng=document.createElement('input'); rng.type='range'; rng.min='0'; rng.max=String(Math.round(s.period*100)); rng.value='0';
+    rng.setAttribute('aria-label','动画进度');
+    var lab=document.createElement('span'); lab.className='tl';
+    ctl.appendChild(btn); ctl.appendChild(rng); ctl.appendChild(lab);
+    s.cv.parentNode.insertBefore(ctl,s.cv.nextSibling);
+    s.btn=btn; s.rng=rng; s.lab=lab;
+    btn.addEventListener('click',function(){ s.paused=!s.paused; syncCtl(s); });
+    rng.addEventListener('input',function(){
+      s.paused=true; s.t=clamp(rng.value/100,0,s.period-0.001); s.dirty=true; syncCtl(s);
+    });
+    syncCtl(s);
+  }
+  function reg(id,w,h,period,render,rest){
+    var cv=$(id); if(!cv) return null;
+    cv.width=Math.round(w*DPR); cv.height=Math.round(h*DPR);
+    var s={id:id,cv:cv,ctx:cv.getContext('2d'),w:w,h:h,period:period,render:render,
+           t:0,paused:false,visible:true,dirty:true,rest:rest==null?period*0.6:rest};
+    buildCtl(s);
+    if(REDUCED){ s.paused=true; s.t=s.rest; syncCtl(s); }
+    scenes.push(s);
+    return s;
+  }
+  function draw(s){
+    var ctx=s.ctx;
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    ctx.clearRect(0,0,s.w,s.h);
+    ctx.fillStyle=C.bg; ctx.fillRect(0,0,s.w,s.h);
+    s.render(ctx,s.t,s);
+    s.dirty=false;
+    var v=String(Math.round(s.t*100));
+    if(s.rng.value!==v) s.rng.value=v;
+    var l=s.t.toFixed(1)+' / '+s.period.toFixed(1)+' s';
+    if(s.lab.textContent!==l) s.lab.textContent=l;
+  }
+
+  /* ============================================================ Berger–Rigoutsos */
+  function brBoxes(isTag,region,eff,rec){
+    var out=[];
+    function tight(b){
+      var c0=1e9,c1=-1,r0=1e9,r1=-1,n=0,r,c;
+      for(r=b.r0;r<=b.r1;r++) for(c=b.c0;c<=b.c1;c++) if(isTag(c,r)){
+        n++; if(c<c0)c0=c; if(c>c1)c1=c; if(r<r0)r0=r; if(r>r1)r1=r;
+      }
+      return n?{c0:c0,c1:c1,r0:r0,r1:r1,n:n}:null;
+    }
+    function sigs(tb){
+      var w=tb.c1-tb.c0+1,h=tb.r1-tb.r0+1,sx=[],sy=[],i,r,c;
+      for(i=0;i<w;i++) sx.push(0);
+      for(i=0;i<h;i++) sy.push(0);
+      for(r=tb.r0;r<=tb.r1;r++) for(c=tb.c0;c<=tb.c1;c++) if(isTag(c,r)){ sx[c-tb.c0]++; sy[r-tb.r0]++; }
+      return {sx:sx,sy:sy,w:w,h:h};
+    }
+    function bestHole(s,n){
+      var best=-1,bd=1e9,i,d;
+      for(i=1;i<n-1;i++) if(s[i]===0){ d=Math.abs(i-(n-1)/2)/n; if(d<bd){bd=d;best=i;} }
+      return {i:best,d:bd};
+    }
+    function bestInfl(s,n){
+      if(n<4) return {i:-1,k:0};
+      var d2=[],i,k,best=-1,bk=0;
+      for(i=0;i<n;i++) d2.push(0);
+      for(i=1;i<n-1;i++) d2[i]=s[i-1]-2*s[i]+s[i+1];
+      for(i=1;i<n-2;i++) if(d2[i]*d2[i+1]<0){ k=Math.abs(d2[i+1]-d2[i]); if(k>bk){bk=k;best=i;} }
+      return {i:best,k:bk};
+    }
+    function go(b,depth){
+      var tb=tight(b); if(!tb) return;
+      var w=tb.c1-tb.c0+1,h=tb.r1-tb.r0+1,e=tb.n/(w*h);
+      if(rec) rec.push({t:'bbox',region:b,box:tb,eff:e,depth:depth});
+      if(e>=eff||(w<2&&h<2)){
+        out.push(tb);
+        if(rec) rec.push({t:'accept',box:tb,eff:e,depth:depth});
+        return;
+      }
+      var s=sigs(tb), hx=bestHole(s.sx,s.w), hy=bestHole(s.sy,s.h), cut;
+      if(hx.i>=0||hy.i>=0){
+        cut=(hy.i<0||(hx.i>=0&&hx.d<=hy.d))?{axis:'x',kind:'hole',i:hx.i}:{axis:'y',kind:'hole',i:hy.i};
+      } else {
+        var ix=bestInfl(s.sx,s.w), iy=bestInfl(s.sy,s.h);
+        if(ix.i>=0||iy.i>=0) cut=(iy.i<0||(ix.i>=0&&ix.k>=iy.k))?{axis:'x',kind:'infl',i:ix.i}:{axis:'y',kind:'infl',i:iy.i};
+        else cut=(s.w>=s.h)?{axis:'x',kind:'bisect',i:Math.floor(s.w/2)-1}:{axis:'y',kind:'bisect',i:Math.floor(s.h/2)-1};
+      }
+      var hole=cut.kind==='hole', left, right;
+      if(cut.axis==='x'){
+        left={c0:tb.c0,c1:tb.c0+(hole?cut.i-1:cut.i),r0:tb.r0,r1:tb.r1};
+        right={c0:tb.c0+cut.i+1,c1:tb.c1,r0:tb.r0,r1:tb.r1};
+      } else {
+        left={c0:tb.c0,c1:tb.c1,r0:tb.r0,r1:tb.r0+(hole?cut.i-1:cut.i)};
+        right={c0:tb.c0,c1:tb.c1,r0:tb.r0+cut.i+1,r1:tb.r1};
+      }
+      if(rec) rec.push({t:'split',box:tb,eff:e,depth:depth,axis:cut.axis,kind:cut.kind,i:cut.i,sx:s.sx,sy:s.sy});
+      go(left,depth+1); go(right,depth+1);
+    }
+    go(region,0);
+    return out;
+  }
+  function chop(b,m,out){
+    var w=b.c1-b.c0+1,h=b.r1-b.r0+1,mid;
+    if(w>m){ mid=b.c0+(w>>1)-1;
+      chop({c0:b.c0,c1:mid,r0:b.r0,r1:b.r1},m,out); chop({c0:mid+1,c1:b.c1,r0:b.r0,r1:b.r1},m,out); return; }
+    if(h>m){ mid=b.r0+(h>>1)-1;
+      chop({c0:b.c0,c1:b.c1,r0:b.r0,r1:mid},m,out); chop({c0:b.c0,c1:b.c1,r0:mid+1,r1:b.r1},m,out); return; }
+    out.push(b);
+  }
+  function cluster(isTag,region,eff,maxg){
+    var out=[]; brBoxes(isTag,region,eff,null).forEach(function(b){ chop(b,maxg,out); }); return out;
+  }
+  function area(b){ return (b.c1-b.c0+1)*(b.r1-b.r0+1); }
+
+  /* ============================================================ ① 为什么要 AMR（实时聚类） */
+  var PA={W:48,H:28,CS:10.5,ox1:28,ox2:588,oy:88,eff:0.70,buf:1,maxg:12,P:24};
+  function featA(t){
+    var w=2*Math.PI/PA.P;
+    return {cx:24+7*Math.sin(w*t),cy:14+2.5*Math.cos(2*w*t),R:5.5+4*(0.5+0.5*Math.sin(2*w*t+0.6)),
+            bx:24+16*Math.cos(w*t+1.2),by:14+7.5*Math.sin(w*t+1.2),br:1.7};
+  }
+  function tagsA(f,buf){
+    var W=PA.W,H=PA.H,t1=new Uint8Array(W*H),t2=new Uint8Array(W*H),b1=1.2+buf,b2=0.7+0.5*buf,r,c;
+    for(r=0;r<H;r++) for(c=0;c<W;c++){
+      var x=c+0.5,y=r+0.5,d=Math.sqrt((x-f.cx)*(x-f.cx)+(y-f.cy)*(y-f.cy)),e=Math.abs(d-f.R);
+      var db=Math.sqrt((x-f.bx)*(x-f.bx)+(y-f.by)*(y-f.by));
+      if(e<=b1||db<=f.br+0.9+buf) t1[r*W+c]=1;
+      if(e<=b2||db<=f.br+0.2+0.5*buf) t2[r*W+c]=1;
+    }
+    return [t1,t2];
+  }
+  function drawFeature(ctx,ox,oy,f){
+    var CS=PA.CS;
+    ctx.save();
+    ctx.beginPath(); ctx.rect(ox,oy,PA.W*CS,PA.H*CS); ctx.clip();
+    ctx.strokeStyle='rgba(255,123,123,.95)'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(ox+f.cx*CS,oy+f.cy*CS,f.R*CS,0,Math.PI*2); ctx.stroke();
+    ctx.fillStyle='rgba(255,123,123,.35)';
+    ctx.beginPath(); ctx.arc(ox+f.bx*CS,oy+f.by*CS,f.br*CS,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.restore();
+  }
+  var sA=reg('cvProblem',1120,516,PA.P,function(ctx,t){
+    var W=PA.W,H=PA.H,CS=PA.CS,oy=PA.oy,f=featA(t),tg=tagsA(f,PA.buf),r,c,i;
+    function is1(c_,r_){ return tg[0][r_*W+c_]===1; }
+    function is2(c_,r_){ return tg[1][r_*W+c_]===1; }
+    var dom={c0:0,c1:W-1,r0:0,r1:H-1};
+    var L1=cluster(is1,dom,PA.eff,PA.maxg), L2=[];
+    L1.forEach(function(b){ cluster(is2,b,PA.eff,PA.maxg).forEach(function(q){ L2.push(q); }); });
+    var a1=0,a2=0,nTag=0,tagIn=0;
+    L1.forEach(function(b){ a1+=area(b); });
+    L2.forEach(function(b){ a2+=area(b); });
+    for(i=0;i<W*H;i++) nTag+=tg[0][i];
+    nTag=nTag|0;
+
+    txt(ctx,'红色 = 会移动的特征（激波面 + 一个小涡）。特征一走，盒子就要重新划',28,30,13.5,C.muted);
+    txt(ctx,'均匀细网格：全域都用最细分辨率',PA.ox1,oy-12,13,C.muted);
+    txt(ctx,'AMR：只在特征附近逐层加密',PA.ox2,oy-12,13,C.text,'left',600);
+
+    // 左：均匀细网格
+    var ox=PA.ox1;
+    ctx.fillStyle='#101720'; ctx.fillRect(ox,oy,W*CS,H*CS);
+    ctx.lineWidth=1; ctx.strokeStyle='rgba(124,196,255,.13)'; ctx.beginPath();
+    for(i=0;i<=W*4;i++){ if(i%4===0) continue; ctx.moveTo(ox+i*CS/4+.5,oy); ctx.lineTo(ox+i*CS/4+.5,oy+H*CS); }
+    for(i=0;i<=H*4;i++){ if(i%4===0) continue; ctx.moveTo(ox,oy+i*CS/4+.5); ctx.lineTo(ox+W*CS,oy+i*CS/4+.5); }
+    ctx.stroke();
+    ctx.strokeStyle='rgba(124,196,255,.28)'; ctx.beginPath();
+    for(i=0;i<=W;i++){ ctx.moveTo(ox+i*CS+.5,oy); ctx.lineTo(ox+i*CS+.5,oy+H*CS); }
+    for(i=0;i<=H;i++){ ctx.moveTo(ox,oy+i*CS+.5); ctx.lineTo(ox+W*CS,oy+i*CS+.5); }
+    ctx.stroke();
+    drawFeature(ctx,ox,oy,f);
+
+    // 右：AMR
+    ox=PA.ox2;
+    ctx.fillStyle='#101720'; ctx.fillRect(ox,oy,W*CS,H*CS);
+    for(r=0;r<H;r++) for(c=0;c<W;c++) if(tg[0][r*W+c]){
+      ctx.fillStyle='rgba(255,123,123,.22)'; ctx.fillRect(ox+c*CS,oy+r*CS,CS,CS);
+    }
+    ctx.strokeStyle='rgba(46,61,76,.9)'; ctx.lineWidth=1; ctx.beginPath();
+    for(i=0;i<=W;i++){ ctx.moveTo(ox+i*CS+.5,oy); ctx.lineTo(ox+i*CS+.5,oy+H*CS); }
+    for(i=0;i<=H;i++){ ctx.moveTo(ox,oy+i*CS+.5); ctx.lineTo(ox+W*CS,oy+i*CS+.5); }
+    ctx.stroke();
+    L1.forEach(function(b){
+      var x=ox+b.c0*CS,y=oy+b.r0*CS,w=(b.c1-b.c0+1)*CS,h=(b.r1-b.r0+1)*CS,k;
+      ctx.fillStyle='rgba(124,196,255,.08)'; ctx.fillRect(x,y,w,h);
+      ctx.strokeStyle='rgba(124,196,255,.30)'; ctx.lineWidth=1; ctx.beginPath();
+      for(k=0.5;k<(b.c1-b.c0+1);k+=1){ ctx.moveTo(x+k*CS,y); ctx.lineTo(x+k*CS,y+h); }
+      for(k=0.5;k<(b.r1-b.r0+1);k+=1){ ctx.moveTo(x,y+k*CS); ctx.lineTo(x+w,y+k*CS); }
+      ctx.stroke();
+      ctx.strokeStyle='rgba(124,196,255,.95)'; ctx.lineWidth=1.6; ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+    });
+    L2.forEach(function(b){
+      var x=ox+b.c0*CS,y=oy+b.r0*CS,w=(b.c1-b.c0+1)*CS,h=(b.r1-b.r0+1)*CS,k;
+      ctx.fillStyle='rgba(255,183,77,.12)'; ctx.fillRect(x,y,w,h);
+      ctx.strokeStyle='rgba(255,183,77,.30)'; ctx.lineWidth=1; ctx.beginPath();
+      for(k=0.25;k<(b.c1-b.c0+1);k+=0.25){ ctx.moveTo(x+k*CS,y); ctx.lineTo(x+k*CS,y+h); }
+      for(k=0.25;k<(b.r1-b.r0+1);k+=0.25){ ctx.moveTo(x,y+k*CS); ctx.lineTo(x+w,y+k*CS); }
+      ctx.stroke();
+      ctx.strokeStyle='rgba(255,183,77,.98)'; ctx.lineWidth=1.8; ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+    });
+    drawFeature(ctx,ox,oy,f);
+    // 图例
+    var ly=oy+H*CS+18;
+    ctx.fillStyle='rgba(255,123,123,.5)'; ctx.fillRect(PA.ox2,ly-9,10,10); txt(ctx,'标记格',PA.ox2+16,ly,12,C.muted);
+    ctx.strokeStyle=RC[0]; ctx.lineWidth=1.6; ctx.strokeRect(PA.ox2+90,ly-9,10,10); txt(ctx,'L1 盒子（×2）',PA.ox2+106,ly,12,C.muted);
+    ctx.strokeStyle=C.warn; ctx.strokeRect(PA.ox2+216,ly-9,10,10); txt(ctx,'L2 盒子（×4）',PA.ox2+232,ly,12,C.muted);
+
+    // 计算量对比：每个粗步的单元更新数（子循环：L1×2，L2×4）
+    var base=W*H, uniCells=base*16, uniUpd=uniCells*4;
+    var amrCells=base+4*a1+16*a2, amrUpd=base+8*a1+64*a2;
+    var by=oy+H*CS+46, bx=210, bw=700;
+    txt(ctx,'每个粗步的单元更新数',28,by,13,C.muted);
+    [['均匀细网格',uniUpd,C.dim],['AMR',amrUpd,C.accent]].forEach(function(row,k){
+      var yy=by+14+k*28, ww=Math.max(3,bw*row[1]/uniUpd);
+      txt(ctx,row[0],bx-12,yy+14,13,C.text,'right');
+      ctx.fillStyle='rgba(46,61,76,.45)'; ctx.fillRect(bx,yy,bw,20);
+      ctx.fillStyle=row[2]; ctx.globalAlpha=0.85; ctx.fillRect(bx,yy,ww,20); ctx.globalAlpha=1;
+      txt(ctx,fmt(row[1]),bx+ww+10,yy+15,13,C.text,'left',600);
+    });
+    var effL1=a1?nTag/a1:0;
+    setText('kTag',nTag); setText('kB1',L1.length); setText('kB2',L2.length);
+    setText('kUni',fmt(uniCells)+' 格'); setText('kAmr',fmt(amrCells)+' 格');
+    setText('kGain',(uniUpd/amrUpd).toFixed(1)+'×');
+    setText('eProblem','L1 盒子覆盖 '+fmt(a1)+' 个粗格，其中 '+Math.round(effL1*100)+'% 被标记（grid_eff='+PA.eff.toFixed(2)+'）。特征每走几步，这套盒子就要重划一次；n_error_buf 越大，越不容易被特征甩出细层。');
+  },6);
+  (function(){
+    function bind(id,vid,fn,f){
+      var el=$(id); if(!el) return;
+      function upd(){ var v=+el.value; fn(v); setText(vid,f(v)); if(sA) sA.dirty=true; }
+      el.addEventListener('input',upd); upd();
+    }
+    bind('rEff','vEff',function(v){ PA.eff=v/100; },function(v){ return (v/100).toFixed(2); });
+    bind('rBuf','vBuf',function(v){ PA.buf=v; },function(v){ return String(v); });
+  })();
+
+  /* ============================================================ ② 盒子、rank 与 ghost */
+  var PB={n:8,g:1};
+  var sB=reg('cvMulti',1120,390,8,function(ctx,t){
+    var n=PB.n,g=PB.g,nx=32/n,ny=16/n,nb=nx*ny,CS=17,ox=40,oy=70,bx,by,i;
+    var rank=[];
+    for(by=0;by<ny;by++) for(bx=0;bx<nx;bx++){
+      var order=by*nx+(by%2?nx-1-bx:bx);
+      rank[by*nx+bx]=Math.min(3,Math.floor(order*4/nb));
+    }
+    var boxA=smooth(0,1.1,t), gT=smooth(1.4,2.6,t);
+    var env=smooth(3,3.6,t)*(1-smooth(6.4,7.0,t)), pulse=0.6+0.4*Math.sin(t*6);
+
+    txt(ctx,'一层网格（32×16 个格子）被切成 '+nb+' 个盒子，分给 4 个 rank',ox,34,13.5,C.muted);
+    ctx.fillStyle='#101720'; ctx.fillRect(ox,oy,32*CS,16*CS);
+    ctx.strokeStyle='rgba(46,61,76,.6)'; ctx.lineWidth=1; ctx.beginPath();
+    for(i=0;i<=32;i++){ ctx.moveTo(ox+i*CS+.5,oy); ctx.lineTo(ox+i*CS+.5,oy+16*CS); }
+    for(i=0;i<=16;i++){ ctx.moveTo(ox,oy+i*CS+.5); ctx.lineTo(ox+32*CS,oy+i*CS+.5); }
+    ctx.stroke();
+
+    // 盒子填充 + ghost
+    for(by=0;by<ny;by++) for(bx=0;bx<nx;bx++){
+      var rk=rank[by*nx+bx], c0=bx*n, r0=by*n;
+      ctx.fillStyle='rgba('+RCRGB[rk]+','+(0.20*boxA).toFixed(3)+')';
+      ctx.fillRect(ox+c0*CS,oy+r0*CS,n*CS,n*CS);
+      if(gT>0.01){
+        var gx0=Math.max(0,c0-g),gy0=Math.max(0,r0-g),gx1=Math.min(32,c0+n+g),gy1=Math.min(16,r0+n+g);
+        ctx.fillStyle='rgba('+RCRGB[rk]+','+(0.10*gT).toFixed(3)+')';
+        ctx.fillRect(ox+gx0*CS,oy+gy0*CS,(gx1-gx0)*CS,(gy1-gy0)*CS);
+        if(nb<=32){
+          ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle='rgba('+RCRGB[rk]+','+(0.6*gT).toFixed(3)+')'; ctx.lineWidth=1;
+          ctx.strokeRect(ox+gx0*CS+.5,oy+gy0*CS+.5,(gx1-gx0)*CS-1,(gy1-gy0)*CS-1); ctx.restore();
+        }
+      }
+    }
+    for(by=0;by<ny;by++) for(bx=0;bx<nx;bx++){
+      ctx.strokeStyle='rgba('+RCRGB[rank[by*nx+bx]]+','+(0.95*boxA).toFixed(3)+')'; ctx.lineWidth=1.6;
+      ctx.strokeRect(ox+bx*n*CS+.8,oy+by*n*CS+.8,n*CS-1.6,n*CS-1.6);
+    }
+    // 邻接统计与 FillBoundary 动画
+    var cross=0,total=0,hot=n*CS;
+    function edge(ex,ey,vertical,ra,rb){
+      var c=ra!==rb, col=c?C.warn:'#8fb3cf', L=Math.min(1.1*CS,hot*0.45), a=env*(0.35+0.65*pulse);
+      total++; if(c) cross++;
+      if(env<0.02) return;
+      ctx.save(); ctx.globalAlpha=a;
+      if(vertical){
+        arrow(ctx,ex-L,ey+hot*0.3,ex+L,ey+hot*0.3,col,1.6,null,5);
+        arrow(ctx,ex+L,ey+hot*0.7,ex-L,ey+hot*0.7,col,1.6,null,5);
+      } else {
+        arrow(ctx,ex+hot*0.3,ey-L,ex+hot*0.3,ey+L,col,1.6,null,5);
+        arrow(ctx,ex+hot*0.7,ey+L,ex+hot*0.7,ey-L,col,1.6,null,5);
+      }
+      ctx.restore();
+    }
+    for(by=0;by<ny;by++) for(bx=0;bx<nx;bx++){
+      if(bx+1<nx) edge(ox+(bx+1)*n*CS,oy+by*n*CS,true,rank[by*nx+bx],rank[by*nx+bx+1]);
+      if(by+1<ny) edge(ox+bx*n*CS,oy+(by+1)*n*CS,false,rank[by*nx+bx],rank[(by+1)*nx+bx]);
+    }
+    // 右侧图例
+    var lx=650;
+    txt(ctx,'图例',lx,80,13,C.text,'left',600);
+    for(i=0;i<4;i++){
+      ctx.fillStyle=RC[i]; ctx.globalAlpha=0.8; ctx.fillRect(lx+i*60,92,12,12); ctx.globalAlpha=1;
+      txt(ctx,'r'+i,lx+i*60+18,103,12,C.muted);
+    }
+    txt(ctx,'颜色 = 盒子归属的 rank',lx+250,103,12,C.dim);
+    arrow(ctx,lx,128,lx+34,128,C.warn,1.6,null,5); txt(ctx,'邻居在别的 rank：一次 MPI 消息',lx+44,132,12,C.muted);
+    arrow(ctx,lx,152,lx+34,152,'#8fb3cf',1.6,null,5); txt(ctx,'邻居在同一 rank：内存拷贝',lx+44,156,12,C.muted);
+    ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle=C.dag; ctx.lineWidth=1; ctx.strokeRect(lx+.5,166.5,34,12); ctx.restore();
+    txt(ctx,'ghost：邻盒内部数据的一份拷贝',lx+44,177,12,C.muted);
+    // 单盒放大
+    var N=n+2*g, cs=Math.min(20,170/N), ex=lx, ey=206, r,c;
+    txt(ctx,'一个盒子在内存里长这样',lx,ey-8,13,C.text,'left',600);
+    for(r=0;r<N;r++) for(c=0;c<N;c++){
+      var inside=(r>=g&&r<N-g&&c>=g&&c<N-g);
+      ctx.fillStyle=inside?'rgba(79,195,247,.35)':'rgba(183,140,255,.20)';
+      ctx.fillRect(ex+c*cs+.5,ey+r*cs+.5,cs-1,cs-1);
+    }
+    ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle=C.dag; ctx.lineWidth=1.2; ctx.strokeRect(ex,ey,N*cs,N*cs); ctx.restore();
+    ctx.strokeStyle=C.accent; ctx.lineWidth=1.6; ctx.strokeRect(ex+g*cs,ey+g*cs,n*cs,n*cs);
+    var cx2=ex+N*cs+26;
+    txt(ctx,'(n+2g)² = '+N*N+' 个值，连续存放',cx2,ey+18,13,C.text);
+    txt(ctx,'其中 n² = '+n*n+' 个属于自己',cx2,ey+40,12.5,C.accent);
+    txt(ctx,'其余 '+(N*N-n*n)+' 个是邻居数据的拷贝',cx2,ey+60,12.5,C.dag);
+    txt(ctx,'FillBoundary 每步把它们刷新一遍',cx2,ey+86,12.5,C.muted);
+
+    var pct=Math.round((N*N)/(n*n)*100-100);
+    setText('kNB',nb); setText('kIn',n*n); setText('kAll',N*N); setText('kGh','+'+pct+'%'); setText('kX',cross+' / '+total);
+    setText('eMulti', t<1.4?'先切盒子：每个盒子是一块连续内存。':(t<3?'给每个盒子外面加一圈 ghost。':(t<6.6?'FillBoundary：邻盒内部的边缘 → 自己的 ghost（橙色 = 要跨 rank 通信）。':'ghost 刷新完毕，盒子可以独立算一步。'))+(pct>150?' 盒子这么小，ghost 比内部还多，通信开销会盖过计算。':''));
+  },4.8);
+  seg('segN',function(v){ PB.n=+v; if(sB) sB.dirty=true; });
+  seg('segG',function(v){ PB.g=+v; if(sB) sB.dirty=true; });
+
+  /* ============================================================ ③ 一个时间步 */
+  var STG=[
+    {n:'① 标记',a:'扫每个格子，',b:'标出要加密的',api:'ErrorEst',user:1},
+    {n:'② 聚类',a:'把散点压成',b:'少而满的矩形盒子',api:'MakeNewGrids',user:0},
+    {n:'③ 建层',a:'按新盒子建/改层，',b:'迁移或插值数据',api:'RemakeLevel',user:0},
+    {n:'④ 填 ghost',a:'同层互拷边缘，',b:'粗细界面做插值',api:'FillPatch',user:0},
+    {n:'⑤ 推进',a:'每个盒子上跑',b:'你写的 kernel',api:'MFIter + ParallelFor',user:1},
+    {n:'⑥ 同步',a:'界面通量差回流，',b:'细层均值覆盖粗层',api:'FluxRegister',user:0}
+  ];
+  var STGMSG=[
+    '用户判据（例如“梯度超过阈值”）扫描当前解，产生一个标记场。框架不关心判据是什么。',
+    '把标记散点聚成矩形盒子（Berger–Rigoutsos），再按 max_grid_size 切分、按 blocking_factor 对齐。',
+    '按新的盒子集合建立或调整这一层；与旧层重叠的数据直接复制，新出现的区域从粗层插值。',
+    '每个盒子先把 ghost 填满：同层邻居互相拷贝，粗细界面外侧由粗层插值（空间 + 时间）。',
+    '这是唯一的物理代码：对每个盒子循环，在 CPU 线程或 GPU 上执行同一个 kernel，并交出界面通量。',
+    '细层追上粗层后：界面通量差回流到粗格，再用细层平均值覆盖其下的粗格。回到下一步。'
+  ];
+  var SEQ=[0,1,2,3,4,5,3,4,5], SD=1.7;
+  reg('cvPipe',1120,352,SEQ.length*SD,function(ctx,t){
+    var bw=140,gap=40,x0=40,y=88,bh=62,i;
+    var k=Math.floor(t/SD)%SEQ.length,u=(t-k*SD)/SD,act=SEQ[k],pass2=k>=6;
+    function xc(j){ return x0+j*(bw+gap)+bw/2; }
+    txt(ctx,pass2?'第 2 个时间步：没到 regrid 周期，直接从 ④ 开始':'第 1 个时间步：到了 regrid 周期，从 ① 开始',x0,30,14,C.text,'left',600);
+
+    // 括号：regrid
+    var tx0=x0, tx1=x0+2*(bw+gap)+bw;
+    ctx.save(); ctx.setLineDash([5,4]); ctx.lineWidth=1.4;
+    ctx.strokeStyle=pass2?'rgba(255,183,77,.25)':'rgba(255,183,77,.75)';
+    ctx.beginPath(); ctx.moveTo(tx0,76); ctx.lineTo(tx0,68); ctx.lineTo(tx1,68); ctx.lineTo(tx1,76); ctx.stroke(); ctx.restore();
+    txt(ctx,'regrid：每 regrid_int 个粗步才做一次',(tx0+tx1)/2,58,13,pass2?'rgba(255,183,77,.45)':C.warn,'center');
+
+    for(i=0;i<6;i++){
+      var x=x0+i*(bw+gap), on=(i===act), skipped=pass2&&i<3;
+      var visited=!skipped&&((!pass2&&i<act)||(pass2&&i>=3&&i<act));
+      ctx.save(); if(skipped) ctx.globalAlpha=0.35;
+      rr(ctx,x,y,bw,bh,10);
+      ctx.fillStyle=on?'rgba(79,195,247,.16)':'#131a22'; ctx.fill();
+      ctx.strokeStyle=on?C.accent:(visited?'rgba(124,196,255,.5)':C.line); ctx.lineWidth=on?1.9:1;
+      if(skipped) ctx.setLineDash([4,4]);
+      ctx.stroke(); ctx.setLineDash([]);
+      txt(ctx,STG[i].n,x+bw/2,y+28,15,on?C.text:(visited?'#c7d8e6':C.muted),'center',on?600:400);
+      txt(ctx,skipped?'本步跳过':'STEP '+(i+1),x+bw/2,y+48,11,on?'rgba(79,195,247,.95)':'#5a6c7c','center');
+      txt(ctx,STG[i].a,x+bw/2,y+bh+22,12.5,on?C.text:'#7f93a5','center');
+      txt(ctx,STG[i].b,x+bw/2,y+bh+39,12.5,on?C.text:'#7f93a5','center');
+      txt(ctx,STG[i].api,x+bw/2,y+bh+58,12,on?'rgba(79,195,247,.95)':'#56697a','center',400,true);
+      pill(ctx,x+bw/2,y+bh+68,STG[i].user?'你写':'框架',STG[i].user?C.warn:C.dim,12,'center');
+      ctx.restore();
+      if(i<5){
+        var ax1=x+bw+8, ax2=x+bw+gap-8, ay=y+bh/2;
+        var lit=!skipped&&(((!pass2)&&(i<act||(i===act&&u>0.6)))||(pass2&&i>=3&&(i<act||(i===act&&u>0.6))));
+        ctx.save(); if(pass2&&i<3) ctx.globalAlpha=0.35;
+        arrow(ctx,ax1,ay,ax2,ay,lit?'rgba(79,195,247,.85)':'rgba(46,61,76,.95)',lit?1.8:1.2,null,7);
+        ctx.restore();
+      }
+    }
+    // 底部括号：每步都做
+    var bx0=x0+3*(bw+gap), bx1=x0+5*(bw+gap)+bw;
+    ctx.save(); ctx.strokeStyle='rgba(79,195,247,.6)'; ctx.lineWidth=1.4;
+    ctx.beginPath(); ctx.moveTo(bx0,244); ctx.lineTo(bx0,252); ctx.lineTo(bx1,252); ctx.lineTo(bx1,244); ctx.stroke(); ctx.restore();
+    txt(ctx,'推进：每个时间步都做',(bx0+bx1)/2,272,13,C.accent,'center');
+    // 回环
+    var litA=(k===5&&u>0.55), litW=(k===8&&u>0.55);
+    polyArrow(ctx,[[xc(5),258],[xc(5),304],[xc(3),304],[xc(3),258]],litA?'rgba(79,195,247,.95)':'rgba(79,195,247,.3)',litA?2:1.3);
+    txt(ctx,'其余步：⑥ → ④',(xc(3)+xc(5))/2,298,12,litA?C.accent:'rgba(79,195,247,.5)','center');
+    polyArrow(ctx,[[xc(5)+40,258],[xc(5)+40,334],[xc(0),334],[xc(0),240]],litW?'rgba(255,183,77,.95)':'rgba(255,183,77,.3)',litW?2:1.3,[6,4]);
+    txt(ctx,'每 regrid_int 步：⑥ → ①',(xc(0)+xc(5))/2,328,12,litW?C.warn:'rgba(255,183,77,.55)','center');
+
+    setText('kStage',STG[act].n); setText('kPass',pass2?'否':'是');
+    setText('ePipe',STG[act].n+'：'+STGMSG[act]);
+  },3*SD+0.6);
+
+  /* ============================================================ ④ Berger–Rigoutsos 逐步演示 */
+  var BR={W:36,H:22,CS:17,GX:96,GY:96,EFF:0.70};
+  var brTag=new Uint8Array(BR.W*BR.H);
+  (function(){
+    var r,c;
+    // 一个厚 L 形（像一段折线型的锋面）+ 一个圆盘 + 一个小块
+    for(r=0;r<BR.H;r++) for(c=0;c<BR.W;c++){
+      var x=c+0.5,y=r+0.5;
+      var lShape=(x>=3&&x<=7&&y>=4&&y<=17)||(x>=3&&x<=14&&y>=13&&y<=17);
+      var disc=Math.sqrt((x-27)*(x-27)+(y-7)*(y-7))<=3.4;
+      var blob=Math.sqrt((x-29)*(x-29)+(y-16.5)*(y-16.5))<=2;
+      if(lShape||disc||blob) brTag[r*BR.W+c]=1;
+    }
+  })();
+  function isBR(c,r){ return brTag[r*BR.W+c]===1; }
+  var BR_EV=[]; brBoxes(isBR,{c0:0,c1:BR.W-1,r0:0,r1:BR.H-1},BR.EFF,BR_EV);
+  var brT=[],brAcc=0,brTagN=0;
+  BR_EV.forEach(function(e){ var d=e.t==='bbox'?1.2:(e.t==='split'?2.2:1.1); brT.push({s:brAcc,d:d}); brAcc+=d; });
+  (function(){ for(var i=0;i<brTag.length;i++) brTagN+=brTag[i]; })();
+  var BR_PRE=1.6,BR_FIN=4.2,BR_PERIOD=BR_PRE+brAcc+BR_FIN;
+  reg('cvBR',1120,520,BR_PERIOD,function(ctx,t){
+    var CS=BR.CS,GX=BR.GX,GY=BR.GY,i,r,c;
+    var tt=t-BR_PRE, idx=-1, u=0, fin=tt>=brAcc;
+    if(tt>=0&&!fin) for(i=0;i<BR_EV.length;i++) if(tt>=brT[i].s&&tt<brT[i].s+brT[i].d){ idx=i; u=(tt-brT[i].s)/brT[i].d; break; }
+    var accepted=[], cur=null;
+    for(i=0;i<BR_EV.length;i++){
+      if(fin||(idx>=0&&i<=idx)){
+        var e=BR_EV[i];
+        if(e.t==='bbox') cur=e; else if(e.t==='accept') accepted.push({e:e,i:i});
+      }
+    }
+    var ev=idx>=0?BR_EV[idx]:null;
+    function px(cc){ return GX+cc*CS; }
+    function py(rr_){ return GY+rr_*CS; }
+
+    txt(ctx,'标记场（红）→ 递归地切成盒子（grid_eff = '+Math.round(BR.EFF*100)+'%）',GX,30,13.5,C.muted);
+    // 网格
+    ctx.fillStyle='#101720'; ctx.fillRect(GX,GY,BR.W*CS,BR.H*CS);
+    ctx.strokeStyle='rgba(46,61,76,.7)'; ctx.lineWidth=1; ctx.beginPath();
+    for(i=0;i<=BR.W;i++){ ctx.moveTo(px(i)+.5,GY); ctx.lineTo(px(i)+.5,GY+BR.H*CS); }
+    for(i=0;i<=BR.H;i++){ ctx.moveTo(GX,py(i)+.5); ctx.lineTo(GX+BR.W*CS,py(i)+.5); }
+    ctx.stroke();
+    var ta=smooth(0.2,1.2,t);
+    for(r=0;r<BR.H;r++) for(c=0;c<BR.W;c++) if(brTag[r*BR.W+c]){
+      ctx.fillStyle='rgba(255,123,123,'+(0.5*ta).toFixed(3)+')'; ctx.fillRect(px(c)+1.5,py(r)+1.5,CS-3,CS-3);
+    }
+    // 已接受的盒子
+    var finF=smooth(0,1.4,tt-brAcc);
+    accepted.forEach(function(a){
+      var b=a.e.box,x=px(b.c0),y=py(b.r0),w=(b.c1-b.c0+1)*CS,h=(b.r1-b.r0+1)*CS;
+      var flash=(a.i===idx)?(0.5+0.5*Math.sin(u*Math.PI*4)):0;
+      ctx.fillStyle='rgba(124,196,255,'+(0.08+0.08*flash).toFixed(3)+')'; ctx.fillRect(x,y,w,h);
+      if(finF>0.01){
+        ctx.strokeStyle='rgba(124,196,255,'+(0.35*finF).toFixed(3)+')'; ctx.lineWidth=1; ctx.beginPath();
+        for(var k=0.5;k<(b.c1-b.c0+1);k+=1){ ctx.moveTo(x+k*CS,y); ctx.lineTo(x+k*CS,y+h); }
+        for(k=0.5;k<(b.r1-b.r0+1);k+=1){ ctx.moveTo(x,y+k*CS); ctx.lineTo(x+w,y+k*CS); }
+        ctx.stroke();
+      }
+      ctx.strokeStyle='rgba(124,196,255,.95)'; ctx.lineWidth=2+2*flash; ctx.strokeRect(x+.5,y+.5,w-1,h-1);
+      pill(ctx,x+4,y+4,Math.round(a.e.eff*100)+'%',C.grid,11);
+    });
+    // 当前外包盒
+    if(cur&&ev&&!fin){
+      var tb=cur.box, bx0=tb.c0,bx1=tb.c1,by0=tb.r0,by1=tb.r1;
+      if(ev.t==='bbox'){
+        var a=smooth(0,0.7,u), rg=cur.region;
+        bx0=lerp(rg.c0,tb.c0,a); bx1=lerp(rg.c1,tb.c1,a); by0=lerp(rg.r0,tb.r0,a); by1=lerp(rg.r1,tb.r1,a);
+      }
+      if(ev.t!=='accept'){
+        ctx.save(); ctx.setLineDash([6,4]); ctx.strokeStyle=C.warn; ctx.lineWidth=2;
+        ctx.strokeRect(px(bx0)+.5,py(by0)+.5,(bx1-bx0+1)*CS-1,(by1-by0+1)*CS-1); ctx.restore();
+      }
+    }
+    // 签名与切分
+    if(ev&&ev.t==='split'){
+      var tb2=ev.box, sg=smooth(0,0.35,u), maxX=1,maxY=1;
+      ev.sx.forEach(function(v){ if(v>maxX) maxX=v; }); ev.sy.forEach(function(v){ if(v>maxY) maxY=v; });
+      var onX=ev.axis==='x';
+      ev.sx.forEach(function(v,k){
+        var hh=36*v/maxX*sg, hi=(onX&&((ev.kind==='hole'&&k===ev.i)||(ev.kind!=='hole'&&(k===ev.i||k===ev.i+1))));
+        ctx.fillStyle=hi?C.ok:(onX?'rgba(159,178,194,.7)':'rgba(159,178,194,.3)');
+        ctx.fillRect(px(tb2.c0+k)+2,GY-8-hh,CS-4,hh);
+        if(ev.kind==='hole'&&onX&&k===ev.i) txt(ctx,'0',px(tb2.c0+k)+CS/2,GY-12,12,C.ok,'center',600);
+      });
+      ev.sy.forEach(function(v,k){
+        var ww=52*v/maxY*sg, hi=(!onX&&((ev.kind==='hole'&&k===ev.i)||(ev.kind!=='hole'&&(k===ev.i||k===ev.i+1))));
+        ctx.fillStyle=hi?C.ok:(!onX?'rgba(159,178,194,.7)':'rgba(159,178,194,.3)');
+        ctx.fillRect(GX-8-ww,py(tb2.r0+k)+2,ww,CS-4);
+        if(ev.kind==='hole'&&!onX&&k===ev.i) txt(ctx,'0',GX-14,py(tb2.r0+k)+CS-4,12,C.ok,'right',600);
+      });
+      txt(ctx,'列签名',GX+BR.W*CS+10,GY-12,12,C.dim); txt(ctx,'行签名',GX-8,GY+BR.H*CS+16,12,C.dim,'right');
+      var cu=smooth(0.45,0.85,u);
+      if(cu>0.01){
+        ctx.save(); ctx.strokeStyle=C.ok; ctx.lineWidth=2.4; ctx.setLineDash([7,4]);
+        ctx.beginPath();
+        if(onX){
+          var cx=px(tb2.c0)+(ev.kind==='hole'?ev.i+0.5:ev.i+1)*CS, y0=py(tb2.r0), y1=py(tb2.r1+1);
+          ctx.moveTo(cx,y0); ctx.lineTo(cx,lerp(y0,y1,cu));
+        } else {
+          var cy=py(tb2.r0)+(ev.kind==='hole'?ev.i+0.5:ev.i+1)*CS, x0=px(tb2.c0), x1=px(tb2.c1+1);
+          ctx.moveTo(x0,cy); ctx.lineTo(lerp(x0,x1,cu),cy);
+        }
+        ctx.stroke(); ctx.restore();
+      }
+    }
+    // 右侧说明
+    var RX=760, title='', lines=[], col=C.text, nowEff=null, depth=0;
+    if(tt<0){
+      title='标记：用户的判据选出要加密的格子'; col=C.bad;
+      lines=['红格 = 被标记的格子（例如“梯度超过阈值”）','AMReX 只收标记场，不关心判据怎么来的','共 '+brTagN+' 格'];
+    } else if(fin){
+      var totA=0,totN=0; accepted.forEach(function(a){ totA+=area(a.e.box); totN+=a.e.box.n; });
+      title='完成：'+accepted.length+' 个盒子 → 加密得到 L1'; col=C.ok;
+      lines=['盒子共覆盖 '+totA+' 格，其中 '+totN+' 格有标记（整体效率 '+Math.round(totN/totA*100)+'%）','每个盒子加密 2 倍，就是 L1 的一个 patch','再在 L1 上重复“标记→聚类”，得到 L2','注意：盒子之间互不重叠'];
+      nowEff=totN/totA;
+    } else if(ev.t==='bbox'){
+      var bb=ev.box, ar=area(bb); nowEff=ev.eff; depth=ev.depth;
+      title='① 外包盒：先把标记全部框住'; col=C.warn;
+      lines=['标记 '+bb.n+' 格，盒内共 '+ar+' 格','效率 = '+bb.n+' / '+ar+' = '+Math.round(ev.eff*100)+'%',
+             ev.eff>=BR.EFF?'≥ '+Math.round(BR.EFF*100)+'%：够紧凑，可以直接采用':'< '+Math.round(BR.EFF*100)+'%：浪费太多，需要切开'];
+    } else if(ev.t==='split'){
+      nowEff=ev.eff; depth=ev.depth; col=C.ok;
+      var axisN=ev.axis==='x'?'列':'行';
+      if(ev.kind==='hole'){
+        title='② 切分：签名里出现 0（空洞）';
+        lines=['把每'+axisN+'的标记数加起来，得到“签名”','第 '+(ev.i+1)+' '+axisN+'为 0：这里什么也没有','直接从空洞处切开，两半各自收紧'];
+      } else if(ev.kind==='infl'){
+        title='② 切分：没有空洞，找签名的拐点';
+        lines=['每'+axisN+'的标记数没有 0','在签名“疏密变化最剧烈”处（二阶差分变号）切开','把稀疏的部分和稠密的部分分开'];
+      } else {
+        title='② 切分：兜底——沿长边对半切';
+        lines=['签名里既没有空洞，也没有明显拐点','沿较长的一边对半切，保证递归终止'];
+      }
+    } else {
+      nowEff=ev.eff; depth=ev.depth; col=C.ok;
+      title='③ 接受这个盒子'; lines=['效率 '+Math.round(ev.eff*100)+'% ≥ '+Math.round(BR.EFF*100)+'%','这就是最终的一个盒子（patch）','继续处理尚未完成的另一半'];
+    }
+    txt(ctx,title,RX,GY+14,16,col,'left',600);
+    lines.forEach(function(s,k){ txt(ctx,s,RX,GY+46+k*26,13.5,C.text); });
+    var ay=GY+196;
+    txt(ctx,'算法一句话',RX,ay,12.5,C.dim,'left',600);
+    ['框住标记 → 效率够就收下','不够：有空洞就从空洞切；否则找拐点；否则对半','对两半各自重复，直到每块都够满'].forEach(function(s,k){ txt(ctx,'· '+s,RX,ay+22+k*22,12.5,C.muted); });
+    ay+=108;
+    txt(ctx,'调参直觉',RX,ay,12.5,C.dim,'left',600);
+    ['grid_eff 调高：盒子更碎、更贴合','grid_eff 调低：盒子更少更大，浪费更多'].forEach(function(s,k){ txt(ctx,'· '+s,RX,ay+22+k*22,12.5,C.muted); });
+
+    setText('kBrTag',brTagN); setText('kBrBox',accepted.length);
+    setText('kBrEff',nowEff==null?'–':Math.round(nowEff*100)+'%'); setText('kBrDepth',depth);
+    setText('eBR',title+'。'+lines[0]+'。');
+  },BR_PRE+brAcc*0.55);
+
+  /* ============================================================ ⑤ 时间子循环 */
+  var PE={sub:true,tl:{}};
+  function eTimeline(sub){
+    var key=sub?1:0; if(PE.tl[key]) return PE.tl[key];
+    var blocks=[],steps=[],i,q,l;
+    if(sub){
+      [[0,0,1],[1,0,.5],[2,0,.25],[2,.25,.5],[1,.5,1],[2,.5,.75],[2,.75,1]].forEach(function(a,n){ blocks.push({lane:a[0],a:a[1],b:a[2],n:n+1}); });
+      steps=[{k:'b',i:0},{k:'b',i:1},{k:'b',i:2},{k:'b',i:3},{k:'s',from:2,to:1,x:.5},{k:'b',i:4},{k:'b',i:5},{k:'b',i:6},{k:'s',from:2,to:1,x:1},{k:'s',from:1,to:0,x:1}];
+    } else {
+      for(q=0;q<4;q++){
+        for(l=0;l<3;l++){ blocks.push({lane:l,a:q/4,b:(q+1)/4,n:blocks.length+1}); steps.push({k:'b',i:blocks.length-1}); }
+        steps.push({k:'s',from:2,to:0,x:(q+1)/4});
+      }
+    }
+    var wsum=0; steps.forEach(function(s){ wsum+=(s.k==='b'?1:0.7); });
+    var scale=(PE_PERIOD-1.8)/wsum, acc=0, start=[],dur=[];
+    steps.forEach(function(s){ var d=(s.k==='b'?1:0.7)*scale; start.push(acc); dur.push(d); acc+=d; });
+    return (PE.tl[key]={blocks:blocks,steps:steps,start:start,dur:dur,end:acc});
+  }
+  var PE_PERIOD=12;
+  var LANECOL=[C.grid,C.teal,C.warn];
+  var sE=reg('cvTime',1120,350,PE_PERIOD,function(ctx,t){
+    var sub=PE.sub,tl=eTimeline(sub),x0=230,x1=1010,y0=116,laneH=30,gap=40,i;
+    var k=-1,u=0;
+    for(i=0;i<tl.steps.length;i++) if(t>=tl.start[i]&&t<tl.start[i]+tl.dur[i]){ k=i; u=(t-tl.start[i])/tl.dur[i]; break; }
+    var over=(k<0&&t>=tl.end);
+    function X(v){ return x0+(x1-x0)*v; }
+    function LY(l){ return y0+l*(laneH+gap); }
+
+    txt(ctx,sub?'子循环：方块里的数字 = 真实执行顺序（先粗后细，递归）':'无子循环：所有层共用最细层的 Δt，同步推进',x0,34,13.5,C.muted);
+    // 时间轴
+    ctx.strokeStyle='rgba(46,61,76,.9)'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(x0,76); ctx.lineTo(x1,76); ctx.stroke();
+    txt(ctx,'t',x0,66,12.5,C.muted,'center'); txt(ctx,'t + Δt',x1,66,12.5,C.muted,'center');
+    [0,1].forEach(function(v){ ctx.beginPath(); ctx.moveTo(X(v),72); ctx.lineTo(X(v),80); ctx.stroke(); });
+    var names=['Level 0','Level 1','Level 2'], subs=sub?['Δt','Δt / 2','Δt / 4']:['Δt / 4','Δt / 4','Δt / 4'];
+    for(i=0;i<3;i++){
+      var y=LY(i);
+      txt(ctx,names[i],x0-18,y+19,13.5,C.text,'right',600); txt(ctx,'步长 '+subs[i],x0-18,y+laneH+14,12,C.muted,'right');
+      rr(ctx,x0,y,x1-x0,laneH,6); ctx.fillStyle='#101720'; ctx.fill(); ctx.strokeStyle=C.line; ctx.lineWidth=1; ctx.stroke();
+    }
+    // 方块
+    var doneN=0;
+    tl.steps.forEach(function(s,si){ if(s.k==='b'&&(over||si<k)) doneN++; });
+    tl.blocks.forEach(function(b,bi){
+      var y=LY(b.lane),bx0=X(b.a),bx1=X(b.b),stepIdx=-1,si;
+      for(si=0;si<tl.steps.length;si++) if(tl.steps[si].k==='b'&&tl.steps[si].i===bi){ stepIdx=si; break; }
+      var done=over||stepIdx<k, now=(stepIdx===k), f=done?1:(now?u:0);
+      var col=LANECOL[b.lane];
+      ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle='rgba(159,178,194,.45)'; ctx.lineWidth=1;
+      rr(ctx,bx0+2,y+2,bx1-bx0-4,laneH-4,4); ctx.stroke(); ctx.restore();
+      if(f>0){
+        rr(ctx,bx0+2,y+2,(bx1-bx0-4)*f,laneH-4,4);
+        ctx.fillStyle=col; ctx.globalAlpha=done?0.42:0.6; ctx.fill(); ctx.globalAlpha=1;
+        ctx.strokeStyle=col; ctx.lineWidth=1.4; ctx.stroke();
+      }
+      txt(ctx,String(b.n),(bx0+bx1)/2,y+laneH/2+5,13,(done||now)?C.text:C.dim,'center',600);
+      if(now&&b.lane>0&&sub){
+        var xm=(bx0+bx1)/2, ya=LY(b.lane-1)+laneH;
+        arrow(ctx,xm,ya+2,xm,y-2,C.dag,1.6,[3,3],6);
+        pill(ctx,xm+8,ya+9,'FillPatch',C.dag,11);
+      }
+    });
+    // 同步
+    tl.steps.forEach(function(s,si){
+      if(s.k!=='s') return;
+      var done=over||si<k, now=(si===k); if(!done&&!now) return;
+      var xs=X(s.x), yb=LY(s.from)+laneH/2, yt=LY(s.to)+laneH/2, al=done?0.55:(0.4+0.6*u);
+      ctx.save(); ctx.globalAlpha=al;
+      arrow(ctx,xs-4,yb,xs-4,yt+2,C.ok,2.2,null,7);
+      ctx.restore();
+      if(now) txt(ctx,s.to===0&&s.from===2?'回流 + 平均下推（各层）':'回流 + 平均下推',xs+(s.x>=1?4:-4),LY(s.to)-8,12,C.ok,s.x>=1?'right':'left',600);
+    });
+    // 播放头
+    var cx=x0;
+    if(k>=0){ var s2=tl.steps[k]; cx=s2.k==='b'?X(lerp(tl.blocks[s2.i].a,tl.blocks[s2.i].b,u)):X(s2.x); }
+    else if(over) cx=x1;
+    ctx.strokeStyle='rgba(232,238,244,.55)'; ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo(cx,86); ctx.lineTo(cx,LY(2)+laneH+8); ctx.stroke();
+
+    var c0=0,c1=0,c2=0; tl.blocks.forEach(function(b){ if(b.lane===0)c0++; else if(b.lane===1)c1++; else c2++; });
+    setText('kS0',c0); setText('kS1',c1); setText('kS2',c2); setText('kSum',c0+c1+c2);
+    var msg;
+    if(over) msg=sub?'一个粗步结束：L0 走 1 步、L1 走 2 步、L2 走 4 步，各层时间对齐。':'一个粗步结束：每层都走了 4 个小步，L0 比子循环多走 3 步。';
+    else if(k<0) msg='准备开始一个粗步。';
+    else if(tl.steps[k].k==='s') msg='同步：细层追上之后，界面通量差回流到粗层，细层平均值覆盖其下的粗格。';
+    else {
+      var bb=tl.blocks[tl.steps[k].i];
+      if(!sub) msg='L'+bb.lane+' 用最细的 Δt 推进第 '+(Math.round(bb.a*4)+1)+' 个小步（同一时刻，ghost 无需时间插值）。';
+      else if(bb.lane===0) msg='先让粗层走满整个 Δt（现在粗层同时拥有 t 与 t+Δt 两个时刻的数据）。';
+      else msg='L'+bb.lane+' 推进一个 Δt/'+(bb.lane===1?2:4)+' 的子步；ghost 由 L'+(bb.lane-1)+' 在 t 与 t+Δt 两端数据做时间插值（FillPatch）。';
+    }
+    txt(ctx,msg,x0,LY(2)+laneH+36,13,over?C.ok:C.muted);
+    setText('eTime',msg);
+  },6);
+  seg('segSub',function(v){ PE.sub=(v==='1'); if(sE){ sE.t=0; sE.dirty=true; } });
+
+  /* ============================================================ ⑥ 粗细界面 */
+  function vAt(x,y){ return 0.5+0.34*Math.sin(x*0.55+y*0.8); }
+  function valColor(v,a){
+    var r=Math.round(lerp(28,79,v*1.2)),g=Math.round(lerp(52,195,v*1.2)),b=Math.round(lerp(78,247,v*1.2));
+    return 'rgba('+r+','+g+','+b+','+a.toFixed(3)+')';
+  }
+  var FX={ox:60,oy:96,CZ:40,FN:20,IC:7,CC:14,CR:5};
+  reg('cvFlux',1120,420,11,function(ctx,t){
+    var ox=FX.ox,oy=FX.oy,CZ=FX.CZ,FN=FX.FN,xI=ox+FX.IC*CZ,r,c,i;
+    var pGhost=smooth(1.4,2.2,t)*(1-smooth(3.4,3.6,t)*0);
+    txt(ctx,'一维示意：左侧是细层 L1，右侧只有粗层 L0；中间竖线是粗细界面',ox,30,13.5,C.muted);
+
+    // 粗层（整个域都有）
+    for(r=0;r<FX.CR;r++) for(c=0;c<FX.CC;c++){
+      var covered=c<FX.IC;
+      ctx.fillStyle=valColor(vAt(c*2+1,r*2+1),covered?0.10:0.26);
+      ctx.fillRect(ox+c*CZ,oy+r*CZ,CZ-1,CZ-1);
+    }
+    ctx.strokeStyle='rgba(46,61,76,1)'; ctx.lineWidth=1.2; ctx.strokeRect(ox,oy,FX.CC*CZ,FX.CR*CZ);
+    // 细层
+    for(r=0;r<FX.CR*2;r++) for(c=0;c<FX.IC*2;c++){
+      ctx.fillStyle=valColor(vAt(c+0.5,r+0.5),0.34); ctx.fillRect(ox+c*FN,oy+r*FN,FN-1,FN-1);
+    }
+    ctx.strokeStyle='rgba(124,196,255,.7)'; ctx.lineWidth=1.5; ctx.strokeRect(ox,oy,FX.IC*CZ,FX.CR*CZ);
+    txt(ctx,'细层 L1（步长 Δt/2）',ox,oy-12,13,C.grid,'left',600);
+    txt(ctx,'粗层 L0（步长 Δt）',xI+10,oy-12,13,C.muted,'left',600);
+    txt(ctx,'粗层在被细层盖住的位置也存着数据，最后会被细层均值覆盖',ox,oy+FX.CR*CZ+102,12,C.dim);
+    // 界面
+    ctx.strokeStyle='rgba(232,238,244,.6)'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(xI,oy-4); ctx.lineTo(xI,oy+FX.CR*CZ+4); ctx.stroke();
+    txt(ctx,'界面',xI,oy+FX.CR*CZ+18,12,C.muted,'center');
+
+    // ghost
+    var phase=t<1.4?0:(t<3.6?1:(t<5.4?2:(t<7.0?3:(t<8.6?4:(t<10.2?5:6)))));
+    if(phase===0){
+      for(r=0;r<FX.CR*2;r++) for(c=0;c<2;c++){
+        ctx.save(); ctx.setLineDash([3,3]); ctx.strokeStyle='rgba(255,123,123,.85)'; ctx.lineWidth=1;
+        ctx.strokeRect(xI+c*FN+1.5,oy+r*FN+1.5,FN-3,FN-3); ctx.restore();
+        txt(ctx,'?',xI+c*FN+FN/2,oy+r*FN+FN/2+4,12,C.bad,'center',600);
+      }
+    } else {
+      var gA=smooth(1.4,2.4,t);
+      for(r=0;r<FX.CR*2;r++) for(c=0;c<2;c++){
+        ctx.save(); ctx.globalAlpha=gA;
+        ctx.fillStyle=valColor(vAt(FX.IC*2+c+0.5,r+0.5),0.45); ctx.fillRect(xI+c*FN+1,oy+r*FN+1,FN-2,FN-2);
+        ctx.setLineDash([3,3]); ctx.strokeStyle='rgba(183,140,255,.9)'; ctx.lineWidth=1; ctx.strokeRect(xI+c*FN+1.5,oy+r*FN+1.5,FN-3,FN-3);
+        ctx.restore();
+      }
+      txt(ctx,'ghost（粗层插值而来）',xI+FN,oy+FX.CR*CZ+36,12,C.dag,'center');
+    }
+    if(phase===1){
+      var pu=0.5+0.5*Math.sin(t*5);
+      ctx.save(); ctx.strokeStyle='rgba(183,140,255,'+(0.4+0.5*pu).toFixed(3)+')'; ctx.lineWidth=2; ctx.strokeRect(xI+1,oy+1,CZ-2,FX.CR*CZ-2); ctx.restore();
+    }
+    // 通量
+    var fT=smooth(3.6,4.6,t);
+    if(fT>0.01){
+      ctx.save(); ctx.globalAlpha=fT;
+      for(r=0;r<FX.CR*2;r++) arrow(ctx,xI-34,oy+r*FN+FN/2,xI-6,oy+r*FN+FN/2,'rgba(124,196,255,.85)',1.3,null,5);
+      for(r=0;r<FX.CR;r++) arrow(ctx,xI+46,oy+r*CZ+CZ/2,xI+84,oy+r*CZ+CZ/2,'rgba(200,214,226,.9)',2.8,null,8);
+      ctx.restore();
+      txt(ctx,'细：每个粗面对应 2 个小通量',xI-6,oy+FX.CR*CZ+78,12,C.grid,'right');
+      txt(ctx,'粗：1 个大通量',xI+6,oy+FX.CR*CZ+78,12,C.muted);
+    }
+    // 记账面板
+    var PX=700,PY=88;
+    rr(ctx,PX,PY,380,176,10); ctx.fillStyle='rgba(255,183,77,.07)'; ctx.fill();
+    ctx.strokeStyle='rgba(255,183,77,.7)'; ctx.lineWidth=1.4; ctx.stroke();
+    txt(ctx,'FluxRegister（只存界面这一圈）',PX+16,PY+26,14,C.warn,'left',600);
+    var l1=smooth(5.4,5.9,t), l2=smooth(5.9,6.4,t), l3=smooth(6.4,6.9,t), fix=smooth(7.0,8.0,t);
+    function row(k,label,val,col,a){
+      ctx.save(); ctx.globalAlpha=a;
+      txt(ctx,label,PX+16,PY+62+k*30,13,C.muted); txt(ctx,val,PX+360,PY+62+k*30,15,col,'right',600); ctx.restore();
+    }
+    row(0,'粗层记账  F粗·Δt','+1.000',C.text,l1);
+    row(1,'细层记账  ΣF细·Δt细','−0.964',C.text,l2);
+    ctx.strokeStyle='rgba(255,183,77,.4)'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(PX+16,PY+118); ctx.lineTo(PX+364,PY+118); ctx.stroke();
+    var dv=0.036*(1-fix);
+    row(2,fix>0.98?'Δ 已加回粗格':'差值 Δ（界面两侧对不上）',dv.toFixed(3),fix>0.98?C.ok:C.warn,l3);
+    txt(ctx,'示意数值',PX+364,PY+160,11.5,C.dim,'right');
+    // 时间插值小图
+    var tiA=smooth(1.6,2.4,t);
+    if(tiA>0.01){
+      ctx.save(); ctx.globalAlpha=tiA;
+      var ty=312, tx0=PX+20, tx1=PX+360;
+      txt(ctx,'ghost 的时间插值',tx0,ty-34,13,C.dag,'left',600);
+      ctx.strokeStyle='rgba(183,140,255,.7)'; ctx.lineWidth=1.4; ctx.beginPath(); ctx.moveTo(tx0,ty); ctx.lineTo(tx1,ty); ctx.stroke();
+      [tx0,tx1].forEach(function(x){ ctx.fillStyle=C.dag; ctx.beginPath(); ctx.arc(x,ty,5,0,Math.PI*2); ctx.fill(); });
+      ctx.fillStyle=C.warn; ctx.beginPath(); ctx.arc((tx0+tx1)/2,ty,5,0,Math.PI*2); ctx.fill();
+      txt(ctx,'粗层 t',tx0,ty+22,12,C.muted,'center'); txt(ctx,'粗层 t+Δt',tx1,ty+22,12,C.muted,'center');
+      txt(ctx,'细层子步 (α=0.5)',(tx0+tx1)/2,ty-12,12,C.warn,'center');
+      ctx.restore();
+    }
+    // 回流：高亮界面外侧第一列粗格
+    if(phase===4){
+      var cu=smooth(7.0,7.6,t), pu2=0.5+0.5*Math.sin(t*6);
+      ctx.save(); ctx.globalAlpha=0.25+0.3*pu2*cu; ctx.fillStyle=C.warn; ctx.fillRect(xI+1,oy+1,CZ-2,FX.CR*CZ-2); ctx.restore();
+      txt(ctx,'Δ 加回这一列粗格',xI+CZ/2,oy-34,12.5,C.warn,'center',600);
+      for(r=0;r<FX.CR;r++) arrow(ctx,PX-8,PY+88,xI+CZ+4,oy+r*CZ+CZ/2,'rgba(255,183,77,'+(0.18*cu).toFixed(3)+')',1.2,[3,3],5);
+    }
+    // 平均下推
+    if(phase===5){
+      var au=smooth(8.6,9.4,t);
+      for(r=0;r<FX.CR;r++) for(c=0;c<FX.IC;c++){
+        ctx.save(); ctx.globalAlpha=0.55*au*(0.6+0.4*Math.sin(t*5+c));
+        ctx.strokeStyle=C.ok; ctx.lineWidth=1.6; ctx.strokeRect(ox+c*CZ+3,oy+r*CZ+3,CZ-6,CZ-6); ctx.restore();
+      }
+      txt(ctx,'average down：细层 4 格取平均，覆盖下面的 1 个粗格',ox+FX.IC*CZ/2,oy-34,12.5,C.ok,'center',600);
+    }
+
+    var names=['缺数据','插值 ghost','算通量','累积 Δ','回流修正','平均下推','守恒成立'];
+    var msgs=['细层要算差分，边界外缺数据（ghost）。','ghost 由粗层插值填上：空间上插值，时间上取粗层 t 与 t+Δt 两端数据的加权。',
+      '界面两侧各算各的通量：细层是 2 个小面（又走了若干子步），粗层是 1 个大面，天然对不上。',
+      '粗层记一笔、细层记一笔，差值 Δ 累积在 FluxRegister 里。',
+      '同步时回流：把 Δ 加到界面外侧、没被细层盖住的那一列粗格，界面两侧的账就平了。',
+      '最后用细层的平均值覆盖其下的粗格，让两层在重叠处一致。','质量 / 能量不再随层数漂移——这就是 AMR 的守恒。'];
+    setText('kGhost',2); setText('kReg',(0.036*(smooth(5.4,6.9,t))*(1-fix)).toFixed(3)); setText('kState',names[phase]); setText('eFlux',msgs[phase]);
+  },6.8);
+
+  /* ============================================================ ⑦ 负载均衡 */
+  var GBX=[{x:0,y:0,w:12,h:8,l:0},{x:12,y:0,w:8,h:8,l:0},{x:20,y:0,w:8,h:6,l:0},{x:28,y:0,w:12,h:10,l:1},
+           {x:0,y:8,w:6,h:10,l:0},{x:6,y:8,w:6,h:10,l:0},{x:12,y:8,w:10,h:6,l:0},{x:22,y:6,w:6,h:12,l:0},
+           {x:12,y:14,w:10,h:4,l:0},{x:28,y:10,w:12,h:8,l:1}];
+  function costOf(b){ return b.w*b.h*(b.l?2:1); }
+  var GTOT=0; GBX.forEach(function(b){ GTOT+=costOf(b); });
+  function morton(x,y){ var m=0,i; for(i=0;i<8;i++){ m|=((x>>i)&1)<<(2*i); m|=((y>>i)&1)<<(2*i+1); } return m; }
+  var STRAT={};
+  STRAT.rr=GBX.map(function(b,i){ return i%4; });
+  (function(){
+    var idx=GBX.map(function(_,i){ return i; }).sort(function(a,b){ return costOf(GBX[b])-costOf(GBX[a]); });
+    var load=[0,0,0,0],asg=[];
+    idx.forEach(function(i){ var m=0,r; for(r=1;r<4;r++) if(load[r]<load[m]) m=r; asg[i]=m; load[m]+=costOf(GBX[i]); });
+    STRAT.ks=asg;
+    var idx2=GBX.map(function(_,i){ return i; }).sort(function(a,b){
+      return morton((GBX[a].x+GBX[a].w/2)|0,(GBX[a].y+GBX[a].h/2)|0)-morton((GBX[b].x+GBX[b].w/2)|0,(GBX[b].y+GBX[b].h/2)|0);
+    });
+    var cum=0,asg2=[];
+    idx2.forEach(function(i){ var c=costOf(GBX[i]); asg2[i]=Math.min(3,Math.floor((cum+c/2)/(GTOT/4))); cum+=c; });
+    STRAT.sfc=asg2;
+  })();
+  var PG={target:'ks'};
+  var STRATNAME={rr:'RoundRobin',ks:'KnapSack',sfc:'SFC'};
+  var sG=reg('cvBal',1120,440,9,function(ctx,t){
+    var CS=13,ox=40,oy=84,i,from=STRAT.rr,to=STRAT[PG.target];
+    txt(ctx,'盒子按“工作量 = 面积 × 层级系数”分给 4 个 rank（先 RoundRobin，再换成 '+STRATNAME[PG.target]+'）',ox,34,13.5,C.muted);
+    ctx.fillStyle='#101720'; ctx.fillRect(ox,oy,40*CS,18*CS);
+    var load=[0,0,0,0];
+    GBX.forEach(function(b,idx){
+      var sw=3.0+idx*0.3, sw2=t>=sw, rk=sw2?to[idx]:from[idx], fl=sw2?clamp(1-(t-sw)/0.45,0,1):0;
+      load[rk]+=costOf(b);
+      var x=ox+b.x*CS,y=oy+b.y*CS,w=b.w*CS,h=b.h*CS;
+      ctx.fillStyle='rgba('+RCRGB[rk]+','+(0.22+0.3*fl).toFixed(3)+')'; ctx.fillRect(x+1,y+1,w-2,h-2);
+      ctx.strokeStyle=RC[rk]; ctx.lineWidth=1.6+2*fl; ctx.strokeRect(x+1,y+1,w-2,h-2);
+      txt(ctx,String(costOf(b)),x+w/2,y+h/2+(b.l?-2:5),15,C.text,'center',600);
+      if(b.l) txt(ctx,'L1 ×2',x+w/2,y+h/2+15,11.5,C.warn,'center');
+      txt(ctx,'r'+rk,x+6,y+16,12,RC[rk],'left',600);
+    });
+    txt(ctx,'L0 盒子工作量 = 面积；L1 盒子每个粗步走 2 步，工作量 = 面积 × 2',ox,oy+18*CS+24,12,C.dim);
+    // 柱状图
+    var BXR=650,BYB=330,BH=200,BW=66,SPC=100,cap=GTOT/4*1.7,mx=Math.max.apply(null,load),avg=GTOT/4;
+    txt(ctx,'每个 rank 的工作量',BXR,oy-4,13.5,C.text,'left',600);
+    for(i=0;i<4;i++){
+      var x2=BXR+i*SPC, hh=BH*load[i]/cap, hm=BH*mx/cap;
+      ctx.fillStyle='rgba(46,61,76,.35)'; ctx.fillRect(x2,BYB-BH,BW,BH);
+      if(hm>hh){
+        ctx.save(); ctx.beginPath(); ctx.rect(x2,BYB-hm,BW,hm-hh); ctx.clip();
+        ctx.strokeStyle='rgba(159,178,194,.35)'; ctx.lineWidth=1; ctx.beginPath();
+        for(var k=-BW;k<hm;k+=8){ ctx.moveTo(x2+k,BYB-hh); ctx.lineTo(x2+k+BW,BYB-hm); }
+        ctx.stroke(); ctx.restore();
+        if(hm-hh>26) txt(ctx,'等待',x2+BW/2,BYB-hh-(hm-hh)/2+4,12,C.dim,'center');
+      }
+      ctx.fillStyle=RC[i]; ctx.globalAlpha=0.85; ctx.fillRect(x2,BYB-hh,BW,hh); ctx.globalAlpha=1;
+      txt(ctx,'r'+i,x2+BW/2,BYB+18,13,RC[i],'center',600);
+      txt(ctx,String(load[i]),x2+BW/2,BYB-hh+(hh>26?18:-6),13,hh>26?C.bg:C.text,'center',600);
+    }
+    var ay=BYB-BH*avg/cap;
+    ctx.save(); ctx.setLineDash([5,4]); ctx.strokeStyle=C.ok; ctx.lineWidth=1.4; ctx.beginPath(); ctx.moveTo(BXR-10,ay); ctx.lineTo(BXR+4*SPC-20,ay); ctx.stroke(); ctx.restore();
+    txt(ctx,'平均 '+Math.round(avg),BXR+4*SPC-14,ay+4,12,C.ok);
+    var imb=mx/avg;
+    txt(ctx,'最大 / 平均 = '+imb.toFixed(2),BXR,BYB+52,15,imb>1.1?C.warn:C.ok,'left',600);
+    txt(ctx,imb>1.1?'最重的 rank 决定整步时间，其余 rank 在空等':'均衡了：等待时间很短',BXR,BYB+74,12.5,C.muted);
+    setText('kGImb',imb.toFixed(2)); setText('kGMax',mx); setText('kGAvg',Math.round(avg));
+    setText('eBal',t<3?'初始映射（RoundRobin）：按盒子顺序轮流发牌，不看成本，所以 r1、r3 过载，r2 闲着。':
+      (t<6?'按 '+STRATNAME[PG.target]+' 重新分配：盒子整体换 rank，盒子内部不动。':'分配完成：'+STRATNAME[PG.target]+' 的最大/平均 = '+imb.toFixed(2)+'。'));
+  },7.5);
+  seg('segBal',function(v){ PG.target=v; if(sG){ sG.t=0; sG.dirty=true; } });
+
+  /* ============================================================ 主循环 */
+  var last=0;
+  function frame(ts){
+    if(!last) last=ts;
+    var dt=Math.min(0.05,(ts-last)/1000); last=ts;
+    scenes.forEach(function(s){
+      if(!s.visible&&!s.dirty) return;
+      if(s.paused&&!s.dirty) return;
+      if(!s.paused&&s.visible) s.t=(s.t+dt)%s.period;
+      draw(s);
+    });
+    requestAnimationFrame(frame);
+  }
+  var m=/[#&]t=([\d.]+)/.exec(location.hash||''), freeze=m?parseFloat(m[1]):null;
+  if('IntersectionObserver' in window){
+    var io=new IntersectionObserver(function(entries){
+      entries.forEach(function(en){ scenes.forEach(function(s){ if(s.cv===en.target){ s.visible=en.isIntersecting; if(s.visible) s.dirty=true; } }); });
+    },{rootMargin:'120px'});
+    scenes.forEach(function(s){ io.observe(s.cv); });
+  }
+  if(freeze!==null&&!isNaN(freeze)){
+    scenes.forEach(function(s){ s.paused=true; s.t=freeze%s.period; syncCtl(s); draw(s); });
+  } else {
+    scenes.forEach(function(s){ draw(s); });
+    requestAnimationFrame(frame);
+  }
+})();
+</script>
+</body>
+</html>
