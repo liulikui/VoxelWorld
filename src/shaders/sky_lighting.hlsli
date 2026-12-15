@@ -21,14 +21,16 @@ float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float 
     if (sss>0.0) {
         const float back=saturate(-rawNdotL);
         const float viewScatter=pow(saturate(dot(V,-L)),3.0)*.55+.45;
-        direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));
+        // Light must enter through the back face: reflected part never reaches the interior.
+        const float entryFresnel=f0Val+(1.0-f0Val)*pow(1.0-back,5.0);
+        direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265))*(1.0-entryFresnel);
     }
     return direct;
 }
 
 // Low-frequency sky irradiance in the local planetary frame. The Rayleigh and
 // aerosol lobes share the atmosphere's optical coefficients and scale heights.
-float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,float roughness) {
+float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,float roughness,float f0Val) {
     const float3 position=planetEyeHi.xyz+(planetEyeLo.xyz+relative);
     const float3 up=normalize(position);
     const float altitude=max(0,length(position)-atmosphere.x);
@@ -46,7 +48,7 @@ float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,flo
     const float skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection));
     const float r=clamp(roughness,.045,1.0);
     const float NdotV=saturate(dot(normal,-view));
-    const float f0=.04;
+    const float f0=f0Val;
     const float fresnel=f0+(max(1.0-r,f0)-f0)*pow(1.0-NdotV,5.0);
     const float3 specular=skyMask*fresnel*(horizon+.64*zenith)*(1.0-.55*r);
     return (1.0-fresnel)*albedo*diffuse+specular;

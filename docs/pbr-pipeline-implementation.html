@@ -289,17 +289,19 @@ float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float 
 <!-- ===== ⑤ SSS ===== -->
 <section id="s-sss">
   <h2><span class="no">5</span>背光 SSS：树叶不是“反光”，是“透光”</h2>
-  <p class="sub">太阳在叶片背后时，正面依然发亮。这不是反射，是光穿过薄组织后从前向散开——所以它不走 Fresnel，也不走 N·L。</p>
+  <p class="sub">太阳在叶片背后时，正面依然发亮。这不是反射，是光穿过薄组织后从前向散开——所以它不吃 N·L；但“有多少光真能进到叶片内部”仍要算，那一份就是入射界面的 (1−F)。</p>
 
   <pre>const float back=saturate(-rawNdotL);                              <span class="c">// 只有背光时才给能量</span>
 const float viewScatter=pow(saturate(dot(V,-L)),3.0)*.55+.45;      <span class="c">// 前向散射瓣：看得越“迎着光”越亮</span>
-direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));  <span class="c">// 按 Lambert 归一化，量纲与漫反射一致</span></pre>
+const float entryFresnel=f0Val+(1.0-f0Val)*pow(1.0-back,5.0);      <span class="c">// 背面入射角的反射份额</span>
+direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265))*(1.0-entryFresnel);</pre>
 
   <div class="formula">
     <i>L</i><sub>sss</sub> = <i>albedo</i> · <i>sss</i> · sat(−<i>N</i>·<i>L</i>) ·
     [ 0.55 (<i>V</i>·(−<i>L</i>))<sup>3</sup> + 0.45 ] ·
+    (1 − <i>F</i><sub>entry</sub>) ·
     <span class="frac"><span class="num"><i>E</i><sub>sun</sub></span><span class="den">π</span></span>
-    <span class="tag">没有 (1−F)：透射从背面进入，Fresnel 发生在入射界面而不是出射界面；这是有意简化</span>
+    <span class="tag">F_entry = f0 + (1−f0)(1−|N·L|)⁵；掠射进来时界面反掉大半，透射随之衰减</span>
   </div>
 
   <div class="box">
@@ -315,15 +317,16 @@ direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));  <span class="
     </div>
   </div>
 
-  <p>三项各自解决的问题：</p>
+  <p>四项各自解决的问题：</p>
   <ul>
     <li><b><code>back = sat(−N·L)</code></b>：把“正面受光”整个排除。正面受光时这一项为 0，SSS 不会偷偷给正面加亮。</li>
     <li><b><code>0.55·(V·(−L))³ + 0.45</code></b>：两段式。常数项 0.45 是各向同性的“底噪”，模拟叶片内部散射后从任意方向出来；三次方项是前向瓣，视线越接近光的出射方向越亮。系数之和 ≈ 1，保证最亮处不超过 1。</li>
     <li><b><code>albedo</code> 与 <code>/π</code></b>：让 SSS 与漫反射同一个量纲、同一套颜色来源，可以直接相加而不用改曝光。红枫会透出红色，就是因为这里读的是 albedo。</li>
+    <li><b><code>(1 − F_entry)</code></b>：光得先“进得去”。背面入射角越掠，界面反射掉的越多，能透进叶肉的能量就是剩下的那一份。正对背面时 F_entry≈f0≈0.03，几乎不衰减；掠射（|N·L|→0）时 F_entry→1，透射自然归零。</li>
   </ul>
 
   <div class="callout warn">
-    <p><strong>已知的物理缺口：</strong>没有厚度项（薄叶与厚叶一样亮）、没有入射界面的 (1−F)（掠射时高估）、没有颜色吸收（用 albedo 代替透射光谱）。对植被足够，对“逆光看纸/皮肤”会偏亮。要更准就得换成透射 BSDF 或预积分的薄层模型。</p>
+    <p><strong>仍然存在的物理缺口：</strong>没有厚度项（薄叶与厚叶一样亮）、没有颜色吸收（用 albedo 代替透射光谱）、出射侧不做出射 Fresnel。对植被足够，对“逆光看纸/皮肤”会偏亮。要更准就得换成透射 BSDF 或预积分的薄层模型。</p>
   </div>
 </section>
 
@@ -332,7 +335,9 @@ direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));  <span class="
   <h2><span class="no">6</span>skyIrradiance：把天空当成一个巨大的半球光源</h2>
   <p class="sub">没有环境 cubemap 的前提下，用大气散射的解析式造一个“天空”，再按法线朝向做半球加权。分三步：先算颜色，再算辐照度，最后做菲涅尔分离。</p>
 
-  <pre>const float3 up=normalize(position);
+  <pre>float3 skyIrradiance(float3 relative,float3 normal,float3 view,
+                     float3 albedo,float roughness,float f0Val) {   <span class="c">// f0Val 由调用点传入</span>
+const float3 up=normalize(position);
 const float day=smoothstep(-.23,.13,dot(up,sunlight.xyz));       <span class="c">// 夜晚不补天光</span>
 const float2 column=exp(-altitude/atmosphere.zw)*atmosphere.zw;
 const float3 molecular=1-exp(-betaR()*column.x*2.2);             <span class="c">// 瑞利：天顶偏蓝</span>
@@ -343,6 +348,7 @@ const float hemisphere=.5+.5*dot(up,normal);
 const float3 diffuse=(.25*hemisphere+.75*hemisphere*hemisphere)*zenith+horizon*(.43+.37*hemisphere);
 const float3 reflection=reflect(view,normal);
 const float skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection));
+const float f0=f0Val;                                             <span class="c">// 与 pbrDirect 同一个 f0，冰面 .020 / 草 .032 / 中纬 .055</span>
 const float fresnel=f0+(max(1.0-r,f0)-f0)*pow(1.0-NdotV,5.0);    <span class="c">// 粗糙度感知的 F_ibl</span>
 const float3 specular=skyMask*fresnel*(horizon+.64*zenith)*(1.0-.55*r);
 return (1.0-fresnel)*albedo*diffuse+specular;                     <span class="c">// 与 pbrDirect 同构的能量分离</span></pre>
@@ -386,7 +392,7 @@ return (1.0-fresnel)*albedo*diffuse+specular;                     <span class="c
 
   <div class="formula">
     <i>F</i><sub>ibl</sub> = <i>f</i><sub>0</sub> + ( max(1 − <i>r</i>, <i>f</i><sub>0</sub>) − <i>f</i><sub>0</sub> ) (1 − <i>N</i>·<i>V</i>)<sup>5</sup>
-    <span class="tag">f0 = 0.04；r = clamp(roughness, .045, 1)。r→0 时退化为标准 Schlick；r→1 时整条曲线压平在 0.04</span>
+    <span class="tag">f0 由调用点传入（冰面 .020 / 草 .032 / 中纬 .055 / 其它 .04）；r = clamp(roughness, .045, 1)。r→0 时退化为标准 Schlick；r→1 时整条曲线压平在 f0</span>
   </div>
 
   <div class="box">
@@ -464,7 +470,7 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
     <table>
       <thead><tr><th>参数</th><th>延迟光照主路径</th><th>modelStudioPS</th><th>skyIrradiance</th><th>结论</th></tr></thead>
       <tbody>
-        <tr><td>f0</td><td>冰川 0.020 / 草 0.032 / 中纬度地形 0.055 / 其它 0.04</td><td>植被 0.032 / 其它 0.04</td><td><b>硬编码 0.04</b></td><td>不一致：冰面与中纬度地形的环境反射会比主光弱</td></tr>
+        <tr><td>f0</td><td>冰川 0.020 / 草 0.032 / 中纬度地形 0.055 / 其它 0.04</td><td>植被 0.032 / 其它 0.04</td><td>同源传入（签名带 f0Val）</td><td>已统一：三处读同一个 f0</td></tr>
         <tr><td>sss</td><td>草 0.26 / 树叶 0.32</td><td>植被 0.24</td><td>—</td><td>预览略保守，可接受；建议共用同一张参数表</td></tr>
         <tr><td>环境项</td><td>albedo×0.12（草 0.179）</td><td>albedo×0.34</td><td>半球解析天空</td><td>三套布光，属于设计意图，需在文档中固定</td></tr>
         <tr><td>thinGrass</td><td>true（草）</td><td>false</td><td>—</td><td>预览里草的暗面会比场景暗，已知差异</td></tr>
@@ -474,13 +480,15 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
     </table>
   </div>
 
-  <h3>四个值得处理的偏差</h3>
+  <h3>还剩两个真偏差（另两个已修）</h3>
   <ol>
-    <li><b>把 f0 传进 skyIrradiance。</b>签名加一个 <code>float f0</code>，把 <code>const float f0=.04</code> 换成参数。否则冰川（0.020）会拿到 2 倍于实际的天空镜面能量，冰面在低角度会偏亮。</li>
     <li><b>skyIrradiance 目前挂在调试开关下。</b>它由 <code>debugLighting.y</code> 控制，不是主路径的默认项。若要正式启用，先做两件事：确认它和常量环境项不会重复计能，以及给镜面项加粗糙度预过滤。</li>
-    <li><b>SSS 没有 (1−F)。</b>掠射看叶片时高估透射。若要修，乘一个 <code>(1−F_entry)</code> 或按薄层 Fresnel 做透射率，成本很低。</li>
     <li><b>0.045 的粗糙度下限。</b>镜面/水面这类材质需要更低的 α。降下限的同时要把 D 的分母 eps 从 1e-6 提高，并考虑用 half 精度存储时的溢出。</li>
   </ol>
+
+  <div class="callout ok">
+    <p><strong>已修的两条（2026-12-15）：</strong>① <code>skyIrradiance</code> 签名加了 <code>float f0Val</code>，<code>const float f0=.04</code> 换成参数，冰川 0.020 / 草 0.032 / 中纬 0.055 不再被同一个 0.04 抹平；② SSS 补了入射界面 <code>(1−F_entry)</code>，掠射背光的高估被压掉。</p>
+  </div>
 
   <div class="callout ok">
     <p><strong>已经做对的部分：</strong>三条路径共用同一个 <code>pbrDirect</code>，都遵守 <code>(1−F)</code> 的能量分配，都用 <code>α=rough²</code>，都用 Vis 而不是分开的 G——这四条是“看起来一致”的真正来源，比调参数重要得多。</p>
@@ -530,11 +538,11 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
     </table>
   </div>
 
-  <h3>核对过、确认没变的部分</h3>
+  <h3>逐项核对结果（含 2026-12-15 的两处修正）</h3>
   <ul>
     <li><code>pbrDirect</code> 的公式与常量：<code>NdotV=max(dot(N,V),1e-4)</code>、<code>r=clamp(roughness,.045,1)</code>、<code>a=r*r, a2=a*a</code>、<code>Vis=0.5/max(gv+gl,1e-5)</code>、<code>sunIrradiance=5.65</code>、漫反射 <code>(1.0-F)/π*albedo*diffNdotL</code>。</li>
-    <li>背光 SSS 三行：<code>back=saturate(-rawNdotL)</code>、<code>viewScatter=pow(saturate(dot(V,-L)),3)*.55+.45</code>、按 <code>sunIrradiance/π</code> 折算。</li>
-    <li><code>skyIrradiance</code> 的 <code>skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection))</code> 与 <code>fresnel=f0+(max(1-r,f0)-f0)*(1-NdotV)⁵</code>。</li>
+    <li>背光 SSS 的骨架：<code>back=saturate(-rawNdotL)</code>、<code>viewScatter=pow(saturate(dot(V,-L)),3)*.55+.45</code>、按 <code>sunIrradiance/π</code> 折算。<b>2026-12-15 补了一项</b> <code>entryFresnel=f0Val+(1-f0Val)*pow(1-back,5)</code>，整体乘 <code>(1-entryFresnel)</code>。</li>
+    <li><code>skyIrradiance</code> 的 <code>skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection))</code> 与 <code>fresnel=f0+(max(1-r,f0)-f0)*(1-NdotV)⁵</code>；<b>2026-12-15 起 <code>f0</code> 不再硬编码 0.04</b>，改为形参 <code>f0Val</code>（调用点 <code>deferred.hlsl:201</code> 传同一个 <code>f0</code>）。</li>
     <li><code>f0</code> 分层：<code>code==252?.032 : glacialIce?.020 : (1.5&lt;x&lt;2.5)?.055 : .04</code>。</li>
     <li><code>skyIrradiance</code> 仍然只在 <code>debugLighting.y&gt;.5 &amp;&amp; cameraRight.w&gt;.5</code> 时叠加，默认路径用的是常量环境项 <code>albedo*ambient</code>（草 0.179 / 其它 0.12）。</li>
   </ul>
@@ -571,6 +579,7 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
         <tr><td><code>gv+gl</code> eps</td><td>1e-5</td><td>Vis</td><td>数值保护</td><td>同上</td></tr>
         <tr><td>草叶包裹系数</td><td>0.47 / 1.47 / 0.78</td><td>diffNdotL</td><td>艺术近似</td><td>0.78 越大暗面越亮、草地越“软”</td></tr>
         <tr><td>SSS 瓣</td><td>0.55 / 3.0 / 0.45</td><td>viewScatter</td><td>艺术近似</td><td>0.45 是底噪，调高会让背光更均匀、更平</td></tr>
+        <tr><td>SSS 入射透过率</td><td>1 − F_entry</td><td>SSS 尾项</td><td>物理</td><td>F_entry 用 <code>back</code> 当入射余弦；去掉它就会退回“掠射也全透”的高估</td></tr>
         <tr><td>SSS 强度</td><td>草 0.26 / 叶 0.32</td><td>调用点</td><td>材质</td><td>超过 0.5 会盖过正面漫反射</td></tr>
         <tr><td>f0 分支</td><td>.020 / .032 / .055 / .04</td><td>调用点</td><td>材质</td><td>改它等于改材质定义，不是调色</td></tr>
         <tr><td>天空半球权重</td><td>0.25 / 0.75</td><td>skyIrradiance</td><td>物理近似</td><td>提高二次项 → 天光更集中在天顶</td></tr>
@@ -723,7 +732,8 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
     if(sss>0){
       back=sat(-rawNL);
       vs=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1]+V[2]*L[2])),3)*0.55+0.45;
-      sssL=sss*back*vs*(sunI/Math.PI);
+      var entryF=f0+(1-f0)*Math.pow(1-back,5);
+      sssL=sss*back*vs*(sunI/Math.PI)*(1-entryF);
     }
     return {NoV:NoV,NoL:NoL,NoH:NoH,VoH:VoH,D:D,Vis:Vis,F:F,
             diff:diff,spec:specL,sss:sssL,back:back,vs:vs,total:diff+specL+sssL,a:a};
@@ -774,7 +784,8 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
           if(sss>0){
             var backC=sat(-rawNL);
             var vsC=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1]+V[2]*L[2])),3)*0.55+0.45;
-            sssV=sss*backC*vsC*(sunI/Math.PI);
+            var entryF=f0+(1-f0)*pow5(backC);
+            sssV=sss*backC*vsC*(sunI/Math.PI)*(1-entryF);
           }
           var lum=(diffV+specV+sssV)*mix+amb;
           var cr=1-Math.exp(-Math.max(0,alb[0]*lum*0.5));
@@ -1037,12 +1048,14 @@ return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
     ctx.beginPath(); ctx.arc(ox+V[0]*R*vNow,oy-V[1]*R*vNow,4,0,Math.PI*2);
     ctx.fillStyle=C.warm; ctx.fill();
     /* 读数 */
-    var sssVal=sssK*back*vs*(5.65/Math.PI);
+    var entryF=0.04+(1-0.04)*Math.pow(1-back,5);
+    var sssVal=sssK*back*vs*(5.65/Math.PI)*(1-entryF);
     ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
     ctx.fillText("back = sat(−N·L) = "+back.toFixed(2),14,22);
     ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
     ctx.fillText("viewScatter = 0.55·(V·(−L))³+0.45 = "+vs.toFixed(2),14,42);
-    ctx.fillText("L_sss = albedo·sss·back·viewScatter·E/π = "+sssVal.toFixed(3),14,62);
+    ctx.fillText("1−F_entry = "+((1-entryF).toFixed(3))+"（f0=0.04，掠射时趋 0）",14,60);
+    ctx.fillText("L_sss = albedo·sss·back·viewScatter·(1−F_entry)·E/π = "+sssVal.toFixed(3),14,78);
   });
 
   /* =====================================================
