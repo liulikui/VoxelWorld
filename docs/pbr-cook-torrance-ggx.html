@@ -1,0 +1,1383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cook–Torrance + GGX：一束高光里的三层统计</title>
+<style>
+  :root{
+    --bg:#0f141b; --panel:#182029; --panel2:#1f2a35; --line:#2e3d4c;
+    --text:#e8eef4; --muted:#9fb2c2; --accent:#4fc3f7; --warm:#ffb74d;
+    --ok:#7ddc9a; --bad:#ff7b7b; --violet:#b78cff;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;
+    line-height:1.7}
+  a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(79,195,247,.3)}
+  a:hover{border-bottom-color:var(--accent)}
+  header{padding:34px 32px 22px;border-bottom:1px solid var(--line);
+    background:radial-gradient(900px 260px at 12% -20%,rgba(79,195,247,.16),transparent 70%)}
+  .kicker{font-size:12px;letter-spacing:.16em;color:var(--accent);text-transform:uppercase;margin-bottom:10px}
+  header h1{margin:0 0 10px;font-size:27px;letter-spacing:.3px;line-height:1.35}
+  header p.lede{margin:0;color:var(--muted);font-size:15px;max-width:980px}
+  header p.lede b{color:var(--text);font-weight:700}
+  nav.toc{position:sticky;top:0;z-index:5;background:rgba(15,20,27,.94);backdrop-filter:blur(6px);
+    border-bottom:1px solid var(--line);padding:9px 32px;display:flex;gap:6px 16px;flex-wrap:wrap;font-size:12.5px}
+  nav.toc a{color:var(--muted);text-decoration:none;white-space:nowrap}
+  nav.toc a:hover,nav.toc a:focus-visible{color:var(--accent)}
+  main{max-width:1180px;margin:0 auto;padding:8px 32px 72px}
+  section{margin-top:46px;scroll-margin-top:58px}
+  h2{font-size:19px;margin:0 0 8px;line-height:1.4}
+  h2 .no{display:inline-block;min-width:26px;height:26px;line-height:26px;text-align:center;border-radius:8px;
+    background:rgba(79,195,247,.15);color:var(--accent);font-size:14px;margin-right:8px;font-variant-numeric:tabular-nums}
+  h3{font-size:14.5px;margin:22px 0 6px;color:var(--text)}
+  p{margin:10px 0;color:var(--muted);font-size:14.5px}
+  p b,li b{color:var(--text);font-weight:700}
+  .sub{color:var(--muted);font-size:13.8px;max-width:1000px;margin:0 0 16px}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
+  @media(max-width:880px){.cards{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+  .card .k{font-size:11.5px;letter-spacing:.08em;color:var(--accent);display:block;margin-bottom:4px}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card p{margin:0;font-size:13px}
+  .box{background:#131a22;border:1px solid var(--line);border-radius:14px;padding:14px}
+  canvas.cv{width:100%;display:block;border-radius:10px;background:#0b1016}
+  .ctl{display:flex;align-items:center;gap:10px;margin-top:11px;font-size:12.5px;color:var(--muted);flex-wrap:wrap}
+  .ctl label{color:var(--text)}
+  input[type=range]{flex:1 1 160px;max-width:280px;accent-color:#4fc3f7;height:18px}
+  .val{font-variant-numeric:tabular-nums;color:var(--text);min-width:46px;font-size:12.5px}
+  .hint{color:#6f8496;font-size:12px}
+  .btn{background:#0b1016;border:1px solid var(--line);color:var(--text);border-radius:8px;
+    padding:6px 11px;font-size:12.5px;cursor:pointer;font-family:inherit}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.on{border-color:var(--accent);color:var(--accent);background:rgba(79,195,247,.1)}
+  .callout{background:var(--panel2);border-left:3px solid var(--accent);border-radius:10px;
+    padding:12px 16px;margin-top:16px;color:var(--muted);font-size:14px}
+  .callout.warn{border-left-color:var(--warm)}
+  .callout strong{color:var(--text)}
+  .callout p{margin:6px 0}
+  .formula{font-family:"Cambria Math","Latin Modern Math","Times New Roman",serif;
+    background:#0b1016;border:1px solid var(--line);border-radius:12px;
+    padding:16px 18px;margin:14px 0;overflow-x:auto;font-size:17px;color:#dfe9f2;text-align:center;white-space:nowrap}
+  .formula .frac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;margin:0 .22em}
+  .formula .frac .num{border-bottom:1px solid #7f93a6;padding:0 .4em}
+  .formula .frac .den{padding:0 .4em}
+  .formula i{font-style:italic}
+  .formula .tag{display:block;font-family:inherit;font-size:12.5px;color:#6f8496;margin-top:10px;white-space:normal}
+  .term{color:var(--accent)}
+  .term.g{color:var(--ok)}
+  .term.f{color:var(--warm)}
+  ul,ol{margin:10px 0 0;padding-left:20px;font-size:14.3px;color:var(--muted)}
+  li{margin:7px 0}
+  .tw{overflow-x:auto;margin-top:16px}
+  table{width:100%;border-collapse:collapse;font-size:13.8px}
+  th,td{border-bottom:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:700;font-size:12.5px;letter-spacing:.04em}
+  td:first-child{color:var(--text);white-space:nowrap}
+  td code,p code,li code{background:#0b1016;color:var(--accent);border-radius:4px;padding:1px 5px;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:.92em}
+  pre{margin:14px 0 0;background:#0b1016;border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+    overflow-x:auto;font-size:12.8px;line-height:1.65;color:#cfe0ee;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace}
+  pre .c{color:#6f8496}
+  pre .n{color:#ffb74d}
+  .foot{margin-top:44px;padding-top:16px;border-top:1px solid var(--line);color:#6f8496;font-size:12.5px}
+  .foot a{color:var(--accent);text-decoration:none}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--muted)}
+  .legend span::before{content:"";display:inline-block;width:10px;height:3px;border-radius:2px;
+    background:currentColor;margin-right:6px;vertical-align:middle}
+  .legend .l1{color:var(--accent)} .legend .l2{color:#7f93a6} .legend .l3{color:var(--warm)}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:880px){.split{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="kicker">体素项目 · 渲染原理文档</div>
+  <h1>Cook–Torrance + GGX：一束高光里的三层统计</h1>
+  <p class="lede">
+    <b>PBR 不是某一个公式，而是一组约束</b>：能量守恒、反射率用可测的物理量（F0）表达、材质与光照解耦。
+    在这组约束下，实时渲染几乎都用同一个分式——<b>Cook–Torrance 微表面模型</b>，
+    而 <b>GGX</b> 只是这个分式里“法线怎么分布”那一个分母项的具体选择。
+    下面每一层都配一张可以拖动、会自动播放的图，先用眼睛看懂，再回去看公式。
+  </p>
+</header>
+
+<nav class="toc">
+  <a href="#s-layers">① 三个词的关系</a>
+  <a href="#s-render">② 从渲染方程出发</a>
+  <a href="#s-micro">③ 微表面假设</a>
+  <a href="#s-ct">④ Cook–Torrance 分式</a>
+  <a href="#s-d">⑤ D：GGX</a>
+  <a href="#s-g">⑥ G：Smith</a>
+  <a href="#s-f">⑦ F：Schlick</a>
+  <a href="#s-ball">⑧ 合成一个球</a>
+  <a href="#s-energy">⑨ 能量去哪了</a>
+  <a href="#s-practice">⑩ 工程清单</a>
+  <a href="#s-project">⑪ 本项目落地</a>
+  <a href="#s-ref">⑫ 参考资料</a>
+</nav>
+
+<div class="callout" style="margin:16px 22px 0">
+  <p><strong>这一页和配套的两页：</strong>本页（原理篇）回答“这些公式为什么长这样”；完全零基础的读者建议先看 <a href="pbr-from-zero.html">入门篇（从一束光讲到 GGX）</a>；<a href="pbr-pipeline-implementation.html">实现篇</a>回答“它们在本项目的 pbrDirect / skyIrradiance / modelStudioPS 里落在哪一行、做了什么工程折中”。看代码前先看完 ③④⑤⑥⑦ 五节会顺很多。</p>
+</div>
+
+<main>
+
+<!-- ===== ① 术语分层 ===== -->
+<section id="s-layers">
+  <h2><span class="no">1</span>三个词不是并列关系，是三层</h2>
+  <p class="sub">大多数“讲不清 PBR”的场合，问题出在把 PBR、Cook–Torrance、GGX 当成三个可以互相替代的技术名。它们其实是一个套一个的层级。</p>
+
+  <div class="cards">
+    <div class="card">
+      <span class="k">第 1 层 · 约束</span>
+      <h3>PBR（物理基础渲染）</h3>
+      <p>一套“不许乱来”的规则：反射要能量守恒、参数要能对应真实测量（F0、折射率）、光照与材质分开、全部在线性空间里算。它不规定你写哪条公式。</p>
+    </div>
+    <div class="card">
+      <span class="k">第 2 层 · 模型</span>
+      <h3>Cook–Torrance（微表面）</h3>
+      <p>把粗糙表面看成无数微小平面镜，只算“光打上去、弹一次、进眼睛”的那部分。得到 <i>f</i> = <i>D·G·F</i> / (4 <i>N·L</i> <i>N·V</i>)，1982 年 Cook 与 Torrance 提出。</p>
+    </div>
+    <div class="card">
+      <span class="k">第 3 层 · 具体选择</span>
+      <h3>GGX（D 项之一）</h3>
+      <p>规定微表面法线如何分布：一个长尾的椭球分布。它决定高光是“小而硬”还是“大而糊”，以及糊的时候边缘还留多少拖尾。</p>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>名字</th><th>在公式里的位置</th><th>回答的问题</th><th>换成别的会怎样</th></tr></thead>
+      <tbody>
+        <tr><td>PBR</td><td>整条管线</td><td>这套材质参数是否自洽</td><td>换掉它就不是 PBR，而是“看着像”的经验模型</td></tr>
+        <tr><td>Cook–Torrance</td><td>镜面项 <i>f</i><sub>spec</sub></td><td>粗糙表面如何反射</td><td>可换成 Oren–Nayar（漫反射）、Ward（各向异性）</td></tr>
+        <tr><td>GGX / Trowbridge–Reitz</td><td><i>D</i>(<i>h</i>)</td><td>微面法线朝哪偏</td><td>可换成 Beckmann（高斯型）、Phong、Blinn</td></tr>
+        <tr><td>Smith</td><td><i>G</i>(<i>l</i>,<i>v</i>)</td><td>微面互相挡多少</td><td>可换成 V-cavity（掠射角会发暗、出错误高光）</td></tr>
+        <tr><td>Schlick</td><td><i>F</i>(<i>v·h</i>)</td><td>反射比例随角度怎么变</td><td>可换成精确 Fresnel（贵，电介质才准）</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>一个常被忽略的史实：</strong>GGX 这个形状最早由 Trowbridge 与 Reitz 在 1975 年给出（截断椭球的法线分布）。2007 年 Walter、Marschner、Li、Torrance 在研究粗糙折射时把它重新拿出来，命名为 GGX，并给出了配套的 Smith <i>G</i><sub>1</sub> 解析式和重要性采样公式——<b>今天实时渲染里说的“GGX”，通常指的是这套“分布 + 遮蔽 + 采样”的组合</b>，而不只是一个函数。</p>
+  </div>
+</section>
+
+<!-- ===== ② 渲染方程 ===== -->
+<section id="s-render">
+  <h2><span class="no">2</span>从渲染方程出发：PBR 只是它的一个务实解</h2>
+  <p class="sub">所有反射模型都在回答同一个积分：从半球各个方向来的光，各按什么权重、朝观察方向反射出去。</p>
+
+  <div class="formula">
+    <i>L</i><sub>o</sub>(<i>p</i>, <i>ω</i><sub>o</sub>) =
+    <span style="font-size:22px">∫</span><sub>Ω</sub>
+    <i>f</i><sub>r</sub>(<i>p</i>, <i>ω</i><sub>i</sub>, <i>ω</i><sub>o</sub>) ·
+    <i>L</i><sub>i</sub>(<i>p</i>, <i>ω</i><sub>i</sub>) ·
+    (<i>n</i> · <i>ω</i><sub>i</sub>) d<i>ω</i><sub>i</sub>
+    <span class="tag">f<sub>r</sub> = BRDF（材质），L<sub>i</sub> = 入射辐亮度（光照），n·ω<sub>i</sub> = 余弦投影，dω<sub>i</sub> = 半球上的立体角</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvHemi" class="cv" style="height:300px" aria-label="半球积分与余弦权重动画"></canvas>
+    <div class="ctl">
+      <span class="hint">动图：入射方向在半球上扫过，权重（余弦叶瓣）随之收缩；<b>掠射的入射光几乎不贡献能量</b>，这正是 (n·ω) 的作用。</span>
+    </div>
+  </div>
+
+  <p>三个要点决定了后面所有公式的形状：</p>
+  <ul>
+    <li><b>余弦不是“美术参数”。</b>它来自投影面积：一块斜面接收到的能量正比于它与光线方向的夹角余弦。少了它，球的明暗边界会变“方”。</li>
+    <li><b>BRDF 的量纲是 1/sr。</b>它描述“密度”，所以 Lambert 漫反射必须除以 π 才归一化：<code>albedo/π</code>。很多“颜色偏亮/偏灰”的 bug 就出在这个 π 上。</li>
+    <li><b>实时渲染把积分换成求和。</b>点光/平行光就是一个方向，积分退化成一次乘法：<code>L_o = f_r · L_i · (N·L)</code>；环境光才需要预过滤 + split-sum 近似。</li>
+  </ul>
+</section>
+
+<!-- ===== ③ 微表面 ===== -->
+<section id="s-micro">
+  <h2><span class="no">3</span>微表面假设：高光不是“亮点”，是统计比例</h2>
+  <p class="sub">Cook–Torrance 的全部魔法来自一个近似：把粗糙表面当成一堆随机朝向的小平面镜，并且只算单次反射。拖动粗糙度，看反射光怎么从“一束”散成“一片”。</p>
+
+  <div class="box">
+    <canvas id="cvMicro" class="cv" style="height:310px" aria-label="微表面剖面与反射光线动画"></canvas>
+    <div class="ctl">
+      <label for="rMicro">roughness</label>
+      <input id="rMicro" type="range" min="0.03" max="1" step="0.01" value="0.3">
+      <span class="val" data-for="rMicro" data-dp="2"></span>
+      <span class="hint">亮色光线 = 反射方向落进视线锥内的微面，它们才是高光的来源</span>
+    </div>
+  </div>
+
+  <p>由此得到三条推论，也正好对应 <i>D</i>、<i>G</i>、<i>F</i> 三个因子：</p>
+  <ol>
+    <li><b>有多少微面“朝向刚好”？</b> 若半程向量 <i>h</i> = normalize(<i>l</i>+<i>v</i>) 是理想反射法线，那么只有法线接近 <i>h</i> 的微面能把光送进眼睛。这个“朝向密度”就是 <i>D</i>(<i>h</i>)。</li>
+    <li><b>这些微面有没有被别的微面挡住？</b> 掠射角时，凸起会挡住凹处。可见比例就是 <i>G</i>。没有它，掠射角的高光会因分母 (4 <i>N·L</i> <i>N·V</i>) 趋零而爆掉。</li>
+    <li><b>每个微面反射多少？</b> 微面虽小，仍是真实的界面，遵循 Fresnel：垂直看反射少，掠射看几乎全反射。这就是 <i>F</i>。</li>
+  </ol>
+
+  <div class="callout warn">
+    <p><strong>微表面模型的边界条件：</strong>微面远小于一个像素；只考虑单次反射（多次弹射的能量被丢掉，见第 9 节）；微面之间不互相照亮。它擅长金属、塑料、岩石、漆面，不擅长次表面散射（皮肤、蜡）和极粗糙的天鹅绒。</p>
+  </div>
+</section>
+
+<!-- ===== ④ Cook–Torrance ===== -->
+<section id="s-ct">
+  <h2><span class="no">4</span>Cook–Torrance：一个分母是几何、三个分子是统计</h2>
+  <p class="sub">把微表面假设写成解析式，就得到 PBR 里被抄得最多的那一行。</p>
+
+  <div class="formula">
+    <i>f</i><sub>r</sub>(<i>l</i>, <i>v</i>) =
+    <span class="frac">
+      <span class="num"><span class="term">D</span>(<i>h</i>) · <span class="term g">G</span>(<i>l</i>,<i>v</i>) · <span class="term f">F</span>(<i>v</i>,<i>h</i>)</span>
+      <span class="den">4 (<i>n</i>·<i>l</i>)(<i>n</i>·<i>v</i>)</span>
+    </span>
+    <span class="tag">D = 法线分布（GGX）　G = 遮蔽-阴影（Smith）　F = 菲涅尔（Schlick）　分母 4 来自半程向量变换的雅可比，不是凑的</span>
+  </div>
+
+  <p>分母那个 <b>4</b> 值得单独说一句：从“出射方向 <i>v</i> 的立体角”换到“微面法线 <i>h</i> 的立体角”时，雅可比是 1/(4 <i>v·h</i>)，代入 <i>v·h</i> = <i>n·l</i> = <i>n·v</i>（镜面反射几何下三者相等）就得到 4(<i>n·l</i>)(<i>n·v</i>)。推导在 Walter 2007 的第 4.1 节，Cook–Torrance 原文里这个常数写作 π（因为当时 <i>D</i> 的归一化方式不同）——<b>抄代码时看到 1/π 的版本不必惊讶，先看它 D 的定义</b>。</p>
+
+  <div class="split">
+    <div class="box">
+      <canvas id="cvHalf" class="cv" style="height:280px" aria-label="半程向量与高光强度动画"></canvas>
+      <div class="ctl"><span class="hint">动图：光源绕表面转，半程向量 <i>H</i> 随之移动；只有 <i>H</i> 贴近法线 <i>N</i> 时 <i>D</i>(<i>N·H</i>) 才飙升——<b>高光出现在“镜面反射方向”，不是“光的方向”</b>。</span></div>
+    </div>
+    <div class="box">
+      <canvas id="cvPipeline" class="cv" style="height:280px" aria-label="D G F 三项在不同角度下的分工"></canvas>
+      <div class="ctl"><span class="hint">动图：同一个材质在掠射过程中，三项各自的变化曲线。D 决定形状、G 决定衰减、F 决定边缘亮度。</span></div>
+    </div>
+  </div>
+
+  <p>最后合成时还有一步容易漏：<b>漫反射要乘 (1 − F)</b>。金属的 F 接近自身颜色、几乎没有折射进内部的能量，所以金属没有漫反射；电介质反射掉的那部分也不能再算作漫反射。<code>kD = (1 − F)(1 − metallic)</code> 是把这条约束写进代码的最短形式。</p>
+</section>
+
+<!-- ===== ⑤ D / GGX ===== -->
+<section id="s-d">
+  <h2><span class="no">5</span>D 项：GGX 的全部特点是“尾巴长”</h2>
+  <p class="sub">D 是微面法线的概率密度（按投影面积归一化）：∫ D(h)(n·h) dω<sub>h</sub> = 1。它决定高光的宽度与轮廓。</p>
+
+  <div class="formula">
+    <i>D</i><sub>GGX</sub>(<i>h</i>) =
+    <span class="frac">
+      <span class="num"><i>α</i><sup>2</sup></span>
+      <span class="den">π [ (<i>n</i>·<i>h</i>)<sup>2</sup>(<i>α</i><sup>2</sup> − 1) + 1 ]<sup>2</sup></span>
+    </span>
+    <span class="tag">α = 粗糙度（工程上常取 α = roughness²）。h→n 时 D = 1/(π α²)；h→90° 时 D ∝ α²/(π tan⁴θ)，按 1/θ⁴ 衰减</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvNDF" class="cv" style="height:310px" aria-label="GGX 与 Beckmann 法线分布曲线动画"></canvas>
+    <div class="ctl">
+      <label for="rNdf">roughness</label>
+      <input id="rNdf" type="range" min="0.05" max="1" step="0.01" value="0.35">
+      <span class="val" data-for="rNdf" data-dp="2"></span>
+      <span class="hint">纵轴为 log₁₀ D；虚线是 Beckmann 分布</span>
+    </div>
+    <div class="legend"><span class="l1">GGX（长尾）</span><span class="l2">Beckmann（高斯尾）</span><span class="l3">当前角度标记</span></div>
+  </div>
+
+  <p><b>为什么强调尾巴？</b>因为高光的外圈就是尾巴。Beckmann 是高斯型，尾部掉得极快，于是“粗糙金属”会显得高光收得太干净、边缘发假；GGX 的 1/θ⁴ 长尾让高光核心窄、外圈拖得远，粗糙表面的“湿感/金属感”才成立。这也是 2007 年那篇论文的实测结论：对喷砂玻璃，GGX 对微面分布的拟合明显优于 Beckmann。</p>
+
+  <div class="box" style="margin-top:16px">
+    <canvas id="cvPolar" class="cv" style="height:320px" aria-label="固定视角下的高光叶瓣极坐标动画"></canvas>
+    <div class="ctl">
+      <label for="rPolar">roughness</label>
+      <input id="rPolar" type="range" min="0.05" max="1" step="0.01" value="0.25">
+      <span class="val" data-for="rPolar" data-dp="2"></span>
+      <span class="hint">视角固定在 58°；虚线 = 理想镜面反射方向。注意高光峰值并不严格落在虚线上（off-specular peak）</span>
+    </div>
+  </div>
+
+  <p>把视角固定、让光绕着转，就得到这张极坐标图：入射叶瓣被压扁、被拉长，峰值还会向掠射方向偏一点。这个偏移量是微表面模型的自然结果（雅可比与遮蔽共同作用），现实中的粗糙表面同样如此——这也是为什么“用 Phong 硬凑高光位置”在掠射角总会对不上。</p>
+</section>
+
+<!-- ===== ⑥ G / Smith ===== -->
+<section id="s-g">
+  <h2><span class="no">6</span>G 项：掠射角不是变亮，是被挡住了</h2>
+  <p class="sub">分母 4(n·l)(n·v) 在掠射时会趋近 0。物理上并不会出现无限亮，因为视线越平，看到的微面越少——补上这个“看得见的面积比例”的就是 G。</p>
+
+  <div class="formula">
+    <i>G</i><sub>1</sub>(<i>v</i>) =
+    <span class="frac">
+      <span class="num">2 (<i>n</i>·<i>v</i>)</span>
+      <span class="den">(<i>n</i>·<i>v</i>) + √( <i>α</i><sup>2</sup> + (1 − <i>α</i><sup>2</sup>)(<i>n</i>·<i>v</i>)<sup>2</sup> )</span>
+    </span>
+    <span class="tag">分离式：G = G₁(l)·G₁(v)。高度相关式（更准、实时更常用）：V = 0.5 / ( (n·l)√((n·v)²(1−α²)+α²) + (n·v)√((n·l)²(1−α²)+α²) )，且 f = D·V·F</span>
+  </div>
+
+  <div class="split">
+    <div class="box">
+      <canvas id="cvShadow" class="cv" style="height:280px" aria-label="微表面可见比例随视角变化动画"></canvas>
+      <div class="ctl"><span class="hint">动图：绿点 = 从该方向仍能看见的微表面，红点 = 被前方凸起挡住。实时统计出的可见比例与 Smith 解析值几乎重合。</span></div>
+    </div>
+    <div class="box">
+      <canvas id="cvG" class="cv" style="height:280px" aria-label="G 随角度变化曲线动画"></canvas>
+      <div class="ctl">
+        <label for="rG">roughness</label>
+        <input id="rG" type="range" min="0.05" max="1" step="0.01" value="0.4">
+        <span class="val" data-for="rG" data-dp="2"></span>
+      </div>
+    </div>
+  </div>
+
+  <p>三个实践结论：</p>
+  <ul>
+    <li><b>别用 V-cavity。</b>它把微表面当成 V 形槽，等于“法线贴图”而不是“位移”，掠射角的高光形状是错的（Heitz 2014 的结论）。Smith 才是与真实高度场一致的模型。</li>
+    <li><b>用高度相关形式。</b>把 G/(4 N·L N·V) 合并成 V，是一次除法和两个 sqrt，比分开算 G 更快也更稳，Karis 与 Filament 都采用它——本项目代码用的正是这一支。</li>
+    <li><b>G 几乎不影响正面。</b>曲线在 0–50° 基本贴着 1，只有掠射才掉。所以“粗糙度调大导致整体变暗”不是 G 造成的，是 D 的峰值下降 + 单散射能量丢失。</li>
+  </ul>
+</section>
+
+<!-- ===== ⑦ F / Schlick ===== -->
+<section id="s-f">
+  <h2><span class="no">7</span>F 项：F0 是材质唯一必须记住的数字</h2>
+  <p class="sub">Fresnel 描述“反射多少、进入介质多少”。Schlick 用一条五次曲线把精确解压成两次运算，误差在可见范围内可以接受。</p>
+
+  <div class="formula">
+    <i>F</i>(<i>θ</i>) = <i>F</i><sub>0</sub> + (1 − <i>F</i><sub>0</sub>)(1 − cos <i>θ</i>)<sup>5</sup>
+    <span class="tag">θ 是视线与微面法线（半程向量）的夹角：用 (v·h)，不要用 (n·v)——这是最常见的错</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvF" class="cv" style="height:290px" aria-label="菲涅尔曲线与边缘光动画"></canvas>
+    <div class="ctl">
+      <label for="rF0">F0</label>
+      <input id="rF0" type="range" min="0.01" max="0.2" step="0.005" value="0.04">
+      <span class="val" data-for="rF0" data-dp="3"></span>
+      <span class="hint">右侧球体：正面看只有 F0，边缘趋向 1</span>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>材质</th><th>折射率 / 反射率</th><th>F0</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>水</td><td>1.33</td><td>≈ 0.02</td><td>几乎全透，只有掠射才有反光</td></tr>
+        <tr><td>塑料、玻璃、漆</td><td>1.5</td><td>≈ 0.04</td><td>电介质的默认值，白色高光</td></tr>
+        <tr><td>宝石</td><td>1.8–2.4</td><td>0.08–0.17</td><td>仍是有色高光的“白”反射</td></tr>
+        <tr><td>金</td><td>—</td><td>(1.00, 0.77, 0.34)</td><td>金属的 F0 就是它的颜色，没有漫反射</td></tr>
+        <tr><td>铜</td><td>—</td><td>(0.96, 0.64, 0.54)</td><td>比金偏红，环境光下很明显</td></tr>
+        <tr><td>铁 / 铝</td><td>—</td><td>(0.56, 0.57, 0.58)</td><td>灰白，低饱和</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>Schlick 的脾气：</strong>它假设 F→1 于 90°，对电介质非常准；对金属误差更大（金属的 Fresnel 曲线更平），但实时渲染里通常照用——因为误差低于材质贴图的精度。<b>别在掠射角相信它的绝对值，只信它的趋势。</b></p>
+  </div>
+</section>
+
+<!-- ===== ⑧ 球 ===== -->
+<section id="s-ball">
+  <h2><span class="no">8</span>合起来：一个可以拖着玩的球</h2>
+  <p class="sub">下面这颗球是逐像素在 CPU 上实时算的 Cook–Torrance GGX：一个环绕的平行光 + 一层解析天空环境光。拖动 metallic / roughness，看同一套公式如何覆盖金属、塑料、陶瓷。</p>
+
+  <div class="box">
+    <canvas id="cvSphere" class="cv" style="height:400px" aria-label="实时 Cook-Torrance GGX 材质球"></canvas>
+    <div class="ctl">
+      <label for="rRough">roughness</label>
+      <input id="rRough" type="range" min="0.02" max="1" step="0.01" value="0.3">
+      <span class="val" data-for="rRough" data-dp="2"></span>
+      <label for="rMet" style="margin-left:10px">metallic</label>
+      <input id="rMet" type="range" min="0" max="1" step="0.01" value="0">
+      <span class="val" data-for="rMet" data-dp="2"></span>
+      <label for="rF0b" style="margin-left:10px">F0</label>
+      <input id="rF0b" type="range" min="0.02" max="0.12" step="0.005" value="0.04">
+      <span class="val" data-for="rF0b" data-dp="3"></span>
+    </div>
+    <div class="ctl">
+      <span class="hint">预设：</span>
+      <button class="btn" data-preset="plastic">白塑料</button>
+      <button class="btn" data-preset="gold">黄金</button>
+      <button class="btn" data-preset="copper">紫铜</button>
+      <button class="btn" data-preset="ceramic">陶瓷</button>
+      <button class="btn" data-preset="iron">铸铁</button>
+      <span class="hint" id="ballNote"></span>
+    </div>
+  </div>
+
+  <p>试三个对照：<b>把 roughness 从 0.05 推到 0.9</b>（高光先变宽再整体变暗，暗的那部分是单散射丢失的能量）；<b>把 metallic 从 0 推到 1</b>（漫反射消失，反射颜色从“白高光”变成“材质本色”）；<b>只在掠射位置看边缘</b>（Fresnel 让所有材质边缘都变亮，塑料也像镜子）。</p>
+</section>
+
+<!-- ===== ⑨ 能量 ===== -->
+<section id="s-energy">
+  <h2><span class="no">9</span>能量守恒：GGX+Smith 会吃掉一部分光</h2>
+  <p class="sub">单次散射的微表面模型在粗糙表面上会漏能：光线在微面之间多弹几次才出去，这些路径没有被算。这是 GGX 的已知缺陷，不是 bug。</p>
+
+  <div class="box">
+    <canvas id="cvEnergy" class="cv" style="height:310px" aria-label="单散射方向反照率与能量损失曲线"></canvas>
+    <div class="ctl"><span class="hint">曲线由本页在浏览器里对 f·cosθ 做数值积分得到（F=1 的白炉测试），不是引用的截图；红线 = 1 减去方向反照率，即丢失的能量占比。</span></div>
+  </div>
+
+  <p>把 F 设为 1（完全镜面反射体）放进均匀白光环境里做“白炉测试”，理想情况下球应该看不见——因为它既不吸光也不透光。单散射 GGX 做不到：粗糙度越高，球越暗。方向反照率 <i>E</i><sub>ss</sub> 从 1 往下掉，缺口就是多次散射的能量。</p>
+
+  <h3>三条常见的补偿路线</h3>
+  <ul>
+    <li><b>不补。</b>很多产品项目就接受这点变暗，用色彩分级找回来。代价是“粗糙金属偏灰”，同一材质的粗糙度一变，亮度就漂。</li>
+    <li><b>解析补一个多次散射叶瓣。</b>Fdez-Agüera 2019 的做法：把缺口 <i>E</i><sub>ms</sub> = 1 − <i>E</i><sub>ss</sub> 当成一个额外项加回镜面项，几乎零成本，白炉测试立刻变白。Filament、UE 的后继版本都提供类似开关。</li>
+    <li><b>在 IBL 里吸收。</b>预过滤环境图时按同一套 <i>E</i><sub>ss</sub> 做能量重标定（split-sum 的 DFG 查找表本身就带这个信息的一部分）。</li>
+  </ul>
+
+  <div class="callout warn">
+    <p><strong>注意区分两种“暗”：</strong>D 峰值下降导致的暗是<b>正确</b>的（高光散开、总能量仍应守恒）；单散射丢能导致的暗是<b>错误</b>的。前者调 roughness 就该发生，后者需要补偿。</p>
+  </div>
+</section>
+
+<!-- ===== ⑩ 工程清单 ===== -->
+<section id="s-practice">
+  <h2><span class="no">10</span>工程清单：把公式写进 shader 时最容易错的 9 件事</h2>
+  <p class="sub">这一节是从“能算出来”到“看起来对”的距离。</p>
+
+  <ol>
+    <li><b>α 用 roughness²。</b>艺术家滑杆是感知线性的，物理宽度是二次的。直接拿 roughness 当 α，会让你在 0.3–0.6 区间怎么调都“不对劲”。</li>
+    <li><b>F 用 v·h，不是 n·v。</b>Fresnel 描述的是微面与视线的关系；用 n·v 会让球心的高光也带上边缘亮度。</li>
+    <li><b>H 要归一化，并防退化。</b>L ≈ −V 时 H 长度趋零；<code>max(len, 1e-5)</code> 一行能省掉半夜的 NaN。</li>
+    <li><b>N·V 钳到 ≥1e-4。</b>同时 N·L ≤ 0 的分支要早退，别让 D 在背面算出天文数字。</li>
+    <li><b>漫反射乘 (1 − F)，不是乘常数 kD。</b>这是能量守恒的最小实现；金属再加 <code>(1 − metallic)</code>。</li>
+    <li><b>优先用高度相关的 V。</b>分离式 G 在掠射角会让高光“断层”，合并式只多一个 sqrt。</li>
+    <li><b>线性空间算，最后 tone map + gamma。</b>把 sRGB 贴图当线性用，是最常见的“颜色发灰”来源。</li>
+    <li><b>环境光与直接光的参数必须来自同一套材质。</b>否则金属在阳光下和天空下像两种材质——这正是 PBR 要解决的问题。</li>
+    <li><b>法线贴图会破坏 G 的假设。</b>像素级法线扰动不代表真实几何，遮蔽关系对不上；掠射角的高光会偏亮。工业界的做法是用法线方差估计来校正粗糙度（specular anti-aliasing）。</li>
+  </ol>
+</section>
+
+<!-- ===== ⑪ 项目落地 ===== -->
+<section id="s-project">
+  <h2><span class="no">11</span>本项目里的落地：src/shaders/sky_lighting.hlsli</h2>
+  <p class="sub">体素项目已经用同一支模型做直接光。下面是现有实现，逐行对应本文的公式——顺手标出它做了哪些工程折中。</p>
+
+  <pre><span class="c">// Cook-Torrance GGX microfacet BRDF with energy-conserving diffuse + foliage SSS.</span>
+float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float f0Val,float sss,bool thinGrass) {
+    const float NdotV=max(dot(N,V),1e-4);
+    const float rawNdotL=dot(N,L);
+    const float NdotL=saturate(rawNdotL);
+    const float3 H=normalize(V+L);
+    const float NdotH=saturate(dot(N,H));
+    const float VdotH=saturate(dot(V,H));
+    const float r=clamp(roughness,.045,1.0);
+    const float a=r*r, a2=a*a;                              <span class="c">// α=rough², α²</span>
+    const float dDen=NdotH*NdotH*(a2-1.0)+1.0;
+    const float D=a2/max(3.14159265*dDen*dDen,1e-6);        <span class="c">// D_GGX</span>
+    const float gv=NdotL*sqrt(NdotV*NdotV*(1.0-a2)+a2);
+    const float gl=NdotV*sqrt(NdotL*NdotL*(1.0-a2)+a2);
+    const float Vis=0.5/max(gv+gl,1e-5);                    <span class="c">// V = G/(4·NoL·NoV)，Smith 相关式</span>
+    const float F=f0Val+(1.0-f0Val)*pow(1.0-VdotH,5.0);     <span class="c">// Schlick，注意是 VdotH</span>
+    const float spec=D*Vis*F;
+    const float diffNdotL=thinGrass ? lerp(NdotL,saturate((rawNdotL+.47)/1.47),.78) : NdotL;
+    const float sunIrradiance=5.65;
+    float3 direct=((1.0-F)/3.14159265)*albedo*(diffNdotL*sunIrradiance)+spec*(NdotL*sunIrradiance);
+    if (sss&gt;0.0) {
+        const float back=saturate(-rawNdotL);
+        const float viewScatter=pow(saturate(dot(V,-L)),3.0)*.55+.45;
+        direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));
+    }
+    return direct;
+}</pre>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>代码</th><th>对应的理论</th><th>评价</th></tr></thead>
+      <tbody>
+        <tr><td><code>r=clamp(roughness,.045,1)</code></td><td>α→0 时 D 趋于 δ 函数，数值上会爆</td><td>合理下限；0.045 相当于“几乎镜面但不产生无穷”</td></tr>
+        <tr><td><code>a=r*r</code></td><td>感知粗糙度 → 物理宽度</td><td>与 UE4 / Filament 的参数化一致</td></tr>
+        <tr><td><code>D=a2/(π dDen²)</code></td><td>GGX / Trowbridge–Reitz NDF</td><td>与本文公式逐字对应</td></tr>
+        <tr><td><code>Vis=0.5/(gv+gl)</code></td><td>Smith 高度相关遮蔽，已除过 4NoLNoV</td><td>正确且省一次除法；别再把 spec 乘 1/(4NoLNoV)</td></tr>
+        <tr><td><code>F=f0+(1-f0)(1-VoH)⁵</code></td><td>Schlick 近似</td><td>正确；f0Val 由材质给，电介质 0.04、金属本色</td></tr>
+        <tr><td><code>(1-F)/π·albedo</code></td><td>能量守恒的 Lambert 漫反射</td><td>正确，且没有额外的 kD 系数导致重复扣减</td></tr>
+        <tr><td><code>thinGrass / sss</code></td><td>植被透光与背光散射</td><td>不属于微表面模型，是叠加的经验项；两处都乘了 1/π，量纲对得上</td></tr>
+        <tr><td>缺少多次散射补偿</td><td><i>E</i><sub>ms</sub> = 1 − <i>E</i><sub>ss</sub></td><td>高粗糙度金属会偏暗；若后续加，只需在 D·V 后乘一个 <i>E</i><sub>ss</sub> 相关项</td></tr>
+        <tr><td>环境镜面用解析天空 + <code>(1−0.55r)</code> 衰减</td><td>替代预过滤 cubemap</td><td>廉价且可控，但不是严格的 IBL；换真实环境图时要改走 split-sum</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>如果要继续往前推，优先级建议</h3>
+  <ul>
+    <li><b>P0 · 多散射补偿</b>：高粗糙度金属偏灰是最容易被一眼看出的偏差，且几乎零成本。</li>
+    <li><b>P1 · roughness 的法线方差校正</b>：体素面 + 细节法线叠加时，掠射角高光会偏亮，这是当前 <code>applyLayeredSurface</code> 最容易暴露的地方。</li>
+    <li><b>P2 · 预过滤环境 + split-sum</b>：一旦要反射云层/水体/天空的真实颜色，解析梯度就不够了。</li>
+  </ul>
+
+  <div class="callout">
+    <p><strong>一句话总结这一节：</strong>现有 <code>pbrDirect</code> 已经是标准的 “GGX + Smith 相关 V + Schlick + 能量守恒 Lambert”，没有结构性问题；剩下的差距集中在<b>多次散射</b>与<b>环境光</b>两块，而不是 BRDF 本身。</p>
+  </div>
+</section>
+
+<!-- ===== ⑫ 参考资料 ===== -->
+<section id="s-ref">
+  <h2><span class="no">12</span>参考资料</h2>
+  <p class="sub">按“先读哪个”排序；每条都注明它解决什么问题，避免上去就啃 100 页论文。同一份清单（含公式速查与阅读路线）也写进了 <code>docs/pbr-references.md</code>。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>#</th><th>文献</th><th>看什么</th><th>链接</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Cook &amp; Torrance, <i>A Reflectance Model for Computer Graphics</i>, ACM TOG 1(1), 1982</td><td>微表面模型的原始分式；D/G/F 的分工从哪来</td><td><a href="https://doi.org/10.1145/357290.357293">doi:10.1145/357290.357293</a></td></tr>
+        <tr><td>2</td><td>Walter, Marschner, Li &amp; Torrance, <i>Microfacet Models for Refraction through Rough Surfaces</i>, EGSR 2007</td><td>GGX 的命名与定义、Smith G₁ 解析式、采样公式；第 5.2 节是手册</td><td><a href="https://www.cs.cornell.edu/~srm/publications/EGSR07-btdf.pdf">cornell.edu PDF</a></td></tr>
+        <tr><td>3</td><td>Karis, <i>Real Shading in Unreal Engine 4</i>, SIGGRAPH 2013 course</td><td>实时化落地的标准答案：α=rough²、Smith 相关 V、split-sum、EnvBRDF 拟合</td><td><a href="https://blog.selfshadow.com/publications/s2013-shading-course/karis/s2013_pbs_epic_notes_v2.pdf">selfshadow PDF</a></td></tr>
+        <tr><td>4</td><td>Burley, <i>Physically-Based Shading at Disney</i>, SIGGRAPH 2012 course</td><td>从测量数据出发的材质参数化；metallic/roughness 工作流的来源</td><td><a href="https://media.disneyanimation.com/uploads/production/publication_asset/48/asset/s2012_pbs_disney_brdf_notes_v3.pdf">disneyanimation PDF</a></td></tr>
+        <tr><td>5</td><td>Heitz, <i>Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs</i>, JCGT 3(2), 2014</td><td>G 项为什么必须与高度场一致；V-cavity 错在哪；可见法线分布</td><td><a href="https://hal.inria.fr/hal-01024289/file/Heitz2014Microfacet.pdf">inria PDF</a></td></tr>
+        <tr><td>6</td><td>Heitz, <i>Sampling the GGX Distribution of Visible Normals</i>, JCGT 7(4), 2018</td><td>VNDF 采样：离线/路径追踪里降噪的关键；实时 IBL 也受益</td><td><a href="https://jcgt.org/published/0007/04/01/paper.pdf">jcgt PDF</a></td></tr>
+        <tr><td>7</td><td>Lagarde &amp; de Rousiers, <i>Moving Frostbite to PBR</i>, SIGGRAPH 2014</td><td>工程实践与验证方法：能量守恒的 Disney 漫反射、IBL 的坑</td><td><a href="https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/course-notes-moving-frostbite-to-pbr-v2.pdf">EA PDF</a></td></tr>
+        <tr><td>8</td><td>Fdez-Agüera, <i>A Multiple-Scattering Microfacet Model for Real-Time IBL</i>, JCGT 8(1), 2019</td><td>用 E_ms = 1 − E_ss 做零成本能量补偿；白炉测试</td><td><a href="https://www.jcgt.org/published/0008/01/03/paper.pdf">jcgt PDF</a></td></tr>
+        <tr><td>9</td><td>Filament 渲染文档（Google）</td><td>可直接抄的 GLSL 片段：D_GGX / V_SmithGGXCorrelated / F_Schlick 与参数化说明</td><td><a href="https://google.github.io/filament/main/filament.html">filament.html</a></td></tr>
+        <tr><td>10</td><td>LearnOpenGL · PBR 理论（中文）</td><td>入门最省时间的一篇；公式逐项配图</td><td><a href="https://learnopengl-cn.github.io/07%20PBR/01%20Theory/">learnopengl-cn</a></td></tr>
+        <tr><td>11</td><td>Schlick, <i>An Inexpensive BRDF Model for Physically-Based Rendering</i>, CGF 13(3), 1994</td><td>Schlick 近似的出处（F 与 D 都可近似）</td><td><a href="https://doi.org/10.1111/1467-8659.1330233">doi:10.1111/1467-8659.1330233</a></td></tr>
+        <tr><td>12</td><td>Akenine-Möller 等, <i>Real-Time Rendering</i> 4th ed., 第 9 章</td><td>把 BRDF、微表面、IBL 串成体系的教科书章节</td><td><a href="https://www.realtimerendering.com/">realtimerendering.com</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>阅读路线（约半天）：</strong>先 10（30 分钟建立直觉）→ 3 的前 20 页（学会工程写法）→ 2 的第 5 节（GGX 的定义与 G₁）→ 5 的第 1–3 节（纠正对 G 的误解）→ 8（知道自己的模型缺什么）。1 和 4 当字典，不必通读。</p>
+  </div>
+</section>
+
+<div class="foot">
+  所有曲线由本页在浏览器内实时计算（GGX / Beckmann / Smith / Schlick 均为原式），数值积分部分为逐像素求和的近似结果，用于建立直觉，不作为测量数据引用。公式与结论依据见第 12 节。<br>
+  <b>系列：</b>入门篇 <a href="pbr-from-zero.html">从零讲起</a> → 本篇（原理） → <a href="pbr-pipeline-implementation.html">实现篇：本项目 pbrDirect / skyIrradiance / modelStudioPS 三条链路逐行对照</a> · 文献清单 <code>docs/pbr-references.md</code><br>
+  体素项目 · 渲染文档 · 2026-12-15
+</div>
+
+</main>
+
+<script>
+(function(){
+  "use strict";
+  var RM = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var C = {bg:"#0b1016", grid:"rgba(124,196,255,.12)", axis:"rgba(159,178,194,.35)",
+           text:"#9fb2c2", dim:"#6f8496", accent:"#4fc3f7", warm:"#ffb74d",
+           green:"#7ddc9a", violet:"#b78cff", red:"#ff7b7b"};
+  var DEG = Math.PI/180;
+  var scenes = [];
+
+  /* ---------- 基础工具 ---------- */
+  function clamp(x,a,b){ return x<a?a:(x>b?b:x); }
+  function sat(x){ return clamp(x,0,1); }
+  function pow5(x){ var y=1-x; return y*y*y*y*y; }
+
+  function D_GGX(NoH, a){ var a2=a*a; var d=NoH*NoH*(a2-1)+1; return a2/(Math.PI*d*d); }
+  function D_Beck(NoH, a){
+    var c2=Math.max(NoH*NoH,1e-6), t2=(1-c2)/c2;
+    return Math.exp(-t2/(a*a))/(Math.PI*a*a*c2*c2);
+  }
+  function G1(NoV, a){
+    var a2=a*a;
+    return 2*NoV/(NoV+Math.sqrt(a2+(1-a2)*NoV*NoV));
+  }
+  function V_Smith(NoV, NoL, a){
+    var a2=a*a;
+    var gv=NoL*Math.sqrt(NoV*NoV*(1-a2)+a2);
+    var gl=NoV*Math.sqrt(NoL*NoL*(1-a2)+a2);
+    return 0.5/Math.max(gv+gl,1e-6);
+  }
+
+  function makeScene(id, draw, opts){
+    var cv=document.getElementById(id); if(!cv) return null;
+    var s={cv:cv, ctx:cv.getContext("2d"), draw:draw, w:1, h:1, visible:true, opts:opts||{}, data:null};
+    function resize(){
+      var r=cv.getBoundingClientRect();
+      var d=Math.min(2, window.devicePixelRatio||1);
+      s.w=Math.max(1,Math.round(r.width)); s.h=Math.max(1,Math.round(r.height));
+      cv.width=Math.round(s.w*d); cv.height=Math.round(s.h*d);
+      s.ctx.setTransform(d,0,0,d,0,0);
+      s.data=null;
+    }
+    s.resize=resize;
+    if(window.ResizeObserver){ new ResizeObserver(resize).observe(cv); } else { window.addEventListener("resize",resize); }
+    resize();
+    if("IntersectionObserver" in window){
+      new IntersectionObserver(function(en){ s.visible=en[0].isIntersecting; },{rootMargin:"80px"}).observe(cv);
+    }
+    scenes.push(s);
+    return s;
+  }
+
+  /* 控件数值显示 */
+  function initRanges(){
+    var inputs=document.querySelectorAll("input[type=range]");
+    for(var i=0;i<inputs.length;i++){
+      (function(inp){
+        var out=document.querySelector('[data-for="'+inp.id+'"]');
+        var dp=parseInt(inp.dataset.dp||"2",10);
+        function upd(){ if(out) out.textContent=(+inp.value).toFixed(dp); }
+        inp.addEventListener("input",upd); upd();
+      })(inputs[i]);
+    }
+  }
+
+  /* =====================================================
+     ① 半球积分 / 余弦权重
+     ===================================================== */
+  makeScene("cvHemi", function(ctx,w,h,t){
+    var ox=w*0.5, oy=h-46, R=Math.min(w*0.40,h*0.70);
+    ctx.clearRect(0,0,w,h);
+    /* 地面 */
+    ctx.strokeStyle="rgba(159,178,194,.5)"; ctx.lineWidth=1.5;
+    ctx.beginPath(); ctx.moveTo(ox-R*1.25,oy); ctx.lineTo(ox+R*1.25,oy); ctx.stroke();
+    /* 半球网格 */
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var k=1;k<=3;k++){
+      ctx.beginPath(); ctx.ellipse(ox,oy,R*k/3,R*k/3*0.32,0,Math.PI,2*Math.PI); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(ox,oy,R,Math.PI,2*Math.PI); ctx.stroke();
+    for(var m=-2;m<=2;m++){
+      var mr=m*30*DEG;
+      ctx.beginPath(); ctx.moveTo(ox,oy);
+      ctx.lineTo(ox+R*Math.sin(mr),oy-R*Math.cos(mr)); ctx.stroke();
+    }
+    /* 余弦叶瓣 */
+    ctx.beginPath();
+    for(var d=-88;d<=88;d+=2){
+      var th=d*DEG, rr=R*Math.cos(th)*0.96;
+      var px=ox+Math.sin(th)*rr, py=oy-Math.cos(th)*rr;
+      if(d===-88) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath();
+    ctx.fillStyle="rgba(79,195,247,.14)"; ctx.fill();
+    ctx.strokeStyle="rgba(79,195,247,.65)"; ctx.lineWidth=1.5; ctx.stroke();
+    /* 扫描光源 */
+    var ang=(58+32*Math.sin(t*0.7))*DEG;
+    var lx=ox+Math.sin(ang)*R*1.12, ly=oy-Math.cos(ang)*R*1.12;
+    var ex=ox+Math.sin(ang)*R*Math.cos(ang)*0.96, ey=oy-Math.cos(ang)*R*Math.cos(ang)*0.96;
+    ctx.strokeStyle=C.warm; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(lx,ly); ctx.lineTo(ex,ey); ctx.stroke();
+    ctx.beginPath(); ctx.arc(ex,ey,4,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    /* 法线 */
+    ctx.strokeStyle="rgba(232,238,244,.6)"; ctx.setLineDash([4,4]);
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(ox,oy-R*1.05); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("N", ox+6, oy-R*1.02);
+    ctx.fillText("ωi", lx-22*Math.sin(ang)-6, ly-6);
+    /* 角度弧 */
+    ctx.strokeStyle="rgba(255,183,77,.55)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(ox,oy,R*0.34, -Math.PI/2, -Math.PI/2+ang, false); ctx.stroke();
+    /* 读数 */
+    var c=Math.cos(ang);
+    ctx.fillStyle=C.text; ctx.font='13px "Microsoft YaHei",sans-serif';
+    ctx.fillText("N·ω = "+c.toFixed(2), ox-R*1.2, 26);
+    ctx.fillStyle=C.dim; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("θ = "+(ang/DEG).toFixed(0)+"°　权重随入射角减小", ox-R*1.2, 46);
+    /* 侧边刻度 */
+    ctx.fillStyle=C.dim;
+    ctx.fillText("∫Ω (N·ω) dω = π", ox-R*0.62, oy+32);
+  });
+
+  /* =====================================================
+     ② 微表面剖面 + 反射
+     ===================================================== */
+  makeScene("cvMicro", function(ctx,w,h,t){
+    var rough=parseFloat(document.getElementById("rMicro").value);
+    ctx.clearRect(0,0,w,h);
+    var base=h-46, amp=6+rough*26;
+    function fh(u){ return 0.56*Math.sin(u*6.2832*1.3+0.7)+0.28*Math.sin(u*6.2832*3.1+2.2)+0.16*Math.sin(u*6.2832*7.7+0.4); }
+    function dfh(u){ return 0.56*6.2832*1.3*Math.cos(u*6.2832*1.3+0.7)+0.28*6.2832*3.1*Math.cos(u*6.2832*3.1+2.2)+0.16*6.2832*7.7*Math.cos(u*6.2832*7.7+0.4); }
+    function Y(u){ return base-amp*fh(u); }
+    /* 表面 */
+    ctx.beginPath(); ctx.moveTo(0,h);
+    for(var x=0;x<=w;x+=2){ var u=x/w; ctx.lineTo(x,Y(u)); }
+    ctx.lineTo(w,h); ctx.closePath();
+    ctx.fillStyle="rgba(35,52,68,.55)"; ctx.fill();
+    ctx.beginPath();
+    for(var x2=0;x2<=w;x2+=2){ var u2=x2/w; if(x2===0) ctx.moveTo(x2,Y(u2)); else ctx.lineTo(x2,Y(u2)); }
+    ctx.strokeStyle="#5b7c99"; ctx.lineWidth=1.6; ctx.stroke();
+
+    var thI=42*DEG, dx=Math.sin(thI), dy=-Math.cos(thI);
+    var eyeA=38*DEG, ex=Math.sin(eyeA), ey=Math.cos(eyeA);
+    var cosTol=Math.cos(7*DEG);
+    /* 眼点与视锥 */
+    var EXX=w*0.56, EYY=h*0.26, coneLen=250, half=7*DEG;
+    var coneA=Math.atan2(ey,-ex);   /* 屏幕角：从眼点指向场景 */
+    ctx.beginPath(); ctx.moveTo(EXX,EYY);
+    ctx.arc(EXX,EYY,coneLen,coneA-half,coneA+half);
+    ctx.closePath();
+    ctx.fillStyle="rgba(125,220,154,.10)"; ctx.fill();
+    ctx.strokeStyle="rgba(125,220,154,.45)"; ctx.lineWidth=1; ctx.setLineDash([5,4]);
+    ctx.beginPath();
+    ctx.moveTo(EXX,EYY); ctx.lineTo(EXX+Math.cos(coneA-half)*coneLen,EYY+Math.sin(coneA-half)*coneLen);
+    ctx.moveTo(EXX,EYY); ctx.lineTo(EXX+Math.cos(coneA+half)*coneLen,EYY+Math.sin(coneA+half)*coneLen);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(EXX,EYY,4,0,Math.PI*2); ctx.fillStyle="rgba(125,220,154,.9)"; ctx.fill();
+    ctx.fillStyle=C.green; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("视线 V",EXX+8,EYY-6);
+
+    var N=16, hits=0;
+    for(var i=0;i<N;i++){
+      var u0=0.07+(i+0.5)*(0.86/N);
+      var sx=u0*w, sy=-18;
+      var hit=null;
+      for(var s=0;s<1400;s+=1.2){
+        var px=sx+s*dx, py=sy+s*Math.cos(thI);
+        if(px<0||px>w||py>h) break;
+        if(py>Y(px/w)){ hit={x:px,y:py,u:px/w}; break; }
+      }
+      if(!hit) continue;
+      var uu=hit.u, m=dfh(uu)/w;
+      var nx=m, ny=1, nl=Math.hypot(nx,ny); nx/=nl; ny/=nl;
+      var dn=dx*nx+dy*ny;
+      var rx=dx-2*dn*nx, ry=dy-2*dn*ny;
+      var dot=rx*ex+ry*ey;
+      var bright=dot>cosTol;
+      if(bright) hits++;
+      ctx.strokeStyle="rgba(159,178,194,.20)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(hit.x,hit.y); ctx.stroke();
+      var L=bright?95:26;
+      var ox2=hit.x+rx*L, oy2=hit.y-ry*L;
+      if(bright){
+        ctx.strokeStyle="rgba(255,183,77,.95)"; ctx.lineWidth=2;
+        ctx.shadowColor="rgba(255,183,77,.55)"; ctx.shadowBlur=8;
+      } else {
+        ctx.strokeStyle="rgba(79,195,247,.16)"; ctx.lineWidth=1;
+      }
+      ctx.beginPath(); ctx.moveTo(hit.x,hit.y); ctx.lineTo(ox2,oy2); ctx.stroke();
+      ctx.shadowBlur=0;
+      if(bright){
+        ctx.beginPath(); ctx.arc(hit.x,hit.y,2.8,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+      }
+    }
+    ctx.fillStyle="rgba(11,16,22,.72)"; ctx.fillRect(0,0,Math.min(w*0.62,430),26);
+    ctx.fillStyle=C.dim; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("向左上反射进入视锥的微面："+hits+" / "+N+"　（粗糙度 "+rough.toFixed(2)+"）",12,18);
+  });
+
+  /* =====================================================
+     ③ 半程向量
+     ===================================================== */
+  makeScene("cvHalf", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var ox=w*0.5, oy=h-56, R=Math.min(w*0.34,h*0.56);
+    ctx.strokeStyle="rgba(159,178,194,.45)"; ctx.lineWidth=1.5;
+    ctx.beginPath(); ctx.moveTo(ox-R*1.3,oy); ctx.lineTo(ox+R*1.3,oy); ctx.stroke();
+    /* 法线 */
+    ctx.strokeStyle="rgba(232,238,244,.55)"; ctx.setLineDash([4,4]);
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(ox,oy-R*1.18); ctx.stroke(); ctx.setLineDash([]);
+    /* V 固定 */
+    var thv=50*DEG;
+    var vx=ox+Math.sin(thv)*R, vy=oy-Math.cos(thv)*R;
+    arrow(ctx,ox,oy,vx,vy,C.green,2);
+    ctx.fillStyle=C.green; ctx.font='12px "Microsoft YaHei",sans-serif'; ctx.fillText("V", vx+6, vy+4);
+    /* L 摆动 */
+    var thl=(20+55*(0.5-0.5*Math.cos(t*0.8)))*DEG;
+    var lx=ox-Math.sin(thl)*R, ly=oy-Math.cos(thl)*R;
+    arrow(ctx,ox,oy,lx,ly,C.warm,2);
+    ctx.fillStyle=C.warm; ctx.fillText("L", lx-14, ly+4);
+    /* H ₌ normalize(L+V) */
+    var Lx=-Math.sin(thl), Ly=Math.cos(thl);
+    var Vx=Math.sin(thv), Vy=Math.cos(thv);
+    var hx=Lx+Vx, hy=Ly+Vy, hl=Math.hypot(hx,hy)||1e-5;
+    hx/=hl; hy/=hl;
+    var hX=ox+hx*R*0.96, hY=oy-hy*R*0.96;
+    arrow(ctx,ox,oy,hX,hY,C.accent,2.4,true);
+    ctx.fillStyle=C.accent; ctx.fillText("H", hX+7, hY-4);
+    /* 角度弧 */
+    ctx.strokeStyle="rgba(232,238,244,.25)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(ox,oy,R*0.28,-Math.PI/2,-Math.PI/2+thv,false); ctx.stroke();
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("N·H = "+Math.max(0,hy).toFixed(2), 14, 22);
+    ctx.fillText("N·L = "+Math.max(0,Ly).toFixed(2), 14, 40);
+    /* 高光强度条 */
+    var NoH=Math.max(hy,0.0001);
+    var D=D_GGX(NoH, 0.18);
+    var lvl=sat(Math.log10(1+D)/Math.log10(1+1/(Math.PI*0.18*0.18)));
+    ctx.fillStyle="rgba(255,255,255,.08)"; ctx.fillRect(w-30,30,10,h-100);
+    ctx.fillStyle=C.accent; ctx.fillRect(w-30,30+(h-100)*(1-lvl),10,(h-100)*lvl);
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.save(); ctx.translate(w-34,32); ctx.rotate(-Math.PI/2); ctx.fillText("D(N·H)",-46,-2); ctx.restore();
+  });
+  function arrow(ctx,x0,y0,x1,y1,color,lw,dashed){
+    ctx.save();
+    if(dashed) ctx.setLineDash([6,5]);
+    ctx.strokeStyle=color; ctx.lineWidth=lw;
+    ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.stroke();
+    ctx.setLineDash([]);
+    var a=Math.atan2(y1-y0,x1-x0), s=7;
+    ctx.beginPath(); ctx.moveTo(x1,y1);
+    ctx.lineTo(x1-s*Math.cos(a-0.42), y1-s*Math.sin(a-0.42));
+    ctx.lineTo(x1-s*Math.cos(a+0.42), y1-s*Math.sin(a+0.42));
+    ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+    ctx.restore();
+  }
+
+  /* =====================================================
+     ③b 三项分工对比
+     ===================================================== */
+  makeScene("cvPipeline", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var pad={l:40,r:14,t:46,b:30}, pw=w-pad.l-pad.r, ph=h-pad.t-pad.b;
+    var a=0.35*0.35;
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var i=0;i<=4;i++){ var y=pad.t+ph*i/4; ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke(); }
+    for(var j=0;j<=6;j++){ var gx=pad.l+pw*j/6; ctx.beginPath(); ctx.moveTo(gx,pad.t); ctx.lineTo(gx,pad.t+ph); ctx.stroke(); }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    var thv=60*DEG, NoV=Math.cos(thv);
+    var valsD=[], valsG=[], valsF=[];
+    for(var d=0;d<=90;d+=2){
+      var NoL=Math.cos(d*DEG);
+      var Hx=Math.sin(d*DEG)+Math.sin(thv), Hy=Math.cos(d*DEG)+NoV;
+      var hl=Math.hypot(Hx,Hy)||1e-6;
+      var NoH=Hy/hl, VoH=Hy/hl;
+      var D=D_GGX(sat(NoH),sat(Math.sqrt(a)));
+      var V=V_Smith(Math.max(NoV,1e-4),Math.max(NoL,1e-4),Math.sqrt(a));
+      var F=0.04+0.96*pow5(VoH);
+      valsD.push(clamp(D*Math.PI*a,0,1));
+      valsG.push(sat(V*4*Math.max(NoL,1e-4)*NoV));
+      valsF.push(F);
+    }
+    function line(arr,ss,color,width){
+      ctx.beginPath();
+      for(var i=0;i<arr.length;i++){
+        var x=pad.l+pw*i/(arr.length-1), y=pad.t+ph*(1-clamp(arr[i],0,1));
+        if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=width; ctx.setLineDash(ss||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    line(valsD,[],C.accent,2.2);
+    line(valsG,[6,4],C.green,2);
+    line(valsF,[2,4],C.warm,1.8);
+    /* 图例 */
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    var lx=pad.l;
+    function legend(label,color,ss,dx){
+      ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash(ss||[]);
+      ctx.beginPath(); ctx.moveTo(lx,16); ctx.lineTo(lx+20,16); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle=color; ctx.fillText(label,lx+25,20);
+      lx+=dx;
+    }
+    legend("D 分布（按峰值归一）",C.accent,[],150);
+    legend("G 遮蔽 / 4·NL·NV",C.green,[6,4],150);
+    legend("F 菲涅尔",C.warm,[2,4],86);
+    ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace';
+    ctx.fillText("1.0",8,pad.t+4);
+    ctx.fillText("0",18,pad.t+ph+4);
+    ctx.fillText("90°",pad.l+pw-24,pad.t+ph+16);
+    ctx.fillText("0°",pad.l-4,pad.t+ph+16);
+  });
+
+  /* =====================================================
+     ④ NDF 曲线
+     ===================================================== */
+  makeScene("cvNDF", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rNdf").value), a=rough*rough;
+    var pad={l:52,r:16,t:22,b:34}, pw=w-pad.l-pad.r, ph=h-pad.t-pad.b;
+    var logMin=-2, logMax=5;
+    function X(deg){ return pad.l+pw*deg/90; }
+    function Y(d){
+      var l=Math.log10(Math.max(d,1e-8));
+      return pad.t+ph*(1-(clamp(l,logMin,logMax)-logMin)/(logMax-logMin));
+    }
+    /* 网格 */
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1; ctx.font='11px Consolas,monospace'; ctx.fillStyle=C.dim;
+    for(var lg=logMin; lg<=logMax; lg++){
+      var y=pad.t+ph*(1-(lg-logMin)/(logMax-logMin));
+      ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke();
+      if(lg%1===0) ctx.fillText("10"+(["⁻²","⁻¹","⁰","¹","²","³","⁴","⁵"][lg-logMin]||"^"+lg), 8, y+4);
+    }
+    for(var dg=0;dg<=90;dg+=15){
+      var x=X(dg);
+      ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.strokeStyle=C.grid; ctx.stroke();
+      ctx.fillStyle=C.dim; ctx.fillText(dg+"°", x-8, pad.t+ph+18);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    /* 曲线 */
+    function curve(fn,color,width,dash){
+      ctx.beginPath();
+      for(var d=0;d<=89.5;d+=0.5){
+        var v=fn(Math.cos(d*DEG));
+        var x=X(d), y=Y(v);
+        if(d===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=width; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    curve(function(c){ return D_GGX(c,a); }, C.accent, 2.2);
+    curve(function(c){ return D_Beck(c,a); }, "rgba(159,178,194,.75)", 1.6, [6,4]);
+    /* 标记 */
+    var ang=(Math.sin(t*0.55)*0.5+0.5)*86;
+    var cN=Math.cos(ang*DEG), dV=D_GGX(cN,a);
+    ctx.strokeStyle="rgba(255,183,77,.45)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(X(ang),pad.t); ctx.lineTo(X(ang),pad.t+ph); ctx.stroke();
+    ctx.beginPath(); ctx.arc(X(ang),Y(dV),4,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    ctx.fillStyle=C.text; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("D = "+dV.toFixed(2), Math.min(X(ang)+10,w-110), Math.max(pad.t+16,Y(dV)-8));
+    ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("α = "+a.toFixed(3)+"　　D(0) = 1/(πα²) = "+(1/(Math.PI*a*a)).toFixed(1), pad.l+10, pad.t+ph-10);
+  });
+
+  /* =====================================================
+     ⑤ 极坐标高光叶瓣
+     ===================================================== */
+  makeScene("cvPolar", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rPolar").value);
+    var thv=58*DEG, NoV=Math.cos(thv);
+    var ox=w*0.5, oy=h*0.66, R=Math.min(w*0.30,h*0.52);
+    function lobe(alpha){
+      var out=[];
+      for(var d=-88;d<=88;d+=1){
+        var th=d*DEG, NoL=Math.cos(th);
+        var Hx=Math.sin(th)+Math.sin(thv), Hy=Math.cos(th)+NoV;
+        var hl=Math.hypot(Hx,Hy)||1e-6, NoH=Hy/hl, VoH=Hy/hl;
+        var D=D_GGX(sat(NoH),alpha);
+        var V=V_Smith(Math.max(NoV,1e-4),Math.max(NoL,1e-4),alpha);
+        var F=0.04+0.96*pow5(VoH);
+        out.push({d:d, v:D*V*F*Math.max(NoL,0)});
+      }
+      var mx=0; for(var i=0;i<out.length;i++) mx=Math.max(mx,out[i].v);
+      return {pts:out, max:mx};
+    }
+    var ref=lobe(0.12).max;
+    /* 参考圆 */
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var k=1;k<=3;k++){ ctx.beginPath(); ctx.arc(ox,oy,R*k/3,0,Math.PI*2); ctx.stroke(); }
+    ctx.beginPath(); ctx.moveTo(ox,oy-R*1.05); ctx.lineTo(ox,oy+R*1.05); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(ox-R*1.05,oy); ctx.lineTo(ox+R*1.05,oy); ctx.stroke();
+    function drawLobe(alpha,color,width,fill){
+      var L=lobe(alpha);
+      ctx.beginPath();
+      for(var i=0;i<L.pts.length;i++){
+        var p=L.pts[i], rr=Math.min(R, R*p.v/(ref||1e-6)*1.35);
+        var x=ox+Math.sin(p.d*DEG)*rr, y=oy-Math.cos(p.d*DEG)*rr;
+        if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.closePath();
+      if(fill){ ctx.fillStyle=fill; ctx.fill(); }
+      ctx.strokeStyle=color; ctx.lineWidth=width; ctx.stroke();
+    }
+    drawLobe(0.45,"rgba(183,140,255,.35)",1.2,null);
+    drawLobe(0.26,"rgba(125,220,154,.4)",1.2,null);
+    drawLobe(rough*rough, C.accent, 2.2, "rgba(79,195,247,.12)");
+    /* 镜面方向 */
+    var mx=ox+Math.sin(thv)*R*0.96, my=oy-Math.cos(thv)*R*0.96;
+    ctx.strokeStyle="rgba(255,183,77,.7)"; ctx.setLineDash([5,4]); ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(mx,my); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=C.warm; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("镜像方向", mx+6, my-2);
+    ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("θV = 58°，α = "+(rough*rough).toFixed(3), 14, 20);
+    ctx.fillText("紫 / 绿 = α 0.45 / 0.26 的形状对比", 14, 38);
+  });
+
+  /* =====================================================
+     ⑥ G 曲线
+     ===================================================== */
+  makeScene("cvG", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rG").value), a=rough*rough;
+    var pad={l:42,r:14,t:24,b:32}, pw=w-pad.l-pad.r, ph=h-pad.t-pad.b;
+    var thv=58*DEG, NoV=Math.cos(thv);
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var i=0;i<=4;i++){ var y=pad.t+ph*i/4; ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke(); }
+    for(var dg=0;dg<=90;dg+=15){
+      var x=pad.l+pw*dg/90;
+      ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.stroke();
+      ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace'; ctx.fillText(dg+"°",x-8,pad.t+ph+18);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    function plot(fn,color,dash){
+      ctx.beginPath();
+      for(var d=0;d<=89;d+=1){
+        var NoL=Math.cos(d*DEG);
+        var g=fn(NoL);
+        var x=pad.l+pw*d/90, y=pad.t+ph*(1-clamp(g,0,1));
+        if(d===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    plot(function(NoL){ return G1(Math.max(NoV,1e-4),a)*G1(Math.max(NoL,1e-4),a); }, "rgba(159,178,194,.8)", [6,4]);
+    plot(function(NoL){ return V_Smith(Math.max(NoV,1e-4),Math.max(NoL,1e-4),a)*4*Math.max(NoL,1e-4)*NoV; }, C.green);
+    /* 标记 */
+    var ang=(Math.sin(t*0.5)*0.5+0.5)*88;
+    var NoL=Math.cos(ang*DEG);
+    var Gsep=G1(Math.max(NoV,1e-4),a)*G1(Math.max(NoL,1e-4),a);
+    var Gcor=V_Smith(Math.max(NoV,1e-4),Math.max(NoL,1e-4),a)*4*Math.max(NoL,1e-4)*NoV;
+    ctx.strokeStyle="rgba(255,183,77,.4)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(pad.l+pw*ang/90,pad.t); ctx.lineTo(pad.l+pw*ang/90,pad.t+ph); ctx.stroke();
+    ctx.beginPath(); ctx.arc(pad.l+pw*ang/90,pad.t+ph*(1-clamp(Gcor,0,1)),4,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    var lgx=pad.l+8;
+    ctx.strokeStyle="rgba(159,178,194,.8)"; ctx.lineWidth=2; ctx.setLineDash([6,4]);
+    ctx.beginPath(); ctx.moveTo(lgx,pad.t+ph-46); ctx.lineTo(lgx+22,pad.t+ph-46); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=C.dim; ctx.fillText("分离式 G₁(l)·G₁(v)", lgx+28, pad.t+ph-42);
+    ctx.strokeStyle=C.green; ctx.beginPath(); ctx.moveTo(lgx,pad.t+ph-26); ctx.lineTo(lgx+22,pad.t+ph-26); ctx.stroke();
+    ctx.fillStyle=C.green; ctx.fillText("相关式 G（高度相关 Smith）", lgx+28, pad.t+ph-22);
+    ctx.fillStyle=C.text;
+    ctx.fillText("θL="+ang.toFixed(0)+"°　G="+Gcor.toFixed(3), lgx, pad.t+ph-66);
+  });
+
+  /* =====================================================
+     ⑥b 可见比例（经验 vs Smith）
+     ===================================================== */
+  makeScene("cvShadow", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var a=Math.sqrt(0.36);
+    var base=h-42, amp=Math.min(h*0.20,26*(w/550));
+    /* 周期表面，保证射线可以环绕一周而没有被画布边界截断 */
+    function fh(u){ return 0.50*Math.sin(u*6.2832*2+0.4)+0.30*Math.sin(u*6.2832*4+1.7)+0.20*Math.sin(u*6.2832*8); }
+    function Y(u){ return base-amp*fh(u-Math.floor(u)); }
+    function blockedAt(u,ex,ey){
+      var x=u*w, y=Y(u), tan=ey/Math.max(Math.abs(ex),1e-3), sgn=ex>=0?1:-1;
+      for(var dx=3; dx<w; dx+=2){
+        var py=y-tan*dx;
+        if(py<-4) return false;
+        var px=((x+sgn*dx)%w+w)%w;
+        if(Y(px/w)<py-0.3) return true;
+      }
+      return false;
+    }
+    /* 表面 */
+    ctx.beginPath(); ctx.moveTo(0,h);
+    for(var x=0;x<=w;x+=2) ctx.lineTo(x,Y(x/w));
+    ctx.lineTo(w,h); ctx.closePath(); ctx.fillStyle="rgba(35,52,68,.6)"; ctx.fill();
+    ctx.beginPath();
+    for(var x2=0;x2<=w;x2+=2){ if(x2===0) ctx.moveTo(x2,Y(x2/w)); else ctx.lineTo(x2,Y(x2/w)); }
+    ctx.strokeStyle="#5b7c99"; ctx.lineWidth=1.5; ctx.stroke();
+    /* 可见点 */
+    var thV=(34+46*(0.5+0.5*Math.sin(t*0.5)))*DEG;
+    var ex=Math.sin(thV), ey=Math.cos(thV), n=90, vis=0;
+    for(var i=0;i<n;i++){
+      var u=0.005+0.99*i/n, x=u*w, y=Y(u);
+      var bl=blockedAt(u,ex,ey);
+      if(!bl) vis++;
+      ctx.beginPath(); ctx.arc(x,y-2,1.7,0,Math.PI*2);
+      ctx.fillStyle=bl?"rgba(255,123,123,.65)":"rgba(125,220,154,.9)";
+      ctx.fill();
+    }
+    /* 视线箭头 */
+    var ax=w*0.5, ay=Y(0.5);
+    arrow(ctx,ax,ay,ax+ex*w*0.30,ay-ey*w*0.30,C.green,2);
+    ctx.fillStyle=C.green; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("V", ax+ex*w*0.30+6, ay-ey*w*0.30);
+    /* 数值 */
+    var emp=vis/n;
+    var sm=G1(Math.max(Math.cos(thV),1e-4),a);
+    ctx.fillStyle="rgba(11,16,22,.72)"; ctx.fillRect(0,0,Math.min(w*0.72,470),50);
+    ctx.fillStyle=C.text; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("θV = "+(thV/DEG).toFixed(0)+"°", 12, 20);
+    ctx.fillStyle=C.dim; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("射线统计可见 "+(emp*100).toFixed(1)+"%　Smith G₁ "+(sm*100).toFixed(1)+"%", 12, 40);
+  });
+
+  /* =====================================================
+     ⑦ Fresnel
+     ===================================================== */
+  makeScene("cvF", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var f0=parseFloat(document.getElementById("rF0").value);
+    var plotW=w*0.62;
+    var pad={l:46,r:14,t:30,b:34}, pw=plotW-pad.l-pad.r, ph=h-pad.t-pad.b;
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var i=0;i<=4;i++){ var y=pad.t+ph*i/4; ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke(); }
+    for(var dg=0;dg<=90;dg+=30){
+      var x=pad.l+pw*dg/90;
+      ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.stroke();
+      ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace'; ctx.fillText(dg+"°",x-8,pad.t+ph+18);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    function plot(f0v,color,width,dash){
+      ctx.beginPath();
+      for(var d=0;d<=89.5;d+=0.5){
+        var F=f0v+(1-f0v)*pow5(Math.cos(d*DEG));
+        var x=pad.l+pw*d/90, y=pad.t+ph*(1-F);
+        if(d===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=width; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    plot(0.02,"rgba(159,178,194,.45)",1.2,[4,4]);
+    plot(0.08,"rgba(183,140,255,.5)",1.2,[4,4]);
+    plot(0.2,"rgba(255,183,77,.45)",1.2,[4,4]);
+    plot(f0,C.accent,2.4);
+    /* 标记 */
+    var ang=(Math.sin(t*0.6)*0.5+0.5)*88;
+    var F=f0+(1-f0)*pow5(Math.cos(ang*DEG));
+    var mx=pad.l+pw*ang/90, my=pad.t+ph*(1-F);
+    ctx.strokeStyle="rgba(255,183,77,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(mx,pad.t); ctx.lineTo(mx,pad.t+ph); ctx.stroke();
+    ctx.beginPath(); ctx.arc(mx,my,4,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    ctx.fillStyle=C.text; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("F0 = "+f0.toFixed(3), pad.l+8, pad.t+16);
+    ctx.fillText("θ="+ang.toFixed(0)+"° F="+F.toFixed(2), pad.l+pw-124, pad.t+16);
+    /* 右侧球 */
+    var cx=w*0.80, cy=h*0.5, R=Math.min((w-plotW)*0.42, h*0.34);
+    for(var k=90;k>=1;k--){
+      var rr=R*k/90, NoV=Math.sqrt(Math.max(0,1-(rr/R)*(rr/R)*0.92));
+      var Fv=f0+(1-f0)*pow5(NoV);
+      ctx.beginPath(); ctx.arc(cx,cy,rr,0,Math.PI*2);
+      ctx.strokeStyle="rgba(79,195,247,"+(0.04+Fv*0.55).toFixed(3)+")";
+      ctx.lineWidth=R/90+1; ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(cx,cy,R,0,Math.PI*2);
+    ctx.strokeStyle="rgba(159,178,194,.3)"; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("边缘趋向 1", cx-30, cy+R+18);
+  });
+
+  /* =====================================================
+     ⑧ 材质球（软件渲染）
+     ===================================================== */
+  var ball={
+    base:[0.86,0.88,0.92], metallic:0, rough:0.3, f0:0.04, note:""
+  };
+  var presets={
+    plastic:{base:[0.86,0.88,0.92],metallic:0,rough:0.32,f0:0.04,note:"电介质：白高光 + 本色漫反射"},
+    gold:{base:[1.00,0.77,0.34],metallic:1,rough:0.22,f0:0.04,note:"金属：F0 即本色，无漫反射"},
+    copper:{base:[0.96,0.64,0.54],metallic:1,rough:0.30,f0:0.04,note:"金属：比金偏红"},
+    ceramic:{base:[0.95,0.93,0.89],metallic:0,rough:0.10,f0:0.05,note:"低粗糙度：高光小而硬"},
+    iron:{base:[0.42,0.43,0.44],metallic:1,rough:0.65,f0:0.04,note:"高粗糙度金属：长尾 + 能量损失"}
+  };
+
+  function skyColor(x,y,z){
+    var up=Math.max(0,y), hor=Math.exp(-Math.abs(y)*2.4);
+    return [0.10+0.50*up+0.22*hor, 0.13+0.56*up+0.25*hor, 0.18+0.68*up+0.30*hor];
+  }
+
+  var sphereScene=makeScene("cvSphere", function(ctx,w,h,t){
+    var off=this.data;
+    if(!off || off.width!==w || off.height!==h){
+      var c=document.createElement("canvas"); c.width=w; c.height=h;
+      off={canvas:c, ctx:c.getContext("2d"), img:null};
+      this.data=off;
+    }
+    if(!off.img || off.img.width!==w || off.img.height!==h){
+      off.img=off.ctx.createImageData(w,h);
+    }
+    var data=off.img.data;
+    var rough=ball.rough, a=Math.max(rough*rough,0.0009), a2=a*a;
+    var met=ball.metallic, f0=ball.f0;
+    var Lx, Ly, Lz;
+    var az=t*0.32+0.6, el=0.52+0.16*Math.sin(t*0.21);
+    Lx=Math.cos(el)*Math.sin(az); Ly=Math.sin(el); Lz=Math.cos(el)*Math.cos(az);
+    var R=Math.min(w,h)*0.42, cx=w*0.5, cy=h*0.5;
+    var inv=1/R;
+    var br=ball.base[0], bg=ball.base[1], bb=ball.base[2];
+    var fr=met>0.5? br:f0, fg=met>0.5? bg:f0, fb=met>0.5? bb:f0;
+    var kd=(1-met);
+    for(var py=0;py<h;py++){
+      var ny=(py-cy)*inv;
+      for(var px=0;px<w;px++){
+        var nx=(px-cx)*inv;
+        var idx=(py*w+px)*4;
+        var r2=nx*nx+ny*ny;
+        /* 背景 */
+        var t1=clamp(1-ny*0.5,0,1);
+        var bgR=10+22*t1, bgG=15+28*t1, bgB=21+36*t1;
+        if(r2>1){
+          data[idx]=bgR; data[idx+1]=bgG; data[idx+2]=bgB; data[idx+3]=255;
+          continue;
+        }
+        var nz=Math.sqrt(Math.max(0,1-r2));
+        var NoV=Math.max(nz,1e-4);
+        var NoL=nx*Lx+ny*Ly+nz*Lz;
+        var lit=Math.max(NoL,0);
+        /* 半程向量 */
+        var hx=Lx, hy=Ly, hz=Lz+1;
+        var hl=Math.sqrt(hx*hx+hy*hy+hz*hz)||1e-6;
+        var NoH=(nx*hx+ny*hy+nz*hz)/hl;
+        var VoH=(hx*hx*0+hy*0+hz)/hl; /* V=(0,0,1) */
+        NoH=clamp(NoH,0,1); VoH=clamp(VoH,0,1);
+        /* D */
+        var dd=NoH*NoH*(a2-1)+1;
+        var D=a2/(Math.PI*dd*dd);
+        /* V (Smith correlated) */
+        var gv=lit*Math.sqrt(NoV*NoV*(1-a2)+a2);
+        var gl=NoV*Math.sqrt(lit*lit*(1-a2)+a2);
+        var Vs=0.5/Math.max(gv+gl,1e-6);
+        var fw=pow5(VoH);
+        var Fr=fr+(1-fr)*fw, Fg=fg+(1-fg)*fw, Fb=fb+(1-fb)*fw;
+        var specD=D*Vs;
+        var sunI=3.4;
+        var sr=specD*Fr*lit*sunI;
+        var sg=specD*Fg*lit*sunI;
+        var sb=specD*Fb*lit*sunI;
+        /* 漫反射（能量守恒） */
+        var kdr=(1-Fr)*met>0.5?0:(1-Fr)*kd;
+        var kdg=(1-Fg)*kd, kdb=(1-Fb)*kd;
+        var dr=br/Math.PI*kdr*lit*sunI, dg2=bg/Math.PI*kdg*lit*sunI, db=bb/Math.PI*kdb*lit*sunI;
+        /* 环境近似 */
+        var rx=2*NoV*nx, ry=2*NoV*ny-1, rz=2*NoV*nz;
+        var sky=skyColor(rx,ry,rz);
+        var fEnvR=fr+(1-fr)*pow5(NoV), fEnvG=fg+(1-fg)*pow5(NoV), fEnvB=fb+(1-fb)*pow5(NoV);
+        var envK=1-0.55*a;
+        var er=sky[0]*fEnvR*envK*1.15, eg=sky[1]*fEnvG*envK*1.15, eb=sky[2]*fEnvB*envK*1.15;
+        /* 天空漫反射 */
+        var ambR=0.20*br*kd*(1-Fr), ambG=0.23*bg*kd*(1-Fg), ambB=0.30*bb*kd*(1-Fb);
+        var cr=sr+dr+er+ambR, cg=sg+dg2+eg+ambG, cb=sb+db+eb+ambB;
+        /* tone map */
+        cr*=0.6; cg*=0.6; cb*=0.6;
+        cr=cr/(1+cr); cg=cg/(1+cg); cb=cb/(1+cb);
+        var rr=Math.sqrt(clamp(cr,0,1)), gg=Math.sqrt(clamp(cg,0,1)), bbb=Math.sqrt(clamp(cb,0,1));
+        var alpha=clamp((1-Math.sqrt(r2))*R*1.2,0,1);
+        data[idx]=Math.round(rr*255*alpha+bgR*(1-alpha));
+        data[idx+1]=Math.round(gg*255*alpha+bgG*(1-alpha));
+        data[idx+2]=Math.round(bbb*255*alpha+bgB*(1-alpha));
+        data[idx+3]=255;
+      }
+    }
+    off.ctx.putImageData(off.img,0,0);
+    ctx.clearRect(0,0,w,h);
+    ctx.drawImage(off.canvas,0,0);
+    /* 文案 */
+    ctx.fillStyle="rgba(232,238,244,.9)"; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText((met>0.5?"金属":"电介质")+"　roughness "+rough.toFixed(2)+"　F0 "+f0.toFixed(3), 16, 24);
+    ctx.fillStyle="rgba(159,178,194,.8)"; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("平行光环绕中 · 逐像素 D·V·F + 天空环境近似", 16, 44);
+  });
+  if(sphereScene){ /* 首帧之前先把尺寸固定好 */ }
+
+  function syncBallUI(){
+    document.getElementById("rRough").value=ball.rough;
+    document.getElementById("rMet").value=ball.metallic;
+    document.getElementById("rF0b").value=ball.f0;
+    ["rRough","rMet","rF0b"].forEach(function(id){
+      var inp=document.getElementById(id), out=document.querySelector('[data-for="'+id+'"]');
+      if(out) out.textContent=(+inp.value).toFixed(parseInt(inp.dataset.dp||"2",10));
+    });
+    document.getElementById("ballNote").textContent=ball.note;
+  }
+  ["rRough","rMet","rF0b"].forEach(function(id){
+    var el=document.getElementById(id);
+    if(!el) return;
+    el.addEventListener("input",function(){
+      ball.rough=parseFloat(document.getElementById("rRough").value);
+      ball.metallic=parseFloat(document.getElementById("rMet").value);
+      ball.f0=parseFloat(document.getElementById("rF0b").value);
+      ball.note=ball.metallic>0.5?"当前为金属：baseColor 直接当 F0 用":"当前为电介质：F0 固定，baseColor 是漫反射色";
+    });
+  });
+  var pbtns=document.querySelectorAll("[data-preset]");
+  for(var pi=0;pi<pbtns.length;pi++){
+    (function(btn){
+      btn.addEventListener("click",function(){
+        var p=presets[btn.dataset.preset]; if(!p) return;
+        ball.base=p.base.slice(); ball.metallic=p.metallic; ball.rough=p.rough; ball.f0=p.f0; ball.note=p.note;
+        syncBallUI();
+        for(var i=0;i<pbtns.length;i++) pbtns[i].classList.remove("on");
+        btn.classList.add("on");
+      });
+    })(pbtns[pi]);
+  }
+  syncBallUI();
+
+  /* =====================================================
+     ⑨ 能量：方向反照率数值积分
+     ===================================================== */
+  function directionalAlbedo(alpha, thv){
+    var Nt=140, Np=56;
+    var cv=Math.cos(thv), sv=Math.sin(thv);
+    var sum=0;
+    for(var i=0;i<Nt;i++){
+      var th=(i+0.5)/Nt*(Math.PI/2);
+      var st=Math.sin(th), ct=Math.cos(th);
+      var dth=(Math.PI/2)/Nt, dph=2*Math.PI/Np;
+      var dw=st*dth*dph;
+      var NoL=ct, NoV=cv;
+      for(var j=0;j<Np;j++){
+        var ph=(j+0.5)*dph;
+        var lx=st*Math.cos(ph), ly=st*Math.sin(ph), lz=ct;
+        var hx=lx+sv, hy=ly, hz=lz+cv;
+        var hl=Math.sqrt(hx*hx+hy*hy+hz*hz)||1e-6;
+        var NoH=Math.max(0,hz/hl);
+        var D=D_GGX(NoH,alpha);
+        var V=V_Smith(Math.max(NoV,1e-4),Math.max(NoL,1e-4),alpha);
+        sum+=D*V*NoL*dw;
+      }
+    }
+    return sum;
+  }
+  var energyPts=(function(){
+    var arr=[];
+    for(var i=0;i<=20;i++){
+      var r=i/20, a=Math.max(r*r,0.0009);
+      arr.push({r:r, e0:directionalAlbedo(a,0), e60:directionalAlbedo(a,1.05)});
+    }
+    return arr;
+  })();
+
+  makeScene("cvEnergy", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var pad={l:48,r:18,t:30,b:36}, pw=w-pad.l-pad.r, ph=h-pad.t-pad.b;
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var i=0;i<=4;i++){ var y=pad.t+ph*i/4; ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke(); }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace';
+    for(var k=0;k<=4;k++){
+      var yy=pad.t+ph*k/4;
+      ctx.fillText((1-k/4).toFixed(2), 12, yy+4);
+    }
+    for(var d=0;d<=1;d+=0.25){ ctx.fillText(d.toFixed(2), pad.l+pw*d-10, pad.t+ph+20); }
+    function path(key,color,dash){
+      ctx.beginPath();
+      for(var i=0;i<energyPts.length;i++){
+        var p=energyPts[i], x=pad.l+pw*p.r, y=pad.t+ph*(1-clamp(p[key],0,1));
+        if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=2; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    /* 损失面积 */
+    ctx.beginPath();
+    for(var i=0;i<energyPts.length;i++){
+      var p=energyPts[i], x=pad.l+pw*p.r, y=pad.t+ph*(1-clamp(p.e0,0,1));
+      if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.lineTo(pad.l+pw,pad.t+ph); ctx.lineTo(pad.l,pad.t+ph); ctx.closePath();
+    ctx.fillStyle="rgba(255,123,123,.08)"; ctx.fill();
+    path("e0",C.accent);
+    path("e60","rgba(125,220,154,.9)",[6,4]);
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    var ly0=pad.t+14, lxr=pad.l+pw-252;
+    ctx.strokeStyle=C.accent; ctx.lineWidth=2; ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(lxr,ly0-4); ctx.lineTo(lxr+20,ly0-4); ctx.stroke();
+    ctx.fillStyle=C.accent; ctx.fillText("θV=0°",lxr+26,ly0);
+    ctx.strokeStyle=C.green; ctx.setLineDash([5,4]);
+    ctx.beginPath(); ctx.moveTo(lxr+80,ly0-4); ctx.lineTo(lxr+100,ly0-4); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=C.green; ctx.fillText("θV=60°",lxr+106,ly0);
+    ctx.fillStyle=C.dim; ctx.fillText("（F=1 白炉）",lxr+166,ly0);
+    /* 标记 */
+    var idx=Math.round((Math.sin(t*0.4)*0.5+0.5)*20);
+    var pt=energyPts[idx];
+    ctx.beginPath(); ctx.arc(pad.l+pw*pt.r,pad.t+ph*(1-pt.e0),4.5,0,Math.PI*2);
+    ctx.fillStyle=C.warm; ctx.fill();
+    ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
+    var etxt="roughness "+pt.r.toFixed(2)+"　E="+pt.e0.toFixed(3)+"　丢失 "+((1-pt.e0)*100).toFixed(0)+"%";
+    var ex=Math.min(pad.l+pw*pt.r+12,w-230), ey=Math.min(pad.t+ph-8,pad.t+ph*(1-pt.e0)+22);
+    var etw=ctx.measureText(etxt).width;
+    ctx.fillStyle="rgba(11,16,22,.82)";
+    ctx.fillRect(ex-5,ey-13,etw+10,18);
+    ctx.fillStyle=C.text;
+    ctx.fillText(etxt, ex, ey);
+    ctx.strokeStyle="rgba(255,183,77,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(pad.l+pw*pt.r,pad.t); ctx.lineTo(pad.l+pw*pt.r,pad.t+ph); ctx.stroke();
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("roughness →", pad.l+pw-78, pad.t+ph+20);
+  });
+
+  /* =====================================================
+     主循环
+     ===================================================== */
+  initRanges();
+  var t0=performance.now();
+  function frame(now){
+    if(!document.hidden){
+      var t=RM?1.2:(now-t0)/1000;
+      for(var i=0;i<scenes.length;i++){
+        var s=scenes[i];
+        if(!s.visible) continue;
+        s.ctx.clearRect(0,0,s.w,s.h);
+        s.draw.call(s,s.ctx,s.w,s.h,t);
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

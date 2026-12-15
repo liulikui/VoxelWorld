@@ -1,0 +1,1303 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一套 GGX，三条路径：pbrDirect / skyIrradiance / modelStudioPS 实现解剖</title>
+<style>
+  :root{
+    --bg:#0f141b; --panel:#182029; --panel2:#1f2a35; --line:#2e3d4c;
+    --text:#e8eef4; --muted:#9fb2c2; --accent:#4fc3f7; --warm:#ffb74d;
+    --ok:#7ddc9a; --bad:#ff7b7b; --violet:#b78cff;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;
+    line-height:1.7}
+  a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(79,195,247,.3)}
+  a:hover{border-bottom-color:var(--accent)}
+  header{padding:34px 32px 22px;border-bottom:1px solid var(--line);
+    background:radial-gradient(860px 260px at 15% -20%,rgba(125,220,154,.14),transparent 70%)}
+  .kicker{font-size:12px;letter-spacing:.16em;color:var(--ok);text-transform:uppercase;margin-bottom:10px}
+  header h1{margin:0 0 10px;font-size:26px;letter-spacing:.3px;line-height:1.4}
+  header p.lede{margin:0;color:var(--muted);font-size:15px;max-width:1000px}
+  header p.lede b{color:var(--text);font-weight:700}
+  nav.toc{position:sticky;top:0;z-index:5;background:rgba(15,20,27,.94);backdrop-filter:blur(6px);
+    border-bottom:1px solid var(--line);padding:9px 32px;display:flex;gap:6px 16px;flex-wrap:wrap;font-size:12.5px}
+  nav.toc a{color:var(--muted);text-decoration:none;white-space:nowrap}
+  nav.toc a:hover,nav.toc a:focus-visible{color:var(--accent)}
+  main{max-width:1180px;margin:0 auto;padding:8px 32px 72px}
+  section{margin-top:46px;scroll-margin-top:58px}
+  h2{font-size:19px;margin:0 0 8px;line-height:1.4}
+  h2 .no{display:inline-block;min-width:26px;height:26px;line-height:26px;text-align:center;border-radius:8px;
+    background:rgba(79,195,247,.15);color:var(--accent);font-size:14px;margin-right:8px;font-variant-numeric:tabular-nums}
+  h3{font-size:14.5px;margin:24px 0 6px;color:var(--text)}
+  p{margin:10px 0;color:var(--muted);font-size:14.5px}
+  p b,li b,td b{color:var(--text);font-weight:700}
+  .sub{color:var(--muted);font-size:13.8px;max-width:1010px;margin:0 0 16px}
+  .cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}
+  @media(max-width:880px){.cards{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+  .card .k{font-size:11.5px;letter-spacing:.08em;color:var(--ok);display:block;margin-bottom:4px}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card p{margin:0;font-size:13px}
+  .box{background:#131a22;border:1px solid var(--line);border-radius:14px;padding:14px}
+  canvas.cv{width:100%;display:block;border-radius:10px;background:#0b1016}
+  .ctl{display:flex;align-items:center;gap:10px;margin-top:11px;font-size:12.5px;color:var(--muted);flex-wrap:wrap}
+  .ctl label{color:var(--text)}
+  input[type=range]{flex:1 1 140px;max-width:260px;accent-color:#4fc3f7;height:18px}
+  .val{font-variant-numeric:tabular-nums;color:var(--text);min-width:46px;font-size:12.5px}
+  .hint{color:#6f8496;font-size:12px}
+  .btn{background:#0b1016;border:1px solid var(--line);color:var(--text);border-radius:8px;
+    padding:6px 11px;font-size:12.5px;cursor:pointer;font-family:inherit}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.on{border-color:var(--accent);color:var(--accent);background:rgba(79,195,247,.1)}
+  .callout{background:var(--panel2);border-left:3px solid var(--accent);border-radius:10px;
+    padding:12px 16px;margin-top:16px;color:var(--muted);font-size:14px}
+  .callout.warn{border-left-color:var(--warm)}
+  .callout.ok{border-left-color:var(--ok)}
+  .callout p{margin:6px 0}
+  .callout strong{color:var(--text)}
+  .formula{font-family:"Cambria Math","Latin Modern Math","Times New Roman",serif;
+    background:#0b1016;border:1px solid var(--line);border-radius:12px;
+    padding:16px 18px;margin:14px 0;overflow-x:auto;font-size:17px;color:#dfe9f2;text-align:center;white-space:nowrap}
+  .formula .frac{display:inline-flex;flex-direction:column;vertical-align:middle;text-align:center;margin:0 .22em}
+  .formula .frac .num{border-bottom:1px solid #7f93a6;padding:0 .4em}
+  .formula .frac .den{padding:0 .4em}
+  .formula i{font-style:italic}
+  .formula .tag{display:block;font-family:inherit;font-size:12.5px;color:#6f8496;margin-top:10px;white-space:normal}
+  .term{color:var(--accent)} .term.g{color:var(--ok)} .term.f{color:var(--warm)}
+  ul,ol{margin:10px 0 0;padding-left:20px;font-size:14.3px;color:var(--muted)}
+  li{margin:7px 0}
+  .tw{overflow-x:auto;margin-top:16px}
+  table{width:100%;border-collapse:collapse;font-size:13.6px}
+  th,td{border-bottom:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:700;font-size:12.5px;letter-spacing:.04em}
+  td:first-child{color:var(--text);white-space:nowrap}
+  td code,p code,li code{background:#0b1016;color:var(--accent);border-radius:4px;padding:1px 5px;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:.92em}
+  pre{margin:14px 0 0;background:#0b1016;border:1px solid var(--line);border-radius:12px;padding:14px 16px;
+    overflow-x:auto;font-size:12.7px;line-height:1.7;color:#cfe0ee;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace}
+  pre .c{color:#6f8496}
+  .foot{margin-top:44px;padding-top:16px;border-top:1px solid var(--line);color:#6f8496;font-size:12.5px}
+  .foot a{color:var(--accent);text-decoration:none}
+  .legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:8px;font-size:12px;color:var(--muted)}
+  .legend span::before{content:"";display:inline-block;width:10px;height:3px;border-radius:2px;
+    background:currentColor;margin-right:6px;vertical-align:middle}
+  .legend .l1{color:var(--accent)} .legend .l2{color:#7f93a6} .legend .l3{color:var(--warm)}
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:880px){.split{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="kicker">体素项目 · 渲染实现文档</div>
+  <h1>一套 GGX，三条路径：pbrDirect / skyIrradiance / modelStudioPS</h1>
+  <p class="lede">
+    直接光、天空环境光、材质预览器，三条完全不同的代码路径，现在共用同一套
+    <b>Cook–Torrance GGX</b> 方程：<b>D</b>（Trowbridge–Reitz NDF）+ <b>Vis</b>（高度相关 Smith-GGX，已除过 4·NoL·NoV）+
+    <b>F</b>（Schlick）+ <b>(1−F)/π</b> 能量守恒漫反射。差别只在于“谁提供入射光”和“额外叠加什么”。
+    本页把这套实现在三条路径上逐行拆开，每个结论都配一个可交互的动图。
+  </p>
+</header>
+
+<nav class="toc">
+  <a href="#s-flow">① 三条路径</a>
+  <a href="#s-direct">② pbrDirect 逐行</a>
+  <a href="#s-probe">③ 探针动图</a>
+  <a href="#s-vis">④ Vis 的来历</a>
+  <a href="#s-sss">⑤ 背光 SSS</a>
+  <a href="#s-sky">⑥ skyIrradiance</a>
+  <a href="#s-fibl">⑦ F_ibl</a>
+  <a href="#s-studio">⑧ modelStudioPS</a>
+  <a href="#s-check">⑨ 一致性核对</a>
+  <a href="#s-current">⑩ 当前代码核对</a>
+  <a href="#s-params">⑪ 参数手册</a>
+  <a href="#s-test">⑫ 回归清单</a>
+  <a href="#s-ref">⑬ 参考</a>
+</nav>
+
+<div class="callout" style="margin:16px 22px 0">
+  <p><strong>配着看：</strong>完全没接触过图形学的，先看 <a href="pbr-from-zero.html">入门篇（从零讲起）</a>；D / G / F 三个项的推导、微表面假设与能量损失的解释在 <a href="pbr-cook-torrance-ggx.html">原理篇</a>。本页只讲“代码怎么写、为什么这么写”，三页用的是同一套记号。</p>
+</div>
+
+<main>
+
+<!-- ===== ① 总览 ===== -->
+<section id="s-flow">
+  <h2><span class="no">1</span>三条路径，一套方程</h2>
+  <p class="sub">先看清结构：BRDF 只有一份，被三处调用；每处的差别是“入射光从哪来”和“外面还包了什么”。</p>
+
+  <div class="box">
+    <canvas id="cvFlow" class="cv" style="height:300px" aria-label="三条渲染路径共用一套 BRDF 的动画"></canvas>
+    <div class="ctl"><span class="hint">动图：材质参数（albedo / roughness / f0 / sss）流入共享的 BRDF 核心，再分发到直接光、天空环境光、材质预览三个调用点。</span></div>
+  </div>
+
+  <div class="cards">
+    <div class="card">
+      <span class="k">路径 A · 主渲染</span>
+      <h3>pbrDirect</h3>
+      <p>太阳作为唯一直接光源。返回“辐亮度”，外面再乘阴影可见度，并叠加常量环境项 <code>albedo*0.12</code>（草地 0.179）。草/灌木/树叶额外走 SSS 透射分支。</p>
+    </div>
+    <div class="card">
+      <span class="k">路径 B · 环境</span>
+      <h3>skyIrradiance</h3>
+      <p>把整片天空当作半球光源：先算天顶/地平线颜色，再按法线朝向做半球加权，最后用粗糙度感知的 Fresnel 做漫反射/镜面能量分离。</p>
+    </div>
+    <div class="card">
+      <span class="k">路径 C · 预览</span>
+      <h3>modelStudioPS</h3>
+      <p>材质球预览。同一个 <code>pbrDirect</code>，加一层影棚式环境填充 <code>albedo*0.34</code>，直射部分压到 0.72，保证高光进 ACES 之前不过曝。</p>
+    </div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>维度</th><th>pbrDirect</th><th>skyIrradiance</th><th>modelStudioPS</th></tr></thead>
+      <tbody>
+        <tr><td>入射光的表示</td><td>单一方向（太阳）+ 常量环境</td><td>半球积分（解析近似）</td><td>单一方向 + 常量环境</td></tr>
+        <tr><td>Roughness 参与方式</td><td>进入 D 的 α、Vis、F</td><td>进入 skyMask 软化、F90 上限、镜面衰减</td><td>同 pbrDirect</td></tr>
+        <tr><td>阴影</td><td>由调用方乘 <code>visibility()</code></td><td>无（环境光本身无方向）</td><td>无</td></tr>
+        <tr><td>额外项</td><td>背光 SSS、草叶包裹光</td><td>无</td><td>影棚环境填充</td></tr>
+        <tr><td>输出用途</td><td>最终辐亮度（进延迟光照）</td><td>环境补光（调试开关控制）</td><td>材质球直接上屏</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout ok">
+    <p><strong>这个结构的价值：</strong>材质作者在预览球上看到的粗糙度、F0、背光，与场景里是同一段代码算出来的，只是布光不同。参数语义一旦统一，“预览好看、进场景变样”这类问题就从“两套模型对不上”退化成“两套布光对不上”——后者可以用曝光和环境项调，前者只能改代码。</p>
+  </div>
+</section>
+
+<!-- ===== ② pbrDirect ===== -->
+<section id="s-direct">
+  <h2><span class="no">2</span>pbrDirect：26 行里的四个决定</h2>
+  <p class="sub">这段代码没有一行是装饰。下面按“决定”而不是按行号来读它。</p>
+
+  <pre><span class="c">// Cook-Torrance GGX microfacet BRDF with energy-conserving diffuse + foliage SSS.</span>
+float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float f0Val,float sss,bool thinGrass) {
+    const float NdotV=max(dot(N,V),1e-4);
+    const float rawNdotL=dot(N,L);
+    const float NdotL=saturate(rawNdotL);
+    const float3 H=normalize(V+L);
+    const float NdotH=saturate(dot(N,H));
+    const float VdotH=saturate(dot(V,H));
+    const float r=clamp(roughness,.045,1.0);
+    const float a=r*r, a2=a*a;                              <span class="c">// α = rough², α²</span>
+    const float dDen=NdotH*NdotH*(a2-1.0)+1.0;
+    const float D=a2/max(3.14159265*dDen*dDen,1e-6);        <span class="c">// D_GGX</span>
+    const float gv=NdotL*sqrt(NdotV*NdotV*(1.0-a2)+a2);
+    const float gl=NdotV*sqrt(NdotL*NdotL*(1.0-a2)+a2);
+    const float Vis=0.5/max(gv+gl,1e-5);                    <span class="c">// G / (4·NoL·NoV)</span>
+    const float F=f0Val+(1.0-f0Val)*pow(1.0-VdotH,5.0);     <span class="c">// Schlick</span>
+    const float spec=D*Vis*F;
+    const float diffNdotL=thinGrass ? lerp(NdotL,saturate((rawNdotL+.47)/1.47),.78) : NdotL;
+    const float sunIrradiance=5.65;
+    float3 direct=((1.0-F)/3.14159265)*albedo*(diffNdotL*sunIrradiance)+spec*(NdotL*sunIrradiance);
+    <span class="c">// … SSS 分支见第 5 节 …</span>
+}</pre>
+
+  <div class="formula">
+    <i>L</i><sub>out</sub> =
+    <span class="frac"><span class="num">(1 − <span class="term f">F</span>)</span><span class="den">π</span></span> · <i>albedo</i> · (<i>N</i>·<i>L</i>) · <i>E</i><sub>sun</sub>
+    &nbsp;+&nbsp;
+    <span class="term">D</span> · <span class="term g">Vis</span> · <span class="term f">F</span> · (<i>N</i>·<i>L</i>) · <i>E</i><sub>sun</sub>
+    <span class="tag">E_sun = 5.65（太阳辐照度的项目内标定）；漫反射与镜面共用同一个 F，能量不重复分配</span>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>决定</th><th>写法</th><th>为什么</th></tr></thead>
+      <tbody>
+        <tr><td>粗糙度重映射</td><td><code>r=clamp(roughness,.045,1); a=r*r; a2=a*a</code></td><td>感知粗糙度是线性的，物理宽度是二次的；下限 0.045 把 D 的峰值限制在 ~157，避免 α→0 时的数值爆炸</td></tr>
+        <tr><td>法线分布</td><td><code>D=a2/(π·dDen²)</code>，<code>dDen=NoH²(a2−1)+1</code></td><td>Trowbridge–Reitz / GGX。长尾让粗糙表面的高光外圈拖得远，这是“金属感”的来源</td></tr>
+        <tr><td>几何可见</td><td><code>Vis=0.5/(gv+gl)</code></td><td>高度相关 Smith：一次算出“入射可见 × 出射可见”的联合比例，并已经把 4·NoL·NoV 除掉了</td></tr>
+        <tr><td>菲涅尔</td><td><code>F=f0+(1−f0)(1−VoH)⁵</code></td><td>用 <b>V·H</b>（视线与微面法线），不是 N·V；电介质 f0=0.04，金属 f0=本色</td></tr>
+        <tr><td>能量分配</td><td><code>(1−F)/π·albedo</code></td><td>反射掉的部分不能再算给漫反射；这条比任何美术参数都重要</td></tr>
+        <tr><td>草叶包裹光</td><td><code>lerp(NoL,(NoL+.47)/1.47,.78)</code></td><td>薄叶片会把光“绕”到暗面；把 N·L 向 0 抬一点，避免草地暗部死黑</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>两个常见误用：</strong>① 看到 <code>Vis</code> 别再乘 <code>1/(4·NoL·NoV)</code>，那会二次扣减，掠射角直接发黑；② 别把 <code>F</code> 换成 <code>dot(N,V)</code> 版本，球心的高光会带上不该有的边缘亮度。</p>
+  </div>
+</section>
+
+<!-- ===== ③ 探针 ===== -->
+<section id="s-probe">
+  <h2><span class="no">3</span>探针动图：一行行看数值</h2>
+  <p class="sub">球上一个固定探针点（十字标记），光源绕球旋转。右侧实时显示这一点的每一个中间量——公式不再抽象。</p>
+
+  <div class="box">
+    <canvas id="cvProbe" class="cv" style="height:340px" aria-label="pbrDirect 探针数值动画"></canvas>
+    <div class="ctl">
+      <label for="rProbeR">roughness</label>
+      <input id="rProbeR" type="range" min="0.05" max="1" step="0.01" value="0.35">
+      <span class="val" data-for="rProbeR" data-dp="2"></span>
+      <label for="rProbeS" style="margin-left:8px">sss</label>
+      <input id="rProbeS" type="range" min="0" max="0.5" step="0.01" value="0.26">
+      <span class="val" data-for="rProbeS" data-dp="2"></span>
+      <span class="hint">材质：叶片（albedo 0.26,0.44,0.18，thinGrass 开启）</span>
+    </div>
+  </div>
+
+  <p>观察三件事：</p>
+  <ul>
+    <li><b>D 的跨度极大。</b>光源转到镜面方向附近时 D 能到几十，离开几度就掉到个位数——这正是高光“小”的原因，也是为什么 D 必须用浮点、不能用半精度存中间量。</li>
+    <li><b>Vis 是“反向补偿”。</b>掠射时 N·L 变小、Vis 反而变大，恰好把 1/(4NLNV) 的爆炸抵掉。它不是衰减项，是<b>归一化项</b>。</li>
+    <li><b>SSS 与漫反射不同源。</b>背光时 N·L ≤ 0，漫反射和镜面都归零，但 SSS 项还在——它读的是 <code>−N·L</code>。</li>
+  </ul>
+</section>
+
+<!-- ===== ④ Vis ===== -->
+<section id="s-vis">
+  <h2><span class="no">4</span>Vis：把 G 和分母合成一个可见项</h2>
+  <p class="sub">这是整段代码里最容易被误读的一行。它不是“另一种 G”，而是 <b>G 除以 4·NoL·NoV</b>。</p>
+
+  <div class="formula">
+    <span class="term g">Vis</span> =
+    <span class="frac"><span class="num"><i>G</i></span><span class="den">4 (<i>N</i>·<i>L</i>)(<i>N</i>·<i>V</i>)</span></span>
+    =
+    <span class="frac"><span class="num">0.5</span><span class="den">(<i>N</i>·<i>L</i>)√((<i>N</i>·<i>V</i>)²(1−<i>α</i>²)+<i>α</i>²) + (<i>N</i>·<i>V</i>)√((<i>N</i>·<i>L</i>)²(1−<i>α</i>²)+<i>α</i>²)</span></span>
+    <span class="tag">高度相关 Smith 的闭式解：可见法线分布是一个联合分布，不能拆成 G₁(l)·G₁(v)</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvVis" class="cv" style="height:300px" aria-label="Vis 与几何分母的抵消关系动画"></canvas>
+    <div class="ctl">
+      <label for="rVisA">roughness</label>
+      <input id="rVisA" type="range" min="0.05" max="1" step="0.01" value="0.4">
+      <span class="val" data-for="rVisA" data-dp="2"></span>
+      <span class="hint">固定视角 50°；横轴为光线入射角。纵轴 log₁₀</span>
+    </div>
+    <div class="legend"><span class="l1">Vis（有限）</span><span class="l2">1/(4·NoL·NoV)（发散）</span><span class="l3">G（趋于 0）</span></div>
+  </div>
+
+  <p>为什么值得合并：</p>
+  <ul>
+    <li><b>少一次除法，且更稳。</b>分母 4·NoL·NoV 在掠射角会小到 1e-6 量级，单独算再相除会丢精度；合并后只算两个 sqrt 和一个倒数。</li>
+    <li><b>语义更清楚。</b>Vis 是“每单位投影面积上，双向可见的微面比例”，量纲已经归一到 BRDF 的 1/sr 里。</li>
+    <li><b>换模型时要整块换。</b>从分离式 Smith 换到相关式，只有 Vis 变，D 与 F 不动；反过来，如果只改 G₁ 的写法而不改合并式，就会得到互相矛盾的两套遮蔽。</li>
+  </ul>
+</section>
+
+<!-- ===== ⑤ SSS ===== -->
+<section id="s-sss">
+  <h2><span class="no">5</span>背光 SSS：树叶不是“反光”，是“透光”</h2>
+  <p class="sub">太阳在叶片背后时，正面依然发亮。这不是反射，是光穿过薄组织后从前向散开——所以它不走 Fresnel，也不走 N·L。</p>
+
+  <pre>const float back=saturate(-rawNdotL);                              <span class="c">// 只有背光时才给能量</span>
+const float viewScatter=pow(saturate(dot(V,-L)),3.0)*.55+.45;      <span class="c">// 前向散射瓣：看得越“迎着光”越亮</span>
+direct+=albedo*(sss*back*viewScatter*(sunIrradiance/3.14159265));  <span class="c">// 按 Lambert 归一化，量纲与漫反射一致</span></pre>
+
+  <div class="formula">
+    <i>L</i><sub>sss</sub> = <i>albedo</i> · <i>sss</i> · sat(−<i>N</i>·<i>L</i>) ·
+    [ 0.55 (<i>V</i>·(−<i>L</i>))<sup>3</sup> + 0.45 ] ·
+    <span class="frac"><span class="num"><i>E</i><sub>sun</sub></span><span class="den">π</span></span>
+    <span class="tag">没有 (1−F)：透射从背面进入，Fresnel 发生在入射界面而不是出射界面；这是有意简化</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvSSS" class="cv" style="height:340px" aria-label="叶片背光透射瓣动画"></canvas>
+    <div class="ctl">
+      <label for="rSunB">太阳角（从正下方算）</label>
+      <input id="rSunB" type="range" min="0" max="75" step="1" value="25">
+      <span class="val" data-for="rSunB" data-dp="0"></span>
+      <label for="rSssK" style="margin-left:8px">sss 强度</label>
+      <input id="rSssK" type="range" min="0" max="0.5" step="0.01" value="0.32">
+      <span class="val" data-for="rSssK" data-dp="2"></span>
+      <span class="hint">视点在叶片正面，匀速扫过 −80°…80°</span>
+    </div>
+  </div>
+
+  <p>三项各自解决的问题：</p>
+  <ul>
+    <li><b><code>back = sat(−N·L)</code></b>：把“正面受光”整个排除。正面受光时这一项为 0，SSS 不会偷偷给正面加亮。</li>
+    <li><b><code>0.55·(V·(−L))³ + 0.45</code></b>：两段式。常数项 0.45 是各向同性的“底噪”，模拟叶片内部散射后从任意方向出来；三次方项是前向瓣，视线越接近光的出射方向越亮。系数之和 ≈ 1，保证最亮处不超过 1。</li>
+    <li><b><code>albedo</code> 与 <code>/π</code></b>：让 SSS 与漫反射同一个量纲、同一套颜色来源，可以直接相加而不用改曝光。红枫会透出红色，就是因为这里读的是 albedo。</li>
+  </ul>
+
+  <div class="callout warn">
+    <p><strong>已知的物理缺口：</strong>没有厚度项（薄叶与厚叶一样亮）、没有入射界面的 (1−F)（掠射时高估）、没有颜色吸收（用 albedo 代替透射光谱）。对植被足够，对“逆光看纸/皮肤”会偏亮。要更准就得换成透射 BSDF 或预积分的薄层模型。</p>
+  </div>
+</section>
+
+<!-- ===== ⑥ skyIrradiance ===== -->
+<section id="s-sky">
+  <h2><span class="no">6</span>skyIrradiance：把天空当成一个巨大的半球光源</h2>
+  <p class="sub">没有环境 cubemap 的前提下，用大气散射的解析式造一个“天空”，再按法线朝向做半球加权。分三步：先算颜色，再算辐照度，最后做菲涅尔分离。</p>
+
+  <pre>const float3 up=normalize(position);
+const float day=smoothstep(-.23,.13,dot(up,sunlight.xyz));       <span class="c">// 夜晚不补天光</span>
+const float2 column=exp(-altitude/atmosphere.zw)*atmosphere.zw;
+const float3 molecular=1-exp(-betaR()*column.x*2.2);             <span class="c">// 瑞利：天顶偏蓝</span>
+const float3 aerosol=1-exp(-betaM()*column.y*3.0);               <span class="c">// 米氏：地平线偏灰/暖</span>
+const float3 horizon=day*(aerosol*dusk*.52+molecular*.30);
+const float3 zenith=day*molecular*1.10;
+const float hemisphere=.5+.5*dot(up,normal);
+const float3 diffuse=(.25*hemisphere+.75*hemisphere*hemisphere)*zenith+horizon*(.43+.37*hemisphere);
+const float3 reflection=reflect(view,normal);
+const float skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection));
+const float fresnel=f0+(max(1.0-r,f0)-f0)*pow(1.0-NdotV,5.0);    <span class="c">// 粗糙度感知的 F_ibl</span>
+const float3 specular=skyMask*fresnel*(horizon+.64*zenith)*(1.0-.55*r);
+return (1.0-fresnel)*albedo*diffuse+specular;                     <span class="c">// 与 pbrDirect 同构的能量分离</span></pre>
+
+  <div class="split">
+    <div class="box">
+      <canvas id="cvSky" class="cv" style="height:290px" aria-label="天空梯度与半球辐照度动画"></canvas>
+      <div class="ctl"><span class="hint">动图：太阳高度角变化 → 天顶蓝、地平线暖的配比变化；右下三个色块依次是天顶色、地平线色、灰面（albedo 0.8）最终接收到的漫反射。</span></div>
+    </div>
+    <div class="box">
+      <canvas id="cvSkyMask" class="cv" style="height:290px" aria-label="反射方向与 skyMask 动画"></canvas>
+      <div class="ctl">
+        <label for="rMaskR">roughness</label>
+        <input id="rMaskR" type="range" min="0.05" max="1" step="0.01" value="0.3">
+        <span class="val" data-for="rMaskR" data-dp="2"></span>
+      </div>
+    </div>
+  </div>
+
+  <h3>三步分别在干什么</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>步骤</th><th>关键行</th><th>作用</th></tr></thead>
+      <tbody>
+        <tr><td>① 天空颜色</td><td><code>molecular / aerosol / horizon / zenith</code></td><td>用光学厚度算出每个通道的散射比例。瑞利项随波长平方反比 → 蓝通道最强；米氏项近似灰 → 地平线发白。两者配比决定“蓝天”还是“阴天”</td></tr>
+        <tr><td>② 半球辐照度</td><td><code>hemisphere=.5+.5·up·n</code>，<code>.25h+.75h²</code></td><td>法线朝上时吃满天顶光，朝下只有地平线光。二次项让衰减比余弦更快——天光被地平线附近的遮挡吃掉得更多，这比纯余弦更接近真实半球遮蔽</td></tr>
+        <tr><td>③ 反射与分离</td><td><code>skyMask</code>、<code>fresnel</code>、<code>(1−F)</code></td><td>反射方向指向地平线以下时没有天空可反射 → mask 归零；剩下的能量按 (1−F) 给漫反射，F 给镜面，口径与 pbrDirect 完全一致</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>为什么 mask 的下边界和粗糙度有关：</strong><code>−0.15 − 0.4r</code>。粗糙表面相当于对反射方向做了模糊，一小部分能量会“漏”到地平线以下（那里其实是被地面挡住的天空）。把下边界随 r 下移，等于让模糊核可以跨过地平线，视觉上就是粗糙表面在贴地视角不出现一条硬边。</p>
+  </div>
+</section>
+
+<!-- ===== ⑦ F_ibl ===== -->
+<section id="s-fibl">
+  <h2><span class="no">7</span>F_ibl：把 Fresnel 的“掠射必全反射”按住</h2>
+  <p class="sub">标准 Schlick 在 90° 一定到 1。但一个粗糙表面没有相干的法线方向，不该出现镜子一样的掠射亮边。于是把上界从 1 改成 <code>max(1−r, f0)</code>。</p>
+
+  <div class="formula">
+    <i>F</i><sub>ibl</sub> = <i>f</i><sub>0</sub> + ( max(1 − <i>r</i>, <i>f</i><sub>0</sub>) − <i>f</i><sub>0</sub> ) (1 − <i>N</i>·<i>V</i>)<sup>5</sup>
+    <span class="tag">f0 = 0.04；r = clamp(roughness, .045, 1)。r→0 时退化为标准 Schlick；r→1 时整条曲线压平在 0.04</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvFibl" class="cv" style="height:300px" aria-label="F_ibl 与标准 Schlick 曲线对比动画"></canvas>
+    <div class="ctl">
+      <label for="rFiblR">roughness</label>
+      <input id="rFiblR" type="range" min="0.05" max="1" step="0.01" value="0.3">
+      <span class="val" data-for="rFiblR" data-dp="2"></span>
+      <span class="hint">实线 F_ibl，虚线标准 Schlick（F90=1）</span>
+    </div>
+  </div>
+
+  <p>三个直接后果：</p>
+  <ul>
+    <li><b>粗糙表面不再有“亮边”。</b>r=0.8 时 F_ibl 全程约 0.04–0.2，边缘几乎不亮；而标准 Schlick 会给到 1，在低角度贴地看时出现一圈假光。</li>
+    <li><b>漫反射拿到的能量更多。</b>因为返回的是 <code>(1−F_ibl)</code>，F 被按住之后，粗糙表面的漫反射份额上升——这恰好补偿了单散射丢掉的能量，方向是对的。</li>
+    <li><b>与标准 Fresnel 的差别只在掠射。</b>正面（N·V≈1）两者都是 f0，所以材质颜色不会变，只影响轮廓。</li>
+  </ul>
+
+  <div class="callout warn">
+    <p><strong>它仍然是近似：</strong>F90 用 1−r 是一条经验映射，不是从微表面理论推出来的；而且这里用的是 <b>N·V</b> 而不是某个微面半程向量——因为环境光没有单一 H。在没有预过滤环境图之前，这是最省事的写法；一旦接真实 cubemap，F 应该放进 split-sum 的 DFG 项里算。</p>
+  </div>
+</section>
+
+<!-- ===== ⑧ modelStudioPS ===== -->
+<section id="s-studio">
+  <h2><span class="no">8</span>modelStudioPS：预览必须与场景同源</h2>
+  <p class="sub">切到同一套 GGX 之后，预览器只剩三行真正的逻辑——其余全在 pbrDirect 里。</p>
+
+  <pre>// deferred.hlsl:222-232（当前仓库版本）
+const float4 normal=resolvedMaterialNormal.Load(pixel);   // 已解析的材质法线
+const float3 albedo=resolvedMaterialColor.Load(pixel).rgb;
+const float3 n=normalize(normal.xyz);
+const bool foliage=round(gAlbedo.Load(pixel).a*255)==252; // 只从 gAlbedo 取材料码
+const float3 eye=-normalize(cameraRay(input.clip.xy/renderParams.xy));
+return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,
+              foliage?.032:.04,foliage?.24:0,false)*.72,1);</pre>
+  <p class="sub">注意 albedo 和法线都改读 <code>resolvedMaterial*</code>：几何阶段已经写好毛皮/冰面等解析后的值，预览器不能再自己读 <code>gAlbedo.rgb</code>，否则预览球会和场景里同一物体长得不一样。</p>
+
+  <div class="formula">
+    <i>C</i><sub>studio</sub> = <i>albedo</i> · 0.34 + <i>pbrDirect</i>(…) · 0.72
+    <span class="tag">0.34 是环境填充，0.72 是主光衰减；两者都不是物理量，是影棚布光约定</span>
+  </div>
+
+  <div class="box">
+    <canvas id="cvBall" class="cv" style="height:380px" aria-label="材质预览球动画"></canvas>
+    <div class="ctl">
+      <label for="rBallR">roughness</label>
+      <input id="rBallR" type="range" min="0.02" max="1" step="0.01" value="0.3">
+      <span class="val" data-for="rBallR" data-dp="2"></span>
+      <button class="btn on" id="btnStudio">影棚混合 0.34 / 0.72</button>
+      <button class="btn" id="btnPure">只看 pbrDirect</button>
+      <button class="btn" id="btnLeaf">叶片（sss 0.24）</button>
+    </div>
+  </div>
+
+  <p>把两个开关对照看：</p>
+  <ul>
+    <li><b>只看 pbrDirect</b>：暗面几乎全黑。这没错——场景里那部分由 <code>albedo*0.12</code> 的常量环境和 skyIrradiance 补上；预览器没有那两样，所以要自己造。</li>
+    <li><b>影棚混合</b>：暗面有 0.34 的填充，高光被 0.72 压住。比值决定“球看起来像不像在影棚里”，不改变 BRDF 本身。</li>
+    <li><b>叶片</b>：sss=0.24 且 f0=0.032。模型球背面被照亮时会透出绿色，和场景里的树冠一致。</li>
+  </ul>
+
+  <div class="callout">
+    <p><strong>为什么预览器的数值必须公开：</strong>0.34/0.72 是“布光”，不是“材质”。如果设计同学按预览球调 albedo，进场景发现偏暗，责怪的会是 BRDF。把这两个常数写在文档里（以及 shader 注释里），责任边界就清楚了。</p>
+  </div>
+</section>
+
+<!-- ===== ⑨ 一致性核对 ===== -->
+<section id="s-check">
+  <h2><span class="no">9</span>一致性核对：同一套方程，参数是否也同一套？</h2>
+  <p class="sub">方程统一之后，剩下的风险全部集中在“参数来源”。逐项对一遍，能省掉后面很多“为什么这里偏亮”的排查。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>参数</th><th>延迟光照主路径</th><th>modelStudioPS</th><th>skyIrradiance</th><th>结论</th></tr></thead>
+      <tbody>
+        <tr><td>f0</td><td>冰川 0.020 / 草 0.032 / 中纬度地形 0.055 / 其它 0.04</td><td>植被 0.032 / 其它 0.04</td><td><b>硬编码 0.04</b></td><td>不一致：冰面与中纬度地形的环境反射会比主光弱</td></tr>
+        <tr><td>sss</td><td>草 0.26 / 树叶 0.32</td><td>植被 0.24</td><td>—</td><td>预览略保守，可接受；建议共用同一张参数表</td></tr>
+        <tr><td>环境项</td><td>albedo×0.12（草 0.179）</td><td>albedo×0.34</td><td>半球解析天空</td><td>三套布光，属于设计意图，需在文档中固定</td></tr>
+        <tr><td>thinGrass</td><td>true（草）</td><td>false</td><td>—</td><td>预览里草的暗面会比场景暗，已知差异</td></tr>
+        <tr><td>阴影</td><td>乘 <code>visibility()</code></td><td>无</td><td>—</td><td>预览不需要，无风险</td></tr>
+        <tr><td>roughness 下限</td><td colspan="3">三处共享 <code>clamp(r,.045,1)</code></td><td>统一；代价是做不出真正的镜面</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>四个值得处理的偏差</h3>
+  <ol>
+    <li><b>把 f0 传进 skyIrradiance。</b>签名加一个 <code>float f0</code>，把 <code>const float f0=.04</code> 换成参数。否则冰川（0.020）会拿到 2 倍于实际的天空镜面能量，冰面在低角度会偏亮。</li>
+    <li><b>skyIrradiance 目前挂在调试开关下。</b>它由 <code>debugLighting.y</code> 控制，不是主路径的默认项。若要正式启用，先做两件事：确认它和常量环境项不会重复计能，以及给镜面项加粗糙度预过滤。</li>
+    <li><b>SSS 没有 (1−F)。</b>掠射看叶片时高估透射。若要修，乘一个 <code>(1−F_entry)</code> 或按薄层 Fresnel 做透射率，成本很低。</li>
+    <li><b>0.045 的粗糙度下限。</b>镜面/水面这类材质需要更低的 α。降下限的同时要把 D 的分母 eps 从 1e-6 提高，并考虑用 half 精度存储时的溢出。</li>
+  </ol>
+
+  <div class="callout ok">
+    <p><strong>已经做对的部分：</strong>三条路径共用同一个 <code>pbrDirect</code>，都遵守 <code>(1−F)</code> 的能量分配，都用 <code>α=rough²</code>，都用 Vis 而不是分开的 G——这四条是“看起来一致”的真正来源，比调参数重要得多。</p>
+  </div>
+</section>
+
+<!-- ===== ⑩ 当前代码核对 ===== -->
+<section id="s-current">
+  <h2><span class="no">10</span>当前代码核对：文档写的 vs 仓库里跑的</h2>
+  <p class="sub">前九节按“三条路径共用一套 GGX”讲，这套骨架没变。但 <code>deferred.hlsl</code> 与 <code>sky_lighting.hlsli</code> 在最近几轮里长出了四块新东西，早期版本的本页没有覆盖。逐项对一遍，读代码时以本节为准。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>项目</th><th>本页早期口径</th><th>当前代码</th><th>怎么理解</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>材质来源</td>
+          <td>直接读 G-Buffer 的 <code>gAlbedo</code> / <code>gNormal</code></td>
+          <td><code>deferred.hlsl</code> 179–182：<code>resolvedMaterialNormal</code> / <code>resolvedMaterialColor</code></td>
+          <td>G-Buffer 之后多了一层“材质解析”（<code>surface_layers.hlsli</code> 的分层细节、生态/地质材质）。PBR 拿到的是解析后的 Normal、roughness、albedo，不是原始 G-Buffer。</td>
+        </tr>
+        <tr>
+          <td>毛皮（材料码 250）</td>
+          <td>没有这一路</td>
+          <td><code>wildlifeFurMaterial</code>（72–98 行）+ <code>wildlifeFurSheen</code>（101–108 行），第 199 行 <code>radiance+=wildlifeFurSheen(...)</code></td>
+          <td>两件事：微法线用三频噪声梯度扰动（毛丝脊），再在 <code>pbrDirect</code> 之外叠一层掠射绒光。<code>terrain=code&lt;252 &amp;&amp; code!=250</code>，所以毛皮不走地形支路。</td>
+        </tr>
+        <tr>
+          <td>信标（材料码 253）</td>
+          <td>没有这一路</td>
+          <td>211–215 行：<code>facing/rim</code> 自发光，<code>0.22*facing + 0.09*rim²</code></td>
+          <td>纯自发光，<b>不进 PBR</b>：不受太阳方向与阴影影响，这是刻意设计（远景点标要稳定可见）。</td>
+        </tr>
+        <tr>
+          <td>冰面高光</td>
+          <td>只靠 GGX 的 D 项</td>
+          <td>202–210 行独立加项：<code>ice*fresnel*sky*daylight*tint(.19,.32,.46)</code>，<code>fresnel=.021+.43*g⁵</code></td>
+          <td>低粗糙度下 GGX 高光斑只有几个像素，冰面会“碎”。这一项用可控的掠射 Fresnel 补一层连续反光，属于有意的经验补丁，不是物理项。</td>
+        </tr>
+        <tr>
+          <td>地形 albedo</td>
+          <td>在 <code>deferred.hlsl</code> 里</td>
+          <td>已迁到 <code>sky_lighting.hlsli</code> 110–121</td>
+          <td>和 PBR 函数同文件，方便共用同一份常量与分支风格。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>核对过、确认没变的部分</h3>
+  <ul>
+    <li><code>pbrDirect</code> 的公式与常量：<code>NdotV=max(dot(N,V),1e-4)</code>、<code>r=clamp(roughness,.045,1)</code>、<code>a=r*r, a2=a*a</code>、<code>Vis=0.5/max(gv+gl,1e-5)</code>、<code>sunIrradiance=5.65</code>、漫反射 <code>(1.0-F)/π*albedo*diffNdotL</code>。</li>
+    <li>背光 SSS 三行：<code>back=saturate(-rawNdotL)</code>、<code>viewScatter=pow(saturate(dot(V,-L)),3)*.55+.45</code>、按 <code>sunIrradiance/π</code> 折算。</li>
+    <li><code>skyIrradiance</code> 的 <code>skyMask=smoothstep(-.15-.4*roughness,.34,dot(up,reflection))</code> 与 <code>fresnel=f0+(max(1-r,f0)-f0)*(1-NdotV)⁵</code>。</li>
+    <li><code>f0</code> 分层：<code>code==252?.032 : glacialIce?.020 : (1.5&lt;x&lt;2.5)?.055 : .04</code>。</li>
+    <li><code>skyIrradiance</code> 仍然只在 <code>debugLighting.y&gt;.5 &amp;&amp; cameraRight.w&gt;.5</code> 时叠加，默认路径用的是常量环境项 <code>albedo*ambient</code>（草 0.179 / 其它 0.12）。</li>
+  </ul>
+
+  <h3>下次改代码时，用这四条自查</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>想确认</th><th>命令</th></tr></thead>
+      <tbody>
+        <tr><td>当前在哪个提交上</td><td><code>git -C /f/VoxelWorld log -1 --oneline</code></td></tr>
+        <tr><td>PBR 函数有没有动过</td><td><code>git -C /f/VoxelWorld diff -- src/shaders/sky_lighting.hlsli</code></td></tr>
+        <tr><td>三处调用点是否还一致</td><td><code>grep -n "pbrDirect\|skyIrradiance\|wildlifeFurSheen" src/shaders/deferred.hlsl</code></td></tr>
+        <tr><td>材料码语义</td><td><code>grep -rn "250\|253" src/viewer.cpp src/voxel_wildlife.cpp</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>同步规则：</strong>动 <code>pbrDirect</code> 的任何一行，要同时改三处调用（延迟光照、<code>modelStudioPS</code>、以及本节的表）——否则下一个人读到的文档就是错的。这个页面的价值全在“和仓库对得上”。</p>
+  </div>
+</section>
+<!-- ===== ⑩ 参数手册 ===== -->
+<section id="s-params">
+  <h2><span class="no">11</span>参数手册</h2>
+  <p class="sub">改任何一个之前，先确认它属于“物理量”“布光”还是“数值保护”。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>常量</th><th>值</th><th>出现位置</th><th>类别</th><th>改动影响</th></tr></thead>
+      <tbody>
+        <tr><td><code>sunIrradiance</code></td><td>5.65</td><td>pbrDirect</td><td>布光/曝光</td><td>整体亮度线性变化；与 ACES 曝光耦合，别单独调</td></tr>
+        <tr><td><code>r</code> 下限</td><td>0.045</td><td>pbrDirect / skyIrradiance</td><td>数值保护</td><td>降低可出镜面，但 D 峰值升高，需检查精度</td></tr>
+        <tr><td><code>dDen</code> eps</td><td>1e-6</td><td>D 的分母</td><td>数值保护</td><td>只在极端角度起作用；调大可以让 NaN 消失但高光变钝</td></tr>
+        <tr><td><code>gv+gl</code> eps</td><td>1e-5</td><td>Vis</td><td>数值保护</td><td>同上</td></tr>
+        <tr><td>草叶包裹系数</td><td>0.47 / 1.47 / 0.78</td><td>diffNdotL</td><td>艺术近似</td><td>0.78 越大暗面越亮、草地越“软”</td></tr>
+        <tr><td>SSS 瓣</td><td>0.55 / 3.0 / 0.45</td><td>viewScatter</td><td>艺术近似</td><td>0.45 是底噪，调高会让背光更均匀、更平</td></tr>
+        <tr><td>SSS 强度</td><td>草 0.26 / 叶 0.32</td><td>调用点</td><td>材质</td><td>超过 0.5 会盖过正面漫反射</td></tr>
+        <tr><td>f0 分支</td><td>.020 / .032 / .055 / .04</td><td>调用点</td><td>材质</td><td>改它等于改材质定义，不是调色</td></tr>
+        <tr><td>天空半球权重</td><td>0.25 / 0.75</td><td>skyIrradiance</td><td>物理近似</td><td>提高二次项 → 天光更集中在天顶</td></tr>
+        <tr><td>skyMask 门限</td><td>−0.15−0.4r / 0.34</td><td>skyIrradiance</td><td>物理近似</td><td>提高 0.34 → 镜面只反射更高空的天空，贴地反射变暗</td></tr>
+        <tr><td>F90 上限</td><td>max(1−r, f0)</td><td>skyIrradiance</td><td>物理近似</td><td>改成 1 就退回标准 Schlick，粗糙表面会出现亮边</td></tr>
+        <tr><td>镜面粗糙衰减</td><td>1−0.55r</td><td>skyIrradiance</td><td>艺术近似</td><td>调大让粗糙表面环境反射更弱</td></tr>
+        <tr><td>影棚填充/主光</td><td>0.34 / 0.72</td><td>modelStudioPS</td><td>布光</td><td>只影响预览观感，不影响场景</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ===== ⑪ 回归 ===== -->
+<section id="s-test">
+  <h2><span class="no">12</span>回归清单：改完怎么确认没坏</h2>
+  <p class="sub">这套管线的特点是“单看每帧都合理，整体一比就发现偏了”。所以要用可复算的对照，而不是目测。</p>
+
+  <ol>
+    <li><b>白炉测试（能量）。</b>把 albedo=1、f0=1、无 SSS、无阴影，用均匀白环境渲一张。球应该几乎消失。粗糙度越高越暗的部分，就是单散射丢的能量（量级参考 30–40%）。</li>
+    <li><b>掠射扫描。</b>固定球，相机沿切线扫过 0°→85°。观察三件事：轮廓是否出现亮边（F_ibl 是否正确封顶）、边缘是否发黑（Vis 是否被二次扣减）、高光是否突然断层（G 是否用了分离式）。</li>
+    <li><b>背光扫描。</b>太阳从正前转到正后，记录叶片亮度曲线。正确形状是：正面亮 → 侧光暗 → 背光再次变亮，且背光峰值不超过正面峰值（sss≤0.5 时）。</li>
+    <li><b>三路径对照。</b>同一材质、同一 roughness，分别截 ① 预览球 ② 场景直射 ③ 场景 + skyIrradiance。差异应能被 0.34/0.72 与 0.12 解释；解释不了的，就是参数没统一。</li>
+    <li><b>数值健康。</b>统计一帧内 NaN/Inf 像素数（应为 0），并检查 D 的最大值是否落在预期范围（roughness 0.045 时约 157）。</li>
+    <li><b>精度。</b>把中间量强制降到 half 再跑一遍，看高光是否出现块状量化。D 的跨度是 10² 量级，最容易在这里暴露。</li>
+  </ol>
+
+  <div class="callout">
+    <p><strong>建议固化为脚本：</strong>白炉、掠射、背光三条各出一个固定相机位的截图，进 CI 做像素差阈值。这套模型以后的每次“小改”（换 eps、换 f0 来源、加多散射）都会在这三张图上留下可见痕迹。</p>
+  </div>
+</section>
+
+<!-- ===== ⑫ 参考 ===== -->
+<section id="s-ref">
+  <h2><span class="no">13</span>参考</h2>
+  <p class="sub">与实现直接相关的六份；完整清单与公式速查见 <code>docs/pbr-references.md</code>，原理展开见 <a href="pbr-cook-torrance-ggx.html">原理篇</a>。</p>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>文献</th><th>对应本页的哪一部分</th><th>链接</th></tr></thead>
+      <tbody>
+        <tr><td>Walter 等，<i>Microfacet Models for Refraction through Rough Surfaces</i>，EGSR 2007</td><td>GGX 的定义、Smith G₁ 解析式（第 5.2 节）</td><td><a href="https://www.cs.cornell.edu/~srm/publications/EGSR07-btdf.pdf">cornell.edu PDF</a></td></tr>
+        <tr><td>Karis，<i>Real Shading in Unreal Engine 4</i>，SIGGRAPH 2013</td><td>α=rough²、相关式 Vis、split-sum、环境 BRDF 的拟合</td><td><a href="https://blog.selfshadow.com/publications/s2013-shading-course/karis/s2013_pbs_epic_notes_v2.pdf">selfshadow PDF</a></td></tr>
+        <tr><td>Heitz，<i>Understanding the Masking-Shadowing Function</i>，JCGT 2014</td><td>为什么相关式 Smith 正确、为什么 V-cavity 在掠射出错</td><td><a href="https://hal.inria.fr/hal-01024289/file/Heitz2014Microfacet.pdf">inria PDF</a></td></tr>
+        <tr><td>Filament 渲染文档</td><td>可直接对照的 GLSL：D_GGX / V_SmithGGXCorrelated / F_Schlick</td><td><a href="https://google.github.io/filament/main/filament.html">filament.html</a></td></tr>
+        <tr><td>Fdez-Agüera，<i>Multiple-Scattering Microfacet Model</i>，JCGT 2019</td><td>单散射丢能的量化与补偿（本页第 11 节白炉测试的判据）</td><td><a href="https://www.jcgt.org/published/0008/01/03/paper.pdf">jcgt PDF</a></td></tr>
+        <tr><td>Lagarde &amp; de Rousiers，<i>Moving Frostbite to PBR</i>，SIGGRAPH 2014</td><td>漫反射的能量重归一化、环境光的工程验证方法</td><td><a href="https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/course-notes-moving-frostbite-to-pbr-v2.pdf">EA PDF</a></td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="foot">
+  代码片段取自 <code>src/shaders/sky_lighting.hlsli</code> 与 <code>src/shaders/deferred.hlsl</code>（modelStudioPS / 延迟光照调用点），常量与参数分支按当前实现摘录。<br>
+  页面内所有曲线、球体均为浏览器实时计算，用于解释实现，不代表测量数据。<br>
+  <b>系列：</b>入门篇 <a href="pbr-from-zero.html">从零讲起</a> → 原理篇 <a href="pbr-cook-torrance-ggx.html">Cook–Torrance / GGX 的原理</a> → 实现篇（本页） · 文献清单 <code>docs/pbr-references.md</code><br>
+  体素项目 · 渲染实现文档 · 2026-12-15
+</div>
+
+</main>
+
+<script>
+(function(){
+  "use strict";
+  var RM = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var C={bg:"#0b1016",grid:"rgba(124,196,255,.12)",axis:"rgba(159,178,194,.35)",
+         text:"#9fb2c2",dim:"#6f8496",accent:"#4fc3f7",warm:"#ffb74d",
+         green:"#7ddc9a",violet:"#b78cff",red:"#ff7b7b"};
+  var DEG=Math.PI/180;
+  var scenes=[];
+
+  function clamp(x,a,b){return x<a?a:(x>b?b:x);}
+  function sat(x){return clamp(x,0,1);}
+  function lerp(a,b,t){return a+(b-a)*t;}
+  function smoothstep(e0,e1,x){var t=clamp((x-e0)/(e1-e0),0,1);return t*t*(3-2*t);}
+  function pow5(x){var y=1-x;return y*y*y*y*y;}
+
+  function D_GGX(NoH,a){var a2=a*a;var d=NoH*NoH*(a2-1)+1;return a2/(Math.PI*d*d);}
+  function G1(NoV,a){var a2=a*a;return 2*NoV/(NoV+Math.sqrt(a2+(1-a2)*NoV*NoV));}
+  function Vis_Smith(NoV,NoL,a){
+    var a2=a*a;
+    var gv=NoL*Math.sqrt(NoV*NoV*(1-a2)+a2);
+    var gl=NoV*Math.sqrt(NoL*NoL*(1-a2)+a2);
+    return 0.5/Math.max(gv+gl,1e-5);
+  }
+
+  function roundRect(ctx,x,y,w,h,r){
+    if(ctx.roundRect){ctx.beginPath();ctx.roundRect(x,y,w,h,r);return;}
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);ctx.lineTo(x+w-r,y);ctx.quadraticCurveTo(x+w,y,x+w,y+r);
+    ctx.lineTo(x+w,y+h-r);ctx.quadraticCurveTo(x+w,y+h,x+w-r,y+h);
+    ctx.lineTo(x+r,y+h);ctx.quadraticCurveTo(x,y+h,x,y+h-r);
+    ctx.lineTo(x,y+r);ctx.quadraticCurveTo(x,y,x+r,y);ctx.closePath();
+  }
+
+  function makeScene(id,draw){
+    var cv=document.getElementById(id); if(!cv) return null;
+    var s={cv:cv,ctx:cv.getContext("2d"),draw:draw,w:1,h:1,visible:true,data:null};
+    function resize(){
+      var r=cv.getBoundingClientRect();
+      var d=Math.min(2,window.devicePixelRatio||1);
+      s.w=Math.max(1,Math.round(r.width)); s.h=Math.max(1,Math.round(r.height));
+      cv.width=Math.round(s.w*d); cv.height=Math.round(s.h*d);
+      s.ctx.setTransform(d,0,0,d,0,0);
+      s.data=null;
+    }
+    s.resize=resize;
+    if(window.ResizeObserver) new ResizeObserver(resize).observe(cv);
+    else window.addEventListener("resize",resize);
+    resize();
+    if("IntersectionObserver" in window){
+      new IntersectionObserver(function(en){s.visible=en[0].isIntersecting;},{rootMargin:"80px"}).observe(cv);
+    }
+    scenes.push(s);
+    return s;
+  }
+
+  function initRanges(){
+    var inputs=document.querySelectorAll("input[type=range]");
+    for(var i=0;i<inputs.length;i++){
+      (function(inp){
+        var out=document.querySelector('[data-for="'+inp.id+'"]');
+        var dp=parseInt(inp.dataset.dp||"2",10);
+        function upd(){ if(out) out.textContent=(+inp.value).toFixed(dp); }
+        inp.addEventListener("input",upd); upd();
+      })(inputs[i]);
+    }
+  }
+
+  /* ============ 共享：pbrDirect 的 JS 镜像 ============ */
+  function pbrParts(N,V,L,albedo,rough,f0,sss,thinGrass){
+    var NoV=Math.max(N[0]*V[0]+N[1]*V[1]+N[2]*V[2],1e-4);
+    var rawNL=N[0]*L[0]+N[1]*L[1]+N[2]*L[2];
+    var NoL=sat(rawNL);
+    var hx=V[0]+L[0],hy=V[1]+L[1],hz=V[2]+L[2];
+    var hl=Math.max(Math.sqrt(hx*hx+hy*hy+hz*hz),1e-6);
+    hx/=hl;hy/=hl;hz/=hl;
+    var NoH=sat(N[0]*hx+N[1]*hy+N[2]*hz);
+    var VoH=sat(V[0]*hx+V[1]*hy+V[2]*hz);
+    var r=clamp(rough,0.045,1),a=r*r,a2=a*a;
+    var dDen=NoH*NoH*(a2-1)+1;
+    var D=a2/Math.max(Math.PI*dDen*dDen,1e-6);
+    var Vis=Vis_Smith(NoV,NoL,a);
+    var F=f0+(1-f0)*Math.pow(1-VoH,5);
+    var spec=D*Vis*F;
+    var diffNoL=thinGrass?lerp(NoL,sat((rawNL+0.47)/1.47),0.78):NoL;
+    var sunI=5.65;
+    var diff=(1-F)/Math.PI*diffNoL*sunI;
+    var specL=spec*NoL*sunI;
+    var sssL=0, back=0, vs=0;
+    if(sss>0){
+      back=sat(-rawNL);
+      vs=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1]+V[2]*L[2])),3)*0.55+0.45;
+      sssL=sss*back*vs*(sunI/Math.PI);
+    }
+    return {NoV:NoV,NoL:NoL,NoH:NoH,VoH:VoH,D:D,Vis:Vis,F:F,
+            diff:diff,spec:specL,sss:sssL,back:back,vs:vs,total:diff+specL+sssL,a:a};
+  }
+
+  /* ============ 共享：球体渲染器（软件光栅） ============ */
+  function makeSphere(){
+    var slot={};
+    return function(ctx,x,y,size,o){
+      var sc=0.8, s=Math.max(24,Math.round(size*sc));
+      if(!slot.c||slot.s!==s){
+        var c=document.createElement("canvas"); c.width=s; c.height=s;
+        slot={c:c,s:s,x:c.getContext("2d"),img:c.getContext("2d").createImageData(s,s)};
+      }
+      var d=slot.img.data;
+      var R=s*0.46, cx=s/2, cy=s/2, inv=1/R;
+      var rough=o.rough, a=Math.max(rough*rough,0.0009), a2=a*a;
+      var f0=o.f0, sunI=o.sunI||5.65, L=o.L||[0,1,0];
+      var alb=o.base, amb=o.ambient||0.0, mix=o.mix===undefined?1:o.mix;
+      var sss=o.sss||0, thin=!!o.thinGrass;
+      var probe=o.probe||null, probeOut=null;
+      for(var py=0;py<s;py++){
+        var ny=(cy-py)*inv;
+        for(var px=0;px<s;px++){
+          var nx=(px-cx)*inv;
+          var idx=(py*s+px)*4;
+          var r2=nx*nx+ny*ny;
+          if(r2>1){ d[idx+3]=0; continue; }
+          var nz=Math.sqrt(Math.max(0,1-r2));
+          var V=[0,0,1], N=[nx,ny,nz];
+          var NoV=Math.max(nz,1e-4);
+          var NoL=sat(nx*L[0]+ny*L[1]+nz*L[2]);
+          var hx=L[0],hy=L[1],hz=L[2]+1;
+          var hl=Math.max(Math.sqrt(hx*hx+hy*hy+hz*hz),1e-6);
+          var NoH=sat((nx*hx+ny*hy+nz*hz)/hl);
+          var VoH=sat(hz/hl);
+          var dd=NoH*NoH*(a2-1)+1;
+          var D=a2/(Math.PI*dd*dd);
+          var gv=NoL*Math.sqrt(NoV*NoV*(1-a2)+a2);
+          var gl=NoV*Math.sqrt(NoL*NoL*(1-a2)+a2);
+          var Vis=0.5/Math.max(gv+gl,1e-5);
+          var F=f0+(1-f0)*pow5(VoH);
+          var specV=D*Vis*F*NoL*sunI;
+          var rawNL=nx*L[0]+ny*L[1]+nz*L[2];
+          var diffNoL=thin?lerp(NoL,sat((rawNL+0.47)/1.47),0.78):NoL;
+          var diffV=(1-F)/Math.PI*diffNoL*sunI;
+          var sssV=0;
+          if(sss>0){
+            var backC=sat(-rawNL);
+            var vsC=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1]+V[2]*L[2])),3)*0.55+0.45;
+            sssV=sss*backC*vsC*(sunI/Math.PI);
+          }
+          var lum=(diffV+specV+sssV)*mix+amb;
+          var cr=1-Math.exp(-Math.max(0,alb[0]*lum*0.5));
+          var cg=1-Math.exp(-Math.max(0,alb[1]*lum*0.5));
+          var cb=1-Math.exp(-Math.max(0,alb[2]*lum*0.5));
+          var alpha=clamp((1-Math.sqrt(r2))*R*1.2,0,1);
+          d[idx]=Math.round(Math.sqrt(cr)*255);
+          d[idx+1]=Math.round(Math.sqrt(cg)*255);
+          d[idx+2]=Math.round(Math.sqrt(cb)*255);
+          d[idx+3]=Math.round(alpha*255);
+        }
+      }
+      if(probe){
+        var nx2=probe[0], ny2=probe[1];
+        var nz2=Math.sqrt(Math.max(0,1-nx2*nx2-ny2*ny2));
+        probeOut=pbrParts([nx2,ny2,nz2],[0,0,1],L,alb,rough,f0,sss,thin);
+        probeOut.uv=[nx2,ny2,nz2];
+      }
+      slot.x.putImageData(slot.img,0,0);
+      ctx.drawImage(slot.c,x,y,size,size);
+      return probeOut;
+    };
+  }
+
+  /* =====================================================
+     ① 路径流
+     ===================================================== */
+  makeScene("cvFlow",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var gap=12, bw=(w-32-gap*2)/3, by=34, bh=92;
+    var tabs=[
+      ["pbrDirect","直接光 · 太阳","+ SSS 透射"],
+      ["skyIrradiance","天空 IBL · 环境","F_ibl 能量分离"],
+      ["modelStudioPS","材质预览 · 影棚","0.34 环境 + 0.72 直射"]
+    ];
+    for(var i=0;i<3;i++){
+      var x=16+i*(bw+gap);
+      roundRect(ctx,x,by,bw,bh,12);
+      ctx.fillStyle="rgba(24,32,41,.92)"; ctx.fill();
+      ctx.strokeStyle="rgba(79,195,247,.32)"; ctx.lineWidth=1; ctx.stroke();
+      ctx.textAlign="center";
+      ctx.fillStyle=C.text; ctx.font='13px "Microsoft YaHei",sans-serif';
+      ctx.fillText(tabs[i][0],x+bw/2,by+32);
+      ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+      ctx.fillText(tabs[i][1],x+bw/2,by+52);
+      ctx.fillStyle="rgba(125,220,154,.9)"; ctx.font='11px "Microsoft YaHei",sans-serif';
+      ctx.fillText(tabs[i][2],x+bw/2,by+76);
+    }
+    var cy=h-52, cw=Math.min(w*0.7,470), cx=(w-cw)/2;
+    roundRect(ctx,cx,cy,cw,40,20);
+    ctx.fillStyle="rgba(79,195,247,.10)"; ctx.fill();
+    ctx.strokeStyle="rgba(79,195,247,.42)"; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle=C.accent; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.textAlign="center";
+    ctx.fillText("同一套 BRDF：D(GGX) · Vis(Smith) · F(Schlick) · (1−F)",cx+cw/2,cy+25);
+    ctx.textAlign="start";
+    for(var i2=0;i2<3;i2++){
+      var x2=16+i2*(bw+gap)+bw/2;
+      var yTop=by+bh+6, yBot=cy-4;
+      ctx.strokeStyle="rgba(79,195,247,.20)"; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(x2,yBot); ctx.lineTo(x2,yTop); ctx.stroke();
+      for(var p=0;p<3;p++){
+        var ph=((t*0.30)+p/3+i2*0.11)%1;
+        var yy=yBot+(yTop-yBot)*ph;
+        ctx.beginPath(); ctx.arc(x2,yy,2.4,0,Math.PI*2);
+        ctx.fillStyle="rgba(79,195,247,"+(0.25+0.6*Math.sin(ph*Math.PI)).toFixed(2)+")";
+        ctx.fill();
+      }
+    }
+    ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("材质参数：albedo · roughness · f0 · sss",16,18);
+  });
+
+  /* =====================================================
+     ③ 探针
+     ===================================================== */
+  var sphereProbe=makeSphere();
+  makeScene("cvProbe",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rProbeR").value);
+    var sss=parseFloat(document.getElementById("rProbeS").value);
+    var size=Math.min(w*0.46,h-16);
+    var ox=10, oy=(h-size)/2;
+    var az=t*0.55+1.0, el=0.48;
+    var L=[Math.cos(el)*Math.sin(az),Math.sin(el),Math.cos(el)*Math.cos(az)];
+    var probe=[0.5,0.34];
+    var g=ctx.createRadialGradient(ox+size/2,oy+size/2,size*0.1,ox+size/2,oy+size/2,size*0.55);
+    g.addColorStop(0,"rgba(24,36,48,.9)"); g.addColorStop(1,"rgba(11,16,22,0)");
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(ox+size/2,oy+size/2,size*0.55,0,Math.PI*2); ctx.fill();
+    var res=sphereProbe(ctx,ox,oy,size,{
+      rough:rough,f0:0.04,base:[0.26,0.44,0.18],sss:sss,thinGrass:true,
+      ambient:0.12,L:L,probe:probe
+    });
+    /* 探针十字 */
+    var px=ox+size/2+probe[0]*size*0.46, py=oy+size/2-probe[1]*size*0.46;
+    ctx.strokeStyle="rgba(255,183,77,.95)"; ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo(px-7,py); ctx.lineTo(px+7,py);
+    ctx.moveTo(px,py-7); ctx.lineTo(px,py+7); ctx.stroke();
+    ctx.beginPath(); ctx.arc(px,py,4,0,Math.PI*2); ctx.stroke();
+    /* 右侧读数 */
+    var x0=ox+size+26, pw=w-x0-10;
+    if(pw<140){ x0=ox+size+12; pw=w-x0-6; }
+    ctx.fillStyle=C.text; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("探针点实时中间量",x0,26);
+    if(!res) return;
+    var rows=[
+      ["N·L",res.NoL.toFixed(3),res.NoL],
+      ["N·V",res.NoV.toFixed(3),res.NoV],
+      ["N·H",res.NoH.toFixed(3),res.NoH],
+      ["V·H",res.VoH.toFixed(3),res.VoH],
+      ["D",res.D.toFixed(2),sat(Math.log10(1+res.D)/2.5)],
+      ["Vis",res.Vis.toFixed(3),sat(res.Vis/2)],
+      ["F",res.F.toFixed(3),res.F],
+      ["漫反射",res.diff.toFixed(3),sat(res.diff)],
+      ["镜面",res.spec.toFixed(3),sat(res.spec)],
+      ["SSS",res.sss.toFixed(3),sat(res.sss)]
+    ];
+    var yy=42, rh=Math.min(24,(h-56)/rows.length);
+    for(var i=0;i<rows.length;i++){
+      ctx.fillStyle=C.dim; ctx.font='11.5px Consolas,monospace';
+      ctx.fillText(rows[i][0],x0,yy+11);
+      ctx.fillStyle=C.text; ctx.font='11.5px Consolas,monospace';
+      ctx.fillText(rows[i][1],x0+58,yy+11);
+      var barW=Math.min(240,Math.max(40,pw-108));
+      ctx.fillStyle="rgba(255,255,255,.07)";
+      ctx.fillRect(x0+104,yy+3,barW,8);
+      ctx.fillStyle=i>6?C.green:(i===5?C.warm:C.accent);
+      ctx.fillRect(x0+104,yy+3,barW*clamp(rows[i][2],0,1),8);
+      yy+=rh;
+    }
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("光源方位角 "+(az/DEG%360).toFixed(0)+"°",x0,h-8);
+  });
+
+  /* =====================================================
+     ④ Vis / G / 分母
+     ===================================================== */
+  makeScene("cvVis",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rVisA").value),a=rough*rough;
+    var pad={l:48,r:16,t:26,b:34},pw=w-pad.l-pad.r,ph=h-pad.t-pad.b;
+    var logMin=-2,logMax=3;
+    function X(d){return pad.l+pw*d/90;}
+    function Y(v){var l=Math.log10(Math.max(v,1e-6));return pad.t+ph*(1-(clamp(l,logMin,logMax)-logMin)/(logMax-logMin));}
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1; ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace';
+    var SUP={"-2":"⁻²","-1":"⁻¹","0":"⁰","1":"¹","2":"²","3":"³"};
+    for(var lg=logMin;lg<=logMax;lg++){
+      var y=pad.t+ph*(1-(lg-logMin)/(logMax-logMin));
+      ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke();
+      ctx.fillText("10"+(SUP[String(lg)]||""),8,y+4);
+    }
+    for(var dg=0;dg<=90;dg+=15){
+      var x=X(dg);
+      ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.stroke();
+      ctx.fillText(dg+"°",x-8,pad.t+ph+18);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    var NoV=Math.cos(50*DEG);
+    function plot(fn,color,dash,width){
+      ctx.beginPath();
+      for(var d=0;d<=89;d+=1){
+        var NoL=Math.cos(d*DEG);
+        var v=fn(Math.max(NoL,1e-3));
+        var x=X(d),y=Y(v);
+        if(d===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=width||2; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    plot(function(NoL){return 1/(4*NoL*NoV);},"rgba(159,178,194,.8)",[6,4],1.6);
+    plot(function(NoL){return G1(Math.max(NoV,1e-4),a)*G1(NoL,a);},C.warm,[3,4],1.6);
+    plot(function(NoL){return Vis_Smith(Math.max(NoV,1e-4),NoL,a);},C.accent);
+    /* 标记 */
+    var ang=(Math.sin(t*0.42)*0.5+0.5)*88;
+    var NoL2=Math.cos(ang*DEG);
+    var vv=Vis_Smith(Math.max(NoV,1e-4),Math.max(NoL2,1e-4),a);
+    ctx.strokeStyle="rgba(255,183,77,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(X(ang),pad.t); ctx.lineTo(X(ang),pad.t+ph); ctx.stroke();
+    ctx.beginPath(); ctx.arc(X(ang),Y(vv),4,0,Math.PI*2); ctx.fillStyle=C.accent; ctx.fill();
+    ctx.fillStyle=C.text; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("θL="+ang.toFixed(0)+"°　Vis="+vv.toFixed(2),X(ang)+8>w-160?w-166:X(ang)+8,pad.t+16);
+    ctx.fillStyle=C.dim;
+    ctx.fillText("α="+a.toFixed(3)+"　θV=50°",pad.l+8,pad.t+ph-10);
+  });
+
+  /* =====================================================
+     ⑤ SSS
+     ===================================================== */
+  makeScene("cvSSS",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var beta=parseFloat(document.getElementById("rSunB").value)*DEG;
+    var sssK=parseFloat(document.getElementById("rSssK").value);
+    var psi=(-80+160*(0.5+0.5*Math.sin(t*0.45)))*DEG;
+    var cx=w*0.42, cy=h*0.52;
+    var leafW=Math.min(w*0.52,300), leafH=16;
+    /* 叶片 */
+    roundRect(ctx,cx-leafW/2,cy-leafH/2,leafW,leafH,leafH/2);
+    ctx.fillStyle="rgba(52,92,58,.95)"; ctx.fill();
+    ctx.strokeStyle="rgba(125,220,154,.55)"; ctx.lineWidth=1; ctx.stroke();
+    /* 背光光线 */
+    var L=[Math.sin(beta),-Math.cos(beta)];
+    ctx.strokeStyle="rgba(255,183,77,.35)"; ctx.lineWidth=1;
+    for(var i=-2;i<=2;i++){
+      var off=i*22;
+      var sx=cx+off - L[0]*160, sy=cy+leafH/2 - L[1]*160;
+      var ex=cx+off, ey=cy+leafH/2;
+      ctx.beginPath(); ctx.moveTo(sx,sy); ctx.lineTo(ex,ey); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.arc(cx-L[0]*190,cy+leafH/2-L[1]*190,10,0,Math.PI*2);
+    ctx.fillStyle="rgba(255,183,77,.9)"; ctx.fill();
+    ctx.fillStyle=C.warm; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("太阳（背面）",cx-L[0]*190-34,cy+leafH/2-L[1]*190-16);
+    /* 出射散射瓣 */
+    var N=[0,1], V=[Math.sin(psi),Math.cos(psi)];
+    var back=sat(-(N[0]*L[0]+N[1]*L[1]));
+    var vs=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1])),3)*0.55+0.45;
+    for(var k=-8;k<=8;k++){
+      var ang=k*10*DEG;
+      var rr=Math.hypot(Math.sin(ang),Math.cos(ang));
+      var dir=[Math.sin(ang),Math.cos(ang)];
+      var v2=Math.pow(sat(-(dir[0]*L[0]+dir[1]*L[1])),3)*0.55+0.45;
+      var len=30+90*v2*back;
+      ctx.beginPath();
+      ctx.moveTo(cx+dir[0]*leafW*0.18,cy-leafH/2);
+      ctx.lineTo(cx+dir[0]*(leafW*0.18+len),cy-leafH/2-dir[1]*len);
+      ctx.strokeStyle="rgba(125,220,154,"+(0.06+0.5*v2*back).toFixed(2)+")";
+      ctx.lineWidth=1; ctx.stroke();
+    }
+    /* 视线：眼睛在叶片正面，箭头朝叶片 */
+    ctx.strokeStyle="rgba(79,195,247,.95)"; ctx.lineWidth=2;
+    ctx.beginPath();
+    ctx.moveTo(cx+V[0]*150,cy-V[1]*150);
+    ctx.lineTo(cx+V[0]*72,cy-V[1]*72);
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx+V[0]*150,cy-V[1]*150,3.5,0,Math.PI*2);
+    ctx.fillStyle="rgba(79,195,247,.95)"; ctx.fill();
+    ctx.fillStyle=C.accent; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("视点 V",cx+V[0]*150+7,cy-V[1]*150+4);
+    /* 极坐标瓣 */
+    var ox=w*0.80, oy=h*0.52, R=Math.min(w*0.14,h*0.30);
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1;
+    for(var q=1;q<=2;q++){ ctx.beginPath(); ctx.arc(ox,oy,R*q/2,0,Math.PI*2); ctx.stroke(); }
+    ctx.beginPath(); ctx.moveTo(ox,oy-R*1.1); ctx.lineTo(ox,oy+R*1.1);
+    ctx.moveTo(ox-R*1.1,oy); ctx.lineTo(ox+R*1.1,oy); ctx.stroke();
+    ctx.beginPath();
+    for(var d=-88;d<=88;d+=2){
+      var dd=d*DEG, dirx=Math.sin(dd), diry=Math.cos(dd);
+      var vv2=Math.pow(sat(-(dirx*L[0]+diry*L[1])),3)*0.55+0.45;
+      var rr2=R*vv2;
+      var px=ox+dirx*rr2, py=oy-diry*rr2;
+      if(d===-88) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath();
+    ctx.fillStyle="rgba(125,220,154,.14)"; ctx.fill();
+    ctx.strokeStyle=C.green; ctx.lineWidth=1.8; ctx.stroke();
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("前向散射瓣（随 V 变化）",ox-R*1.1,oy+R*1.3);
+    /* 跟随标记 */
+    var vNow=Math.pow(sat(-(V[0]*L[0]+V[1]*L[1])),3)*0.55+0.45;
+    ctx.beginPath(); ctx.arc(ox+V[0]*R*vNow,oy-V[1]*R*vNow,4,0,Math.PI*2);
+    ctx.fillStyle=C.warm; ctx.fill();
+    /* 读数 */
+    var sssVal=sssK*back*vs*(5.65/Math.PI);
+    ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("back = sat(−N·L) = "+back.toFixed(2),14,22);
+    ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("viewScatter = 0.55·(V·(−L))³+0.45 = "+vs.toFixed(2),14,42);
+    ctx.fillText("L_sss = albedo·sss·back·viewScatter·E/π = "+sssVal.toFixed(3),14,62);
+  });
+
+  /* =====================================================
+     ⑥ 天空梯度
+     ===================================================== */
+  var BETA_R=[5.8e-6,13.5e-6,33.1e-6];
+  makeScene("cvSky",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var sunSin=0.10+0.62*(0.5+0.5*Math.sin(t*0.26));
+    var day=smoothstep(-0.23,0.13,sunSin);
+    var duskT=smoothstep(-0.04,0.39,sunSin);
+    var dusk=[lerp(1,1,duskT),lerp(0.49,1,duskT),lerp(0.28,1,duskT)];
+    var colH=8000, colM=1200;
+    var mol=[0,1,2].map(function(i){return 1-Math.exp(-BETA_R[i]*colH*2.2);});
+    var aer=1-Math.exp(-21e-6*colM*3.0);
+    var horizon=[0,1,2].map(function(i){return day*(aer*dusk[i]*0.52+mol[i]*0.30);});
+    var zenith=[0,1,2].map(function(i){return day*mol[i]*1.10;});
+    var horY=h*0.60;
+    var gain=2.4;   /* 仅用于显示放大，公式本身不乘 */
+    var gr=ctx.createLinearGradient(0,0,0,horY);
+    for(var s=0;s<=12;s++){
+      var f=s/12, e=Math.pow(1-f,0.75);
+      var c=[0,1,2].map(function(i){return 1-Math.exp(-clamp(horizon[i]*(1-e)+zenith[i]*e,0,1)*gain);});
+      gr.addColorStop(f,"rgb("+Math.round(c[0]*255)+","+Math.round(c[1]*255)+","+Math.round(c[2]*255)+")");
+    }
+    ctx.fillStyle=gr; ctx.fillRect(0,0,w,horY);
+    /* 地平线亮带 */
+    var hg=ctx.createLinearGradient(0,horY-26,0,horY);
+    hg.addColorStop(0,"rgba(255,255,255,0)"); hg.addColorStop(1,"rgba(214,232,246,.10)");
+    ctx.fillStyle=hg; ctx.fillRect(0,horY-26,w,26);
+    ctx.fillStyle="#0d1319"; ctx.fillRect(0,horY,w,h-horY);
+    ctx.strokeStyle="rgba(159,178,194,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(0,horY+.5); ctx.lineTo(w,horY+.5); ctx.stroke();
+    /* 太阳 */
+    var sunX=w*0.72, sunY=horY-sunSin*horY*0.9;
+    var sg=ctx.createRadialGradient(sunX,sunY,1,sunX,sunY,70);
+    sg.addColorStop(0,"rgba(255,250,235,.95)");
+    sg.addColorStop(0.10,"rgba(255,238,196,.75)");
+    sg.addColorStop(1,"rgba(255,200,120,0)");
+    ctx.fillStyle=sg; ctx.beginPath(); ctx.arc(sunX,sunY,70,0,Math.PI*2); ctx.fill();
+    /* 法线姿态 */
+    var tilt=(0.5+0.5*Math.sin(t*0.5))*70*DEG;
+    var nUp=Math.cos(tilt), nHoriz=Math.sin(tilt);
+    var hemi=0.5+0.5*nUp;
+    var diff=[0,1,2].map(function(i){
+      return (0.25*hemi+0.75*hemi*hemi)*zenith[i]+horizon[i]*(0.43+0.37*hemi);
+    });
+    /* 地面上的法线示意 */
+    var bx=w*0.22, by=horY+h*0.16;
+    ctx.strokeStyle="rgba(232,238,244,.7)"; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(bx,by); ctx.lineTo(bx+nHoriz*40,by-nUp*40); ctx.stroke();
+    ctx.fillStyle=C.text; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("N",bx+nHoriz*40+5,by-nUp*40);
+    ctx.fillStyle=C.dim;
+    ctx.fillText("up·N = "+nUp.toFixed(2),bx-10,by+26);
+    /* 色块 */
+    var sw=Math.min(w*0.19,110), sx=w-sw-14, sy=h-3*26-16;
+    function swatch(i,label,c){
+      var yy=sy+i*26;
+      ctx.fillStyle="rgb("+Math.round(clamp(c[0],0,1)*255)+","+Math.round(clamp(c[1],0,1)*255)+","+Math.round(clamp(c[2],0,1)*255)+")";
+      ctx.fillRect(sx,yy,18,18);
+      ctx.strokeStyle="rgba(255,255,255,.25)"; ctx.lineWidth=1; ctx.strokeRect(sx+.5,yy+.5,17,17);
+      ctx.fillStyle=C.dim; ctx.font='10.5px "Microsoft YaHei",sans-serif';
+      ctx.fillText(label,sx+24,yy+13);
+    }
+    var amb=[0,1,2].map(function(i){return diff[i]*0.8*(1-0.04);});
+    function disp(c){return 1-Math.exp(-clamp(c,0,1)*gain);}
+    swatch(0,"zenith",zenith.map(disp));
+    swatch(1,"horizon",horizon.map(disp));
+    swatch(2,"albedo 0.8 受光",amb.map(disp));
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle="rgba(11,16,22,.62)"; ctx.fillRect(0,0,w*0.62,26);
+    ctx.fillStyle=C.text;
+    ctx.fillText("太阳高度 sin = "+sunSin.toFixed(2)+"　day = "+day.toFixed(2)+"　（颜色为显示放大后）",10,17);
+  });
+
+  /* =====================================================
+     ⑥b skyMask
+     ===================================================== */
+  makeScene("cvSkyMask",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rMaskR").value);
+    var r=clamp(rough,0.045,1);
+    var lo=-0.15-0.4*r;
+    var ox=w*0.5, oy=h-30, R=Math.min(w*0.40,h*0.66);
+    /* 天空穹顶 */
+    var g=ctx.createRadialGradient(ox,oy,R*0.1,ox,oy,R*1.15);
+    g.addColorStop(0,"rgba(79,195,247,.05)"); g.addColorStop(1,"rgba(79,195,247,.18)");
+    ctx.beginPath(); ctx.arc(ox,oy,R,Math.PI,2*Math.PI); ctx.closePath();
+    ctx.fillStyle=g; ctx.fill();
+    ctx.strokeStyle="rgba(79,195,247,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(ox,oy,R,Math.PI,2*Math.PI); ctx.stroke();
+    /* 地平线 */
+    ctx.strokeStyle="rgba(159,178,194,.45)";
+    ctx.beginPath(); ctx.moveTo(ox-R*1.2,oy); ctx.lineTo(ox+R*1.2,oy); ctx.stroke();
+    /* 接受锥：mask=1 的核心区 */
+    var angLo=Math.acos(clamp(lo,-1,1)), angHi=Math.acos(0.34);
+    var grd=ctx.createRadialGradient(ox,oy,R*0.15,ox,oy,R*1.05);
+    grd.addColorStop(0,"rgba(125,220,154,.22)"); grd.addColorStop(1,"rgba(125,220,154,.04)");
+    ctx.beginPath(); ctx.moveTo(ox,oy);
+    ctx.arc(ox,oy,R*1.05,-Math.PI/2-angHi,-Math.PI/2+angHi);
+    ctx.closePath(); ctx.fillStyle=grd; ctx.fill();
+    ctx.strokeStyle="rgba(125,220,154,.55)"; ctx.lineWidth=1; ctx.setLineDash([5,4]);
+    [angHi,-angHi].forEach(function(a){
+      ctx.beginPath(); ctx.moveTo(ox,oy);
+      ctx.lineTo(ox+Math.sin(a)*R*1.05,oy-Math.cos(a)*R*1.05); ctx.stroke();
+    });
+    ctx.strokeStyle="rgba(255,183,77,.45)";
+    [angLo,-angLo].forEach(function(a){
+      ctx.beginPath(); ctx.moveTo(ox,oy);
+      ctx.lineTo(ox+Math.sin(a)*R*1.05,oy-Math.cos(a)*R*1.05); ctx.stroke();
+    });
+    ctx.setLineDash([]);
+    /* 法线与反射 */
+    ctx.strokeStyle="rgba(232,238,244,.55)"; ctx.setLineDash([4,4]); ctx.lineWidth=1.4;
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(ox,oy-R*1.12); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("N",ox+7,oy-R*1.02);
+    var phi=(-72+144*(0.5+0.5*Math.sin(t*0.4)))*DEG;
+    var rx=Math.sin(phi), ry=Math.cos(phi);
+    ctx.strokeStyle=C.accent; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(ox+rx*R*1.02,oy-ry*R*1.02); ctx.stroke();
+    ctx.fillStyle=C.accent; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("R",ox+rx*R*1.02+7,oy-ry*R*1.02+4);
+    /* 视线 */
+    var vphi=phi*0.55;
+    ctx.strokeStyle="rgba(125,220,154,.9)"; ctx.lineWidth=1.6;
+    ctx.beginPath(); ctx.moveTo(ox,oy); ctx.lineTo(ox+Math.sin(vphi)*R*0.8,oy-Math.cos(vphi)*R*0.8); ctx.stroke();
+    ctx.fillStyle=C.green; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("V",ox+Math.sin(vphi)*R*0.8+6,oy-Math.cos(vphi)*R*0.8+4);
+    /* 数值 */
+    var mask=smoothstep(lo,0.34,ry);
+    var pw2=Math.min(w*0.72,430);
+    ctx.fillStyle="rgba(11,16,22,.78)"; ctx.fillRect(0,0,pw2,78);
+    ctx.fillStyle=C.text; ctx.font='12px "Microsoft YaHei",sans-serif';
+    ctx.fillText("up·R = "+ry.toFixed(2),10,20);
+    ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("skyMask = smoothstep("+lo.toFixed(2)+", 0.34, up·R) = "+mask.toFixed(2),10,40);
+    ctx.font='10.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("绿色扇形 = mask≈1（"+Math.round(angHi/DEG)+"° 内）　黄线 = lo 门限（"+Math.round(angLo/DEG)+"°，随粗糙度外扩）",10,60);
+    ctx.fillStyle="rgba(255,255,255,.08)"; ctx.fillRect(10,h-22,pw2-80,8);
+    ctx.fillStyle=C.accent; ctx.fillRect(10,h-22,(pw2-80)*mask,8);
+  });
+
+  /* =====================================================
+     ⑦ F_ibl
+     ===================================================== */
+  makeScene("cvFibl",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var rough=parseFloat(document.getElementById("rFiblR").value);
+    var r=clamp(rough,0.045,1), f0=0.04;
+    var f90=Math.max(1-r,f0);
+    var pad={l:48,r:16,t:30,b:34},pw=w-pad.l-pad.r,ph=h-pad.t-pad.b;
+    ctx.strokeStyle=C.grid; ctx.lineWidth=1; ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace';
+    for(var i=0;i<=4;i++){
+      var y=pad.t+ph*i/4;
+      ctx.beginPath(); ctx.moveTo(pad.l,y); ctx.lineTo(pad.l+pw,y); ctx.stroke();
+      ctx.fillText((1-i/4).toFixed(2),8,y+4);
+    }
+    for(var dg=0;dg<=90;dg+=15){
+      var x=pad.l+pw*dg/90;
+      ctx.beginPath(); ctx.moveTo(x,pad.t); ctx.lineTo(x,pad.t+ph); ctx.stroke();
+      ctx.fillText(dg+"°",x-8,pad.t+ph+18);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(pad.l,pad.t); ctx.lineTo(pad.l,pad.t+ph); ctx.lineTo(pad.l+pw,pad.t+ph); ctx.stroke();
+    function plot(fn,color,dash,width){
+      ctx.beginPath();
+      for(var d=0;d<=89.5;d+=0.5){
+        var F=fn(Math.cos(d*DEG));
+        var x=pad.l+pw*d/90,y=pad.t+ph*(1-clamp(F,0,1));
+        if(d===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle=color; ctx.lineWidth=width||2; ctx.setLineDash(dash||[]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    plot(function(c){return f0+(1-f0)*pow5(c);},"rgba(159,178,194,.75)",[6,4],1.6);
+    plot(function(c){return f0+(f90-f0)*pow5(c);},C.accent,[],2.4);
+    var ang=(Math.sin(t*0.5)*0.5+0.5)*88;
+    var Fv=f0+(f90-f0)*pow5(Math.cos(ang*DEG));
+    ctx.strokeStyle="rgba(255,183,77,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(pad.l+pw*ang/90,pad.t); ctx.lineTo(pad.l+pw*ang/90,pad.t+ph); ctx.stroke();
+    ctx.beginPath(); ctx.arc(pad.l+pw*ang/90,pad.t+ph*(1-Fv),4,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    ctx.fillStyle="rgba(11,16,22,.72)"; ctx.fillRect(pad.l+4,pad.t+4,196,44);
+    ctx.strokeStyle=C.accent; ctx.lineWidth=2.4; ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(pad.l+12,pad.t+18); ctx.lineTo(pad.l+34,pad.t+18); ctx.stroke();
+    ctx.strokeStyle="rgba(159,178,194,.75)"; ctx.lineWidth=1.6; ctx.setLineDash([5,3]);
+    ctx.beginPath(); ctx.moveTo(pad.l+12,pad.t+36); ctx.lineTo(pad.l+34,pad.t+36); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle=C.text; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText("F_ibl　F90 = "+f90.toFixed(2),pad.l+40,pad.t+22);
+    ctx.fillStyle=C.dim;
+    ctx.fillText("标准 Schlick　F90 = 1",pad.l+40,pad.t+40);
+    ctx.fillStyle=C.warm; ctx.font='11.5px Consolas,monospace';
+    ctx.fillText("θ="+ang.toFixed(0)+"°  F="+Fv.toFixed(3),pad.l+pw-118,pad.t+20);
+  });
+
+  /* =====================================================
+     ⑧ 材质球
+     ===================================================== */
+  var ball={rough:0.30,studio:true,leaf:false};
+  var sphereBall=makeSphere();
+  makeScene("cvBall",function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var size=Math.min(w,h-10);
+    var ox=(w-size)/2, oy=5;
+    var az=t*0.35+0.8, el=0.5;
+    var L=[Math.cos(el)*Math.sin(az),Math.sin(el),Math.cos(el)*Math.cos(az)];
+    var g=ctx.createRadialGradient(ox+size/2,oy+size/2,size*0.15,ox+size/2,oy+size/2,size*0.6);
+    g.addColorStop(0,"rgba(30,44,58,.85)"); g.addColorStop(1,"rgba(11,16,22,0)");
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(ox+size/2,oy+size/2,size*0.6,0,Math.PI*2); ctx.fill();
+    var alb=ball.leaf?[0.42,0.66,0.38]:[0.78,0.80,0.84];
+    sphereBall(ctx,ox,oy,size,{
+      rough:ball.rough,f0:ball.leaf?0.032:0.04,base:alb,
+      sss:ball.leaf?0.24:0,thinGrass:false,ambient:0.34,
+      mix:ball.studio?0.72:1.0,L:L
+    });
+    ctx.fillStyle="rgba(232,238,244,.92)"; ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText((ball.leaf?"叶片":"灰卡")+"　roughness "+ball.rough.toFixed(2)+"　"+(ball.studio?"影棚混合":"纯 pbrDirect"),14,24);
+    ctx.fillStyle="rgba(159,178,194,.85)"; ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillText(ball.studio?"albedo·0.34 + pbrDirect·0.72":"albedo·0.34 + pbrDirect·1.00（主光未压）",14,44);
+  });
+  var btnStudio=document.getElementById("btnStudio");
+  var btnPure=document.getElementById("btnPure");
+  var btnLeaf=document.getElementById("btnLeaf");
+  if(btnStudio) btnStudio.addEventListener("click",function(){
+    ball.studio=true; btnStudio.classList.add("on"); btnPure.classList.remove("on");
+  });
+  if(btnPure) btnPure.addEventListener("click",function(){
+    ball.studio=false; btnPure.classList.add("on"); btnStudio.classList.remove("on");
+  });
+  if(btnLeaf) btnLeaf.addEventListener("click",function(){
+    ball.leaf=!ball.leaf; btnLeaf.classList.toggle("on",ball.leaf);
+  });
+  var rBallR=document.getElementById("rBallR");
+  if(rBallR) rBallR.addEventListener("input",function(){ ball.rough=parseFloat(rBallR.value); });
+
+  /* =====================================================
+     主循环
+     ===================================================== */
+  initRanges();
+  var t0=performance.now();
+  function frame(now){
+    if(!document.hidden){
+      var t=RM?1.4:(now-t0)/1000;
+      for(var i=0;i<scenes.length;i++){
+        var s=scenes[i];
+        if(!s.visible) continue;
+        s.ctx.clearRect(0,0,s.w,s.h);
+        s.draw.call(s,s.ctx,s.w,s.h,t);
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
