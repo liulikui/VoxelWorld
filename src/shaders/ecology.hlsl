@@ -42,7 +42,7 @@ PlantRanges ecologyRanges(uint kind,float shade) {
     } else if (kind < 9) {
         range.nearBand=float2(10,20); range.farBand=float2(150,270); range.cutoff=680;
     } else if (ecologyTree(kind)) {
-        range.nearBand=float2(48,88); range.farBand=float2(320,560); range.cutoff=2000;
+        range.nearBand=float2(48,88); range.farBand=float2(280,460); range.cutoff=2000;
     } else if (kind == 22) {
         range.nearBand=float2(16,26); range.farBand=float2(78,128); range.cutoff=590;
     } else if (kind >= 15) {
@@ -62,8 +62,6 @@ void ecologyFrame(EcologyInstance item, out float3 right, out float3 forward) {
     forward = across * c - tangent * s;
 }
 
-// Both vectors are tangent to the sphere, including where zonal flow vanishes
-// at the poles. Use the plant frame only to express the resulting world wind.
 float3 planetaryWind(EcologyInstance item, float3 radial, float time, float3 right, float3 forward) {
     const float3 east = cross(float3(0,0,1),radial);
     const float3 prevailing=float3(.78,.23,.56);
@@ -77,17 +75,22 @@ float3 planetaryWind(EcologyInstance item, float3 radial, float time, float3 rig
 }
 
 void ecologyAppend(uint command, VisiblePlant input) {
-    const uint offset = 28 * command;
+    const uint kinds=(uint)ecologyParams.w;
+    const uint cap=ecologyArgs.Load((10u*kinds)*28u+4u*command);
+    if (!cap) return;
+    const uint offset=28u*command;
     uint index;
     ecologyArgs.InterlockedAdd(offset+12,1,index);
-    ecologyCompact[ecologyArgs.Load(offset)+index]=input;
+    if (index<cap) ecologyCompact[ecologyArgs.Load(offset)+index]=input;
+    else ecologyArgs.InterlockedMin(offset+12,cap);
 }
 
 [numthreads(128,1,1)]
 void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     if (thread.x >= (uint)ecologyParams.z) return;
     const EcologyInstance item=ecologyInput[thread.x];
-    if (ecologyLife(item)<=.001) return;
+    const float life=ecologyLife(item);
+    if (life<=.001) return;
     const PlantRanges range=ecologyRanges(item.kind,item.shade);
     const float3 rough=item.hi-cameraEyeHi.xyz;
     if (dot(rough,rough)>(range.cutoff+2)*(range.cutoff+2)) return;
@@ -108,8 +111,6 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     VisiblePlant record=(VisiblePlant)0;
     record.index=thread.x;
     const float dist=sqrt(d2);
-    // Smoothly attenuate wind animation with camera distance so distant foliage
-    // stops moving (eliminating sub-pixel flicker and saving vertex ALU).
     const float windFade=grass ? (1-smoothstep(38,95,dist)) : (1-smoothstep(90,220,dist));
     if ((item.kind<12 || item.kind>=15) && ecologyWind.z>0 && windFade>.001) {
         float3 right,forward;
@@ -126,15 +127,24 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
         }
     }
     const uint kinds=(uint)ecologyParams.w;
+    const bool solid=life>=.9999 && dist<=range.cutoff*(grass?.49:.73);
     if (visible && ecologySelection.y!=0) {
-        ecologyAppend((ecologySelection.y-1)*kinds+item.kind,record);
+        ecologyAppend(((life>=.9999?0u:4u)+(ecologySelection.y-1))*kinds+item.kind,record);
     } else if (visible) {
-        if (d2<range.nearBand.y*range.nearBand.y) ecologyAppend(item.kind,record);
+        if (d2<range.nearBand.y*range.nearBand.y)
+            ecologyAppend((solid && dist<=range.nearBand.x ? 0u : 4u)*kinds+item.kind,record);
         if (d2>range.nearBand.x*range.nearBand.x && d2<range.farBand.y*range.farBand.y)
-            ecologyAppend(kinds+item.kind,record);
-        if (d2>range.farBand.x*range.farBand.x) ecologyAppend(2*kinds+item.kind,record);
+            ecologyAppend((solid && dist>=range.nearBand.y && dist<=range.farBand.x ? 1u : 5u)*kinds+item.kind,record);
+        if (d2>range.farBand.x*range.farBand.x) {
+            if (tree) {
+                if (dist<760) ecologyAppend((solid && dist>=range.farBand.y && dist<=560 ? 2u : 6u)*kinds+item.kind,record);
+                if (dist>560) ecologyAppend((solid && dist>=760 ? 3u : 7u)*kinds+item.kind,record);
+            } else {
+                ecologyAppend((solid && dist>=range.farBand.y ? 2u : 6u)*kinds+item.kind,record);
+            }
+        }
     }
-    if (casts) ecologyAppend(3*kinds+item.kind,record);
+    if (casts) ecologyAppend((life>=.9999 && dist<=125 ? 8u : 9u)*kinds+item.kind,record);
 }
 
 struct PlantInput {
@@ -170,19 +180,15 @@ void bendGrass(EcologyJoint blade, float2 bend, inout float3 p, inout float3 nor
     const float h=max(0,p.z-blade.center.z);
     const float2 slope=bend*(h*blade.response);
     p.xy+=slope*h;
-    // Inverse transpose of the quadratic shear preserves the blade's bevels.
     normal.z-=2*dot(slope,normal.xy);
 }
 
-// Child space is transformed first. Applying each ancestor to the whole
-// result keeps the base of every branch attached through trunk motion.
 void bendPlant(uint pivot, float3 wind, float time, inout float3 p, inout float3 normal) {
     const float force=length(wind.xy);
     if(!pivot || force<.00001)return;
     const float3 axis=float3(-wind.y,wind.x,0)/force;
     [loop] for (uint depth=0; depth<4 && pivot!=0; ++depth) {
         const EcologyJoint joint=ecologyJoints[pivot];
-        // A shared trunk sway, followed by faster branch, shoot and leaf motion.
         const float speed=joint.level==1 ? .83 : joint.level==2 ? 1.61 : joint.level==3 ? 3.8 : 7.9;
         const float wiggle=sin(joint.phase+time*speed)*joint.flutter;
         const float3 bentAxis=normalize(axis+float3(axis.y,-axis.x,.35)*wiggle);
@@ -248,12 +254,12 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*item.scale,right,forward,item.up);
     result.previous=previousClip(oldRelative);
     const PlantRanges range=ecologyRanges(item.kind,item.shade);
+    const float nearWeight=primitiveCount>=2?(ecologyTree(item.kind)?1-smoothstep(560,760,distance):1):1-smoothstep(range.nearBand.x,range.nearBand.y,distance);
     result.blend=float4(ecologyLife(item)*(1-smoothstep(range.cutoff*(grass?.49:.73),range.cutoff,distance)),
-                        1-smoothstep(range.nearBand.x,range.nearBand.y,distance),
-                        1-smoothstep(range.farBand.x,range.farBand.y,distance),item.yaw);
+                        nearWeight,1-smoothstep(range.farBand.x,range.farBand.y,distance),item.yaw);
     if (ecologySelection.y!=0) {
         result.blend.x=ecologyLife(item);
-        result.blend.y=ecologySelection.y==1?1:0;
+        result.blend.y=ecologySelection.y==2?0:1;
         result.blend.z=ecologySelection.y==3?0:1;
     }
     result.uv=input.uv;
@@ -269,11 +275,11 @@ void clipEcologyCoverage(EcoSurface input) {
     const float pattern=ecologyNoise(input.local+float3(2.1,9.1,.21),input.blend.w);
     if(input.tier==0)clip(input.blend.y-pattern);
     else if(input.tier==1)clip(min(pattern-input.blend.y,input.blend.z-pattern));
-    else clip(pattern-input.blend.z);
+    else if(input.tier==2)clip(min(pattern-input.blend.z,input.blend.y-pattern));
+    else clip(pattern-input.blend.y);
 }
 
-GBuffer ecologyPS(EcoSurface input) {
-    clipEcologyCoverage(input);
+GBuffer ecologyShade(EcoSurface input) {
     float3 tex=1;
     if (input.surface!=0) tex=ecologyAlbedo.Sample(materialSampler,float3(input.uv,input.surface-1)).rgb;
     GBuffer result;
@@ -295,6 +301,8 @@ GBuffer ecologyPS(EcoSurface input) {
     result.primitiveRecord=input.identity;
     return result;
 }
+GBuffer ecologyOpaquePS(EcoSurface input) { return ecologyShade(input); }
+GBuffer ecologyPS(EcoSurface input) { clipEcologyCoverage(input); return ecologyShade(input); }
 
 struct EcoShadow {
     float4 clip : SV_Position;

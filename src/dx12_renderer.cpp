@@ -80,7 +80,9 @@ struct EcologyDrawCommand {
     D3D12_DRAW_INDEXED_ARGUMENTS draw;
 };
 static_assert(sizeof(EcologyDrawCommand) == 28);
-constexpr UINT ecologyCommandCount = (ecologyTiers + 1) * plantKinds;
+constexpr UINT ecologyMeshTiers = ecologyTiers + 1;
+constexpr UINT ecologyCommandCount = (2 * ecologyMeshTiers + 2) * plantKinds;
+constexpr UINT ecologyArgsBytes = ecologyCommandCount * (sizeof(EcologyDrawCommand) + sizeof(UINT));
 constexpr UINT ecologyVisibleStride = 8 * sizeof(float);
 
 struct RelativeBounds {
@@ -455,7 +457,11 @@ struct Dx12Renderer::Impl {
         device->CreateShaderResourceView(resource, &view, shaderView(slot));
     }
 
-    void resetHistory() { historyValid = false; temporalFrame = 0; }
+    void resetHistory() {
+        historyValid = false;
+        temporalFrame = 0;
+        for (auto& entry : shadowCache) entry.valid = false;
+    }
 
     void historyViews(UINT read, UINT write, bool taaEnabled, bool cloudEnabled) {
         textureView(taaColor[read].Get(), hdrFormat, 10);
@@ -641,6 +647,7 @@ struct Dx12Renderer::Impl {
         if (!validShadowResolution(resolution)) throw std::invalid_argument("Shadow resolution must be 1024, 2048 or 4096");
         if (shadowResolution == UINT(resolution)) return;
         completeFrame();
+        for (auto& entry : shadowCache) entry.valid = false;
         D3D12_CLEAR_VALUE clear{};
         clear.Format = depthFormat;
         clear.DepthStencil.Depth = 1;
@@ -881,8 +888,17 @@ struct Dx12Renderer::Impl {
         const auto ecoVS = compile("ecologyVS", "vs_5_0");
         const auto ecoShadowVS = compile("ecologyShadowVS", "vs_5_0");
         build(ecologyDrawDescription, ecoVS, "ecologyPS", ecologyDraw);
+        build(ecologyDrawDescription, ecoVS, "ecologyOpaquePS", ecologyDrawOpaque);
         build(ecologyOverdrawDescription, ecoVS, "ecologyOverdrawPS", ecologyOverdraw);
         build(ecologyShadowDescription, ecoShadowVS, "ecologyShadowPS", ecologyShadow);
+        {
+            auto desc = ecologyShadowDescription;
+            desc.InputLayout = {inputs, UINT(std::size(inputs))};
+            desc.VS = ecoShadowVS.bytecode();
+            desc.PS = {};
+            require(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&ecologyShadowOpaque)),
+                    "Create opaque ecology shadow pipeline");
+        }
         D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
         args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
         args[0].Constant = {1, 2, 2};
@@ -934,8 +950,8 @@ struct Dx12Renderer::Impl {
         std::vector<EcologyVertex> vertices;
         std::vector<std::uint32_t> indices;
         std::vector<EcologyPivot> pivots(1);
-        for (unsigned tier=0;tier<ecologyTiers;++tier) for (unsigned kind=0;kind<plantKinds;++kind) {
-            auto mesh=makeEcologyMesh(PlantKind(kind),tier);
+        for (unsigned tier=0;tier<ecologyMeshTiers;++tier) for (unsigned kind=0;kind<plantKinds;++kind) {
+            auto mesh=tier<ecologyTiers ? makeEcologyMesh(PlantKind(kind),tier) : makeEcologyImpostorMesh(PlantKind(kind));
             const auto offset=std::uint32_t(pivots.size()-1);
             if (offset+mesh.pivots.size()>65536) throw std::runtime_error("Ecology pivot buffer exceeds 16-bit indexing");
             for (std::size_t i=1;i<mesh.pivots.size();++i) {
@@ -1007,20 +1023,56 @@ struct Dx12Renderer::Impl {
                      ecologyDistanceCaster);
         ecologyFieldDirty = true;
         ecologyBuffer(ecologyInput, bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        ecologyBuffer(ecologyVisible, UINT64(ecologyCount) * (ecologyTiers + 1) * ecologyVisibleStride, D3D12_HEAP_TYPE_DEFAULT,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        std::array<EcologyDrawCommand, ecologyCommandCount> commands{};
-        for (UINT tier = 0; tier <= ecologyTiers; ++tier) {
-            UINT base = tier * ecologyCount;
+        struct EcologyArgsPayload {
+            std::array<EcologyDrawCommand, ecologyCommandCount> commands{};
+            std::array<UINT, ecologyCommandCount> capacities{};
+        } payload{};
+        static_assert(sizeof(EcologyArgsPayload) == ecologyArgsBytes);
+        const auto capFor = [](UINT count, UINT num, UINT den, UINT floorCap) -> UINT {
+            if (!count) return 0;
+            return std::min(count, std::max(floorCap, UINT((UINT64(count) * num + den - 1) / den)));
+        };
+        UINT visibleSlots = 0;
+        for (UINT group = 0; group < 2 * ecologyMeshTiers + 2; ++group) {
+            const bool shadowGroup = group >= 2 * ecologyMeshTiers;
+            const bool ditherGroup = !shadowGroup && group >= ecologyMeshTiers;
+            const UINT tier = shadowGroup ? 1u : (group % ecologyMeshTiers);
             for (UINT kind = 0; kind < plantKinds; ++kind) {
-                const UINT detail = tier < ecologyTiers ? tier : 1;
-                const auto range = ecologyRanges[detail * plantKinds + kind];
-                commands[tier * plantKinds + kind] = {base, tier, {range.count, 0, range.first, 0, 0}};
-                base += snapshot->counts[kind];
+                const UINT cmd = group * plantKinds + kind;
+                const auto range = ecologyRanges[tier * plantKinds + kind];
+                const UINT count = snapshot->counts[kind];
+                const bool tree = ecologyTree(PlantKind(kind));
+                const bool grass = kind < 5 || (kind >= 15 && kind < 20) || kind == 22;
+                UINT cap = 0;
+                if (range.count > 0 && count > 0) {
+                    if (shadowGroup) {
+                        if (!grass && kind >= 5) {
+                            cap = group == 2 * ecologyMeshTiers ? capFor(count, 1, 5, 256) : capFor(count, 1, 7, 128);
+                        }
+                    } else if (tier == 3) {
+                        if (tree) cap = capFor(count, 2, 5, 256);
+                    } else if (!ditherGroup) {
+                        if (tier == 0) cap = capFor(count, 1, 5, 256);
+                        else if (tier == 1) cap = capFor(count, 1, 4, 256);
+                        else cap = capFor(count, 1, 3, 256);
+                    } else {
+                        if (tier == 0) cap = capFor(count, 1, 8, 128);
+                        else if (tier == 1) cap = capFor(count, 1, 6, 128);
+                        else cap = capFor(count, 1, 3, 256);
+                    }
+                }
+                payload.commands[cmd] = {visibleSlots, tier, {range.count, 0, range.first, 0, 0}};
+                payload.capacities[cmd] = cap;
+                visibleSlots += cap;
             }
         }
-        writeEcologyUpload(ecologyTemplate, commands.data(), sizeof(commands));
-        ecologyBuffer(ecologyArgs, sizeof(commands), D3D12_HEAP_TYPE_DEFAULT,
+        const UINT64 visibleBytes = std::max<UINT64>(UINT64(visibleSlots) * ecologyVisibleStride, 65536);
+        if (ecologyVisible && ecologyVisible->GetDesc().Width > visibleBytes * 2 &&
+            ecologyVisible->GetDesc().Width > 16u * 1024u * 1024u) ecologyVisible.Reset();
+        ecologyBuffer(ecologyVisible, visibleBytes, D3D12_HEAP_TYPE_DEFAULT,
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        writeEcologyUpload(ecologyTemplate, &payload, sizeof(payload));
+        ecologyBuffer(ecologyArgs, sizeof(payload), D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ecologyUploadPending = true;
     }
@@ -1033,7 +1085,7 @@ struct Dx12Renderer::Impl {
             ecologyUploadPending = false;
         }
         transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyCommandCount * sizeof(EcologyDrawCommand));
+        list->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyArgsBytes);
         transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         transition(*list.Get(), ecologyVisible.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->SetComputeRootSignature(root.Get());
@@ -1074,14 +1126,26 @@ struct Dx12Renderer::Impl {
     }
 
     void drawEcology(bool shadowPass, bool countFragments=false) {
-        list->SetPipelineState(countFragments?ecologyOverdraw.Get():shadowPass?ecologyShadow.Get():ecologyDraw.Get());
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
         list->IASetVertexBuffers(0, 1, &ecologyVertexView);
         list->IASetIndexBuffer(&ecologyIndexView);
-        list->ExecuteIndirect(ecologySignature.Get(), shadowPass ? plantKinds : ecologyTiers * plantKinds, ecologyArgs.Get(),
-                              shadowPass ? UINT64(ecologyTiers * plantKinds) * sizeof(EcologyDrawCommand) : 0, nullptr, 0);
+        if (shadowPass) {
+            constexpr UINT64 opaqueOffset = UINT64(2 * ecologyMeshTiers * plantKinds) * sizeof(EcologyDrawCommand);
+            constexpr UINT64 ditherOffset = UINT64((2 * ecologyMeshTiers + 1) * plantKinds) * sizeof(EcologyDrawCommand);
+            list->SetPipelineState(ecologyShadowOpaque.Get());
+            list->ExecuteIndirect(ecologySignature.Get(), plantKinds, ecologyArgs.Get(), opaqueOffset, nullptr, 0);
+            list->SetPipelineState(ecologyShadow.Get());
+            list->ExecuteIndirect(ecologySignature.Get(), plantKinds, ecologyArgs.Get(), ditherOffset, nullptr, 0);
+        } else {
+            constexpr UINT bucketCommands = ecologyMeshTiers * plantKinds;
+            constexpr UINT64 ditherOffset = UINT64(bucketCommands) * sizeof(EcologyDrawCommand);
+            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() : ecologyDrawOpaque.Get());
+            list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), 0, nullptr, 0);
+            list->SetPipelineState(countFragments ? ecologyOverdraw.Get() : ecologyDraw.Get());
+            list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), ditherOffset, nullptr, 0);
+        }
     }
 
     void wait() {
@@ -1331,8 +1395,13 @@ struct Dx12Renderer::Impl {
                << "\ngpu_upload_ms=" << lastMaterialTiming.uploadMs
                << "\ngpu_csm_ms=" << lastMaterialTiming.shadowMs
                << "\ngpu_geometry_ms=" << lastMaterialTiming.geometryMs
+               << "\ngpu_terrain_ms=" << lastMaterialTiming.terrainMs
+               << "\ngpu_ecology_ms=" << lastMaterialTiming.ecologyMs
                << "\ngpu_atlas_ms=" << lastMaterialTiming.atlasMs
                << "\ngpu_material_ms=" << lastMaterialTiming.materialMs
+               << "\ngpu_clouds_ms=" << lastMaterialTiming.cloudsMs
+               << "\ngpu_deferred_ms=" << lastMaterialTiming.deferredMs
+               << "\ngpu_post_ms=" << lastMaterialTiming.postMs
                << "\ngpu_lighting_ms=" << lastMaterialTiming.lightingMs
                << "\nvsync_enabled=" << lastMaterialTiming.vsyncEnabled
                << "\ntearing_enabled=" << lastMaterialTiming.tearingEnabled
@@ -1555,16 +1624,46 @@ struct Dx12Renderer::Impl {
             float(air.rayleighScale),float(air.mieScale)
         };
         std::copy(std::begin(constants), std::end(constants), frame.camera);
-        const auto csm = buildShadowCascades(planetEye, camera.right, camera.up, camera.forward,
+        auto csm = buildShadowCascades(planetEye, camera.right, camera.up, camera.forward,
             camera.nearPlane, camera.farPlane, double(width) / height, sun, settings);
+        const bool shadowEnabled = settings.shadowsEnabled && csm.enabled;
+        const bool forceAllCascades = !capture.empty() || inspectPipeline || !shadowEnabled ||
+            weight != 0 || terrainCopiesPending || objects.count > 0;
+        if (forceAllCascades && !shadowEnabled) {
+            for (auto& entry : shadowCache) entry.valid = false;
+        }
+        std::array<bool, shadowCascadeCount> renderCascade{true, true, true, true};
         for (int i = 0; i < shadowCascadeCount; ++i) {
+            if (!forceAllCascades && i >= 2 && shadowCache[i].valid) {
+                const auto& cached = shadowCache[i];
+                const double moved = length(planetEye - cached.planetEye);
+                const double forwardDot = dot(camera.forward, cached.forward);
+                const double sunDot = dot(sun, cached.sun);
+                const bool withinBounds = sunDot >= 0.999999 &&
+                    moved < 0.08 * cached.cascade.farDistance && forwardDot > 0.96;
+                const bool nearlyStatic = withinBounds &&
+                    moved < 0.02 * cached.cascade.farDistance && forwardDot > 0.995;
+                const bool staggeredSkip = withinBounds && ((temporalFrame & 1u) != unsigned(i & 1));
+                if (nearlyStatic || staggeredSkip) {
+                    renderCascade[i] = false;
+                    csm.cascades[i] = cached.cascade;
+                    const Vec delta = planetEye - cached.planetEye;
+                    for (int row = 0; row < 3; ++row) {
+                        const auto& r = cached.cascade.rows[row];
+                        csm.cascades[i].rows[row][3] = r[3] + r[0] * delta.x + r[1] * delta.y + r[2] * delta.z;
+                    }
+                }
+            }
             for (int row = 0; row < 3; ++row) for (int c = 0; c < 4; ++c)
                 frame.shadowRows[i][row][c] = float(csm.cascades[i].rows[row][c]);
             frame.splits[i] = float(csm.cascades[i].farDistance);
             frame.texels[i] = float(csm.cascades[i].texelSize);
             frame.biases[i] = float(csm.cascades[i].depthBias);
+            if (shadowEnabled && renderCascade[i]) {
+                shadowCache[i] = {csm.cascades[i], planetEye, camera.forward, sun, true};
+            }
         }
-        frame.shadow[0] = settings.shadowsEnabled && csm.enabled ? 1.0f : 0.0f;
+        frame.shadow[0] = shadowEnabled ? 1.0f : 0.0f;
         frame.shadow[1] = 1.0f / shadowResolution;
         frame.shadow[2] = float(settings.shadowNormalBias);
         if (drawPlants) prepareEcologyShadow(camera, sun, frame);
@@ -1731,7 +1830,7 @@ struct Dx12Renderer::Impl {
             const RelativeBounds box(page.bounds, camera.eye);
             if (box.visible(camera, xScale, yScale)) visible.push_back(&page);
             if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
-                if (box.visible(csm.cascades[i])) casters[i].push_back(&page);
+                if (renderCascade[i] && box.visible(csm.cascades[i])) casters[i].push_back(&page);
         };
         for (const auto& [key,page] : terrainPages) collectPage(page);
         for (const auto& [key,page] : modelPages) collectPage(page);
@@ -1764,6 +1863,7 @@ struct Dx12Renderer::Impl {
             const D3D12_RECT shadowScissor{0,0,LONG(shadowResolution),LONG(shadowResolution)};
             list->RSSetViewports(1, &shadowViewport); list->RSSetScissorRects(1, &shadowScissor);
             for (UINT i = 0; i < shadowCascadeCount; ++i) {
+                if (!renderCascade[i] && frame.shadow[0] > 0) continue;
                 const auto dsvHandle = depthTarget(i + 1);
                 list->OMSetRenderTargets(0, nullptr, FALSE, &dsvHandle);
                 list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
@@ -1961,10 +2061,16 @@ struct Dx12Renderer::Impl {
             ecologyReadStats = {ecologyCount};
             ecologyReadStats.distanceCasters = frame.ecologyField[0] > 0 ? ecologyField.proxies.size() : 0;
             for (unsigned i = 0; i < plantKinds; ++i) {
-                ecologyReadStats.nearInstances += draws[i].draw.InstanceCount;
-                ecologyReadStats.middleInstances += draws[plantKinds + i].draw.InstanceCount;
-                ecologyReadStats.farInstances += draws[2 * plantKinds + i].draw.InstanceCount;
-                ecologyReadStats.shadowInstances += draws[ecologyTiers * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.nearInstances += draws[i].draw.InstanceCount +
+                    draws[ecologyMeshTiers * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.middleInstances += draws[plantKinds + i].draw.InstanceCount +
+                    draws[(ecologyMeshTiers + 1) * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.farInstances += draws[2 * plantKinds + i].draw.InstanceCount +
+                    draws[(ecologyMeshTiers + 2) * plantKinds + i].draw.InstanceCount +
+                    draws[3 * plantKinds + i].draw.InstanceCount +
+                    draws[(ecologyMeshTiers + 3) * plantKinds + i].draw.InstanceCount;
+                ecologyReadStats.shadowInstances += draws[2 * ecologyMeshTiers * plantKinds + i].draw.InstanceCount +
+                    draws[(2 * ecologyMeshTiers + 1) * plantKinds + i].draw.InstanceCount;
             }
             ecologyReadback->Unmap(0, &noWrites);
         } else if (!capture.empty()) ecologyReadStats = {};
@@ -2033,7 +2139,7 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12Resource> stormOptical;
     ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyShadow;
+    ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyDrawOpaque, ecologyShadow, ecologyShadowOpaque;
     ComPtr<ID3D12PipelineState> renderDebugPipeline, surfaceOverdraw, ecologyOverdraw;
     ComPtr<ID3D12CommandSignature> ecologySignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
@@ -2046,7 +2152,13 @@ struct Dx12Renderer::Impl {
     bool ecologyFieldDirty{true};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC atlasGeometryDescription{}, atlasScreenDescription{};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC ecologyDrawDescription{}, ecologyShadowDescription{}, ecologyOverdrawDescription{};
-    std::array<EcologyMeshRange, ecologyTiers * plantKinds> ecologyRanges{};
+    std::array<EcologyMeshRange, ecologyMeshTiers * plantKinds> ecologyRanges{};
+    struct CachedShadowCascade {
+        ShadowCascade cascade{};
+        Vec planetEye{}, forward{}, sun{};
+        bool valid{};
+    };
+    std::array<CachedShadowCascade, shadowCascadeCount> shadowCache{};
     ComPtr<ID3D12Resource> ecologyGeometry,ecologyIndices;
     D3D12_VERTEX_BUFFER_VIEW ecologyVertexView{};
     D3D12_INDEX_BUFFER_VIEW ecologyIndexView{};

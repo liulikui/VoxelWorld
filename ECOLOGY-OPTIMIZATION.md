@@ -37,3 +37,31 @@
 - `voxel_ecology.exe`：全部通过（Broadleaf LOD0/1/2 = 498,928 / 14,784 / 2,022 三角形；Shrub LOD0/1/2 = 151,020 / 4,080 / 504 三角形）。
 - `--capture-meadow --no-vsync`（原生 DX12 + Debug Layer，4096×4096 CSM）：
   - 整帧 GPU 耗时 **9.1–9.3 ms**（`gpu_geometry_ms` 4.3–5.5 ms，`gpu_csm_ms` 2.3–2.9 ms，`gpu_lighting_ms` 1.1–1.9 ms），`invalid_gpu_values = 0`。
+
+## 3. 第二阶段：5 项深度渲染与显存优化
+
+| # | 优化项 | 优化手段 | 核心涉及文件 |
+|---|---|---|---|
+| **1** | **恢复硬件 Early-Z（Opaque / Dithered 双 PSO 拆分）** | 新增无 `clip()` 的 `ecologyOpaquePS` 与 `ecologyDrawOpaque` PSO，以及空 PS 的 `ecologyShadowOpaque`（纯深度双速光栅化）；`ecologyCullCS` 将处于纯实心区间（`life >= 0.9999` 且不在 LOD 交叉淡入/裁切淡出带）的实例路由至 Opaque 队列，按 LOD0→LOD1→LOD2→Impostor 从近到远优先绘制，再绘制少量 Dithered 过渡实例；阴影 Pass 中 `<= 125 m` 的实心树同样走无 PS 的纯深度通道。 | `src/shaders/ecology.hlsl`<br>`src/shader_compiler.cpp`<br>`src/dx12_renderer.cpp` |
+| **2** | **大幅压缩 LOD0 树与灌木三角面预算** | 将 `lamina()` 叶片细分从 LOD0 `9×4`（64 三角形/叶）优化为 `4×2`（12 三角形/叶），LOD1 优化为 `3×2`（8 三角形/叶），移除 LOD0 亚像素级叶柄小管（直接贴合枝条，与 LOD1/2 一致），并适度精简树干/树根/主枝环数。保留全部叶片数量、冠层面积与 4 级风动骨骼链。 | `src/ecology_mesh.cpp` |
+| **3** | **CSM 远景级联（Cascade 2 / 3）缓存与交错更新** | 对远景级联 2、3 引入渲染矩阵与观察点缓存：复用缓存深度图时在双精度下按 `planetEye - cachedEye` 精确平移投影第 4 列（零阴影漂移）；镜头基本静止时跳过远景级联重绘，镜头平滑移动时按奇偶帧交替更新 Cascade 2 与 Cascade 3（静态截图、管线检查、太阳移动、地形过渡或存在动态物理体时自动强制全量更新）。同时跳过未渲染级联的 CPU 视锥裁剪。 | `src/dx12_renderer.cpp` |
+| **4** | **560 m 外远景树轻量化 Impostor 层级（Tier 3）** | 新增 `makeEcologyImpostorMesh()`：为 5 种树木生成 32–44 三角形的 3D 低多边形体积树冠 + 树干代理（较 LOD2 的 2,022 三角形减少约 **50×**），支持任意俯仰/航拍视角且法线与延迟光照无缝衔接；树 LOD 区间调整为 LOD0 `0–88 m`、LOD1 `48–460 m`、LOD2 `280–760 m`、Impostor `560–2000 m`（`760–1460 m` 走无 `clip()` Opaque Early-Z）。 | `src/ecology_mesh.hpp`<br>`src/ecology_mesh.cpp`<br>`src/shaders/ecology.hlsl`<br>`src/dx12_renderer.cpp` |
+| **5** | **压缩 `ecologyVisible` 显存冗余分配与原子越界保护** | 将原本按 `ecologyCount × 4`（100% 全量×4 倍）的粗放分配，改为按物种与桶特性分配紧凑容量（草类 Shadow/Impostor 容量为 `0`，非树类 Impostor 容量为 `0`，各视锥桶按比例封顶，整体约降至 `~1.45×` 实例数，显存缩减 **~60%+**）；容量表紧随间接绘制参数存于 `ecologyArgs`，`ecologyAppend` 通过 `InterlockedAdd + InterlockedMin` 保证严格不越界，并在实例数大幅回落时自动释放过大显存。 | `src/dx12_renderer.cpp`<br>`src/shaders/ecology.hlsl` |
+
+## 4. 优化前后对比与验证结果
+
+| 指标 | 第一阶段（优化前） | 第二阶段（5 项优化后） | 变化 |
+|---|---:|---:|---:|
+| **Broadleaf LOD0 三角面** | 498,928 | **94,816** | **-81.0%（5.26×↓）** |
+| **Broadleaf LOD1 / LOD2 / Impostor** | 14,784 / 2,022 / 无 | **10,944 / 2,022 / 44** | 560 m+ 远景树面数 **~46×↓** |
+| **Shrub LOD0 / LOD1 / LOD2 三角面** | 151,020 / 4,080 / 504 | **28,440 / 2,928 / 504** | LOD0 **-81.2%（5.31×↓）** |
+| **meadow-shrub `gpu_geometry_ms`**（4 级联全绘） | 5.56 ms | **4.48 ms**（Terrain 0.72 + Ecology 3.76） | **-19.4%** |
+| **meadow-shrub `gpu_frame_ms`**（4 级联全绘） | 9.30 ms | **8.22 ms** | **-11.6%** |
+| **交互帧 `gpu_frame_ms`**（`meadow-frames.csv`，含远景 CSM 缓存） | ~9.1–9.3 ms | **7.50–7.77 ms**（~130 FPS） | **-17% ~ -19%** |
+| **`ecologyVisible` 缓冲区容量系数** | `4.00 × N` | **`~1.45 × N`**（带原子上限保护） | **~64% 显存节省** |
+
+### 自动化验证
+- `voxel_ecology.exe`：**通过**（含 LOD0>LOD1>LOD2 递减、木本叶面积保留比、4 级骨骼链、水密草网格、流式淡入淡出与物理碰撞验证）。
+- `voxel_gpu_precision.exe --hardware`：**166/166 GPU 用例全部通过**（`max altitude error = 6.64e-09 m`，`near relative error = 0.000105 m`）。
+- `voxel_material_atlas.exe`：**全部通过**。
+- `VoxelWorldViewer.exe --terrain ecology --capture-meadow --no-vsync`：**通过**（`d3d12_debug_layer = 1`，`invalid_gpu_values = 0`，`.pipeline.txt` 已同步输出 `gpu_terrain_ms`、`gpu_ecology_ms`、`gpu_clouds_ms`、`gpu_deferred_ms`、`gpu_post_ms` 细分耗时）。

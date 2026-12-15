@@ -32,6 +32,7 @@ struct EcologyMeshes {
 };
 EcologyMeshes makeEcologyMeshes();
 EcologyMeshes makeEcologyMesh(PlantKind kind, unsigned tier);
+EcologyMeshes makeEcologyImpostorMesh(PlantKind kind);
 std::shared_ptr<const ModelAsset> makeEcologyCollisionAsset(PlantKind kind, double finest = 0, double coarsest = 0);
 ModelTransform ecologyModelTransform(const EcologyGpuInstance& instance);
 
