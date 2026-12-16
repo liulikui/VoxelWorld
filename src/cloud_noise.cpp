@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <thread>
 
 namespace voxel {
 namespace {
@@ -47,17 +48,51 @@ float worley(float x, float y, float z, int period) {
 } // namespace
 
 std::vector<CloudNoiseMip> makeCloudNoise() {
-    constexpr unsigned edge = 64;
+    // 128^3 Perlin-Worley cauliflower & multi-octave Worley erosion volume for crisp RDR2-grade billows.
+    constexpr unsigned edge = 128;
     std::vector<CloudNoiseMip> result{{edge, std::vector<std::uint8_t>(edge * edge * edge * 4)}};
-    for (unsigned z = 0; z < edge; ++z) for (unsigned y = 0; y < edge; ++y) for (unsigned x = 0; x < edge; ++x) {
-        const float u = (x + 0.5f) / edge, v = (y + 0.5f) / edge, w = (z + 0.5f) / edge;
-        const float p4 = value(u * 4, v * 4, w * 4, 4), p8 = value(u * 8, v * 8, w * 8, 8);
-        const float p16 = value(u * 16, v * 16, w * 16, 16);
-        const float channels[]{0.75f * p4 + 0.25f * p8,
-            0.65f * (0.7f * p8 + 0.3f * p16) + 0.35f * worley(u * 8, v * 8, w * 8, 8),
-            worley(u * 16, v * 16, w * 16, 16), value(u * 4, v * 4, w * 4, 4, 731)};
-        const auto index = ((z * edge + y) * edge + x) * 4;
-        for (unsigned c = 0; c < 4; ++c) result[0].rgba[index + c] = std::uint8_t(std::lround(channels[c] * 255));
+    auto& base = result[0].rgba;
+    const unsigned hw = std::max(1u, std::min(12u, std::thread::hardware_concurrency()));
+    auto fillSlices = [&](unsigned zBegin, unsigned zEnd) {
+        for (unsigned z = zBegin; z < zEnd; ++z) {
+            const float w = (z + 0.5f) / edge;
+            for (unsigned y = 0; y < edge; ++y) {
+                const float v = (y + 0.5f) / edge;
+                for (unsigned x = 0; x < edge; ++x) {
+                    const float u = (x + 0.5f) / edge;
+                    const float p4 = value(u * 4, v * 4, w * 4, 4);
+                    const float p8 = value(u * 8, v * 8, w * 8, 8);
+                    const float p16 = value(u * 16, v * 16, w * 16, 16);
+                    const float w8 = worley(u * 8, v * 8, w * 8, 8);
+                    const float w16 = worley(u * 16, v * 16, w * 16, 16);
+                    const float w32 = worley(u * 32, v * 32, w * 32, 32);
+                    const float worleyFbm = 0.62f * w8 + 0.28f * w16 + 0.10f * w32;
+                    const float fineWorley = 0.64f * w16 + 0.36f * w32;
+                    // R: low-freq weather FBM; G: sculpted Perlin-Worley cauliflower billow;
+                    // B: crisp multi-octave Worley edge erosion; A: decorrelated weather warp/height.
+                    const float channels[]{
+                        0.72f * p4 + 0.28f * p8,
+                        std::clamp(0.36f * (0.65f * p8 + 0.35f * p16) + 0.64f * worleyFbm, 0.0f, 1.0f),
+                        std::clamp(fineWorley, 0.0f, 1.0f),
+                        0.75f * value(u * 4, v * 4, w * 4, 4, 731) + 0.25f * value(u * 8, v * 8, w * 8, 8, 1187)
+                    };
+                    const auto index = ((z * edge + y) * edge + x) * 4;
+                    for (unsigned c = 0; c < 4; ++c) base[index + c] = std::uint8_t(std::lround(channels[c] * 255));
+                }
+            }
+        }
+    };
+    if (hw > 1) {
+        std::vector<std::thread> workers;
+        workers.reserve(hw);
+        for (unsigned t = 0; t < hw; ++t) {
+            const unsigned z0 = (t * edge) / hw;
+            const unsigned z1 = ((t + 1) * edge) / hw;
+            workers.emplace_back(fillSlices, z0, z1);
+        }
+        for (auto& w : workers) w.join();
+    } else {
+        fillSlices(0, edge);
     }
     while (result.back().edge > 1) {
         const auto& previous = result.back();

@@ -12,6 +12,7 @@
 #include "free_camera.hpp"
 #include "invoker_navigation.hpp"
 #include "invoker_settings_dialog.hpp"
+#include "trajectory_dialog.hpp"
 #include "terrain_visibility.hpp"
 #include "voxel_navigation.hpp"
 
@@ -65,16 +66,16 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, SurfaceFree, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, CpuStats, GpuStats, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, CpuStats, GpuStats, Trajectories, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, GpuStats> toolbarButtons{{
+constexpr std::array<ToolbarButton, Trajectories> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Planet Free [U]", 124}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108},
-    {L"CPU stats", 82}, {L"GPU stats", 82}
+    {L"CPU stats", 82}, {L"GPU stats", 82}, {L"Trajectories...", 112}
 }};
 
 enum class FlightRoute { Forest, Alpine, Cloud };
@@ -111,6 +112,8 @@ struct Options {
     std::filesystem::path streamProfile;
     std::filesystem::path gorgeProfile;
     std::filesystem::path birdCloseupCapture;
+    std::filesystem::path saveOrbitToCtrl6;
+    std::filesystem::path replayTrajectory;
     std::filesystem::path modelScene;
     std::filesystem::path stressModel;
     bool stressModelBaseline{};
@@ -119,6 +122,7 @@ struct Options {
 
 constexpr std::array terrainRenderFields{&RenderSettings::atmosphereHeightKm,
     &RenderSettings::cloudBaseKm, &RenderSettings::cloudThicknessKm, &RenderSettings::cloudCoverage,
+    &RenderSettings::cloudDensity, &RenderSettings::cloudFormationKm,
     &RenderSettings::cloudStormStrength, &RenderSettings::cloudSeaStrength};
 
 constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
@@ -132,11 +136,15 @@ constexpr RenderSettings defaultRenderSettings(TerrainPreset preset) {
     }
     if (preset==TerrainPreset::Volcanic) settings.cloudSeaStrength=.76;
     if (preset == TerrainPreset::Ecology) {
-        settings.cloudBaseKm = 3.7;
-        settings.cloudThicknessKm = 2.9;
-        settings.cloudCoverage = 0.44;
+        // Monumental low-hanging RDR2-style alpine cumulus & storm slabs with bright valley breaks
+        // and clean continental/ocean balance from orbit.
+        settings.cloudBaseKm = 2.1;
+        settings.cloudThicknessKm = 4.6;
+        settings.cloudCoverage = 0.48;
+        settings.cloudDensity = 1.75;
+        settings.cloudFormationKm = 18.0;
         settings.cloudStormStrength = 1;
-        settings.cloudSeaStrength=1;
+        settings.cloudSeaStrength = 0.72;
         settings.shadowResolution = 4096;
     }
     return settings;
@@ -288,6 +296,8 @@ Options readOptions() {
         else if (option == L"--capture-surfaces") {result.captures=next();result.surfaceCaptures=true;}
         else if (option == L"--capture-materials") {result.captures=next();result.materialCaptures=true;}
         else if (option == L"--replay-cloud-flight") result.cloudFlight = true;
+        else if (option == L"--save-orbit-to-ctrl6") result.saveOrbitToCtrl6 = next();
+        else if (option == L"--replay-trajectory") result.replayTrajectory = next();
         else if (option == L"--export-flight") { result.captures=next(); result.flightExport.enabled=true; }
         else if (option == L"--flight-trajectory") result.flightExport.trajectory=next();
         else if (option == L"--flight-route") {
@@ -429,7 +439,9 @@ Options readOptions() {
         result.terrain = TerrainPreset::Ecology;
         result.invoker.count = std::max(int(biomes.size()), result.invoker.count);
     }
-    if (result.alpineCaptures || result.alpineFlightCaptures || result.alpineCliffCapture) result.terrain=TerrainPreset::Ecology;
+    if (result.alpineCaptures || result.alpineFlightCaptures || result.alpineCliffCapture || !result.saveOrbitToCtrl6.empty())
+        result.terrain=TerrainPreset::Ecology;
+    if (!result.replayTrajectory.empty() && !terrainOverride) result.terrain=TerrainPreset::Ecology;
     if (result.flightExport.enabled && result.flightExport.route!=FlightRoute::Cloud) {
         if (terrainOverride && result.terrain!=TerrainPreset::Ecology)
             throw std::invalid_argument("Forest and alpine flights require the ecology planet");
@@ -670,6 +682,11 @@ public:
                    << "\ncamera_follow_keeps_cruising=passed\ncruise_while_terrain_pending=passed\nscenarios=passed\n";
             return 0;
         }
+        if (!opts_.saveOrbitToCtrl6.empty()) {
+            const auto poses = orbitToCtrl6Trajectory(60.0, 30.0);
+            saveFlightPoses(opts_.saveOrbitToCtrl6, poses);
+            return 0;
+        }
         if (opts_.cloudFlightCaptures) return captureCloudFlight();
         if (opts_.cloudSeaCaptures) return captureCloudSeas();
         if (opts_.cloudFlight) return replayCloudFlight();
@@ -743,6 +760,11 @@ public:
                             "terrain_stream_ms,ecology_stream_ms,wildlife_ms,birds_ms,obj_upload_ms,"
                             "dx12_record_ms,ui_status_ms,other_cpu_ms,wolves,birds,dyn_verts,vis_pages\n";
         }
+        if (!opts_.replayTrajectory.empty()) {
+            const auto poses = readFlightPoses(opts_.replayTrajectory);
+            const Vec anchor = planet_.surface(unit(poses.back().eye));
+            startTrajectory(poses, anchor, opts_.replayTrajectory.filename().wstring());
+        }
         std::vector<ClipmapWindow> profiledWindows;
         MSG message{};
         auto previous = Clock::now();
@@ -774,7 +796,8 @@ public:
             const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
             previous = now;
             const auto physicsStart = Clock::now();
-            if (profile.is_open()) moveInvoker(1, 0.25, elapsed, true);
+            if (trajectory_.active) advanceTrajectory(elapsed);
+            else if (profile.is_open()) moveInvoker(1, 0.25, elapsed, true);
             else moveControlled(elapsed);
             if (!paused_) {
                 accumulator += elapsed;
@@ -797,6 +820,7 @@ public:
             const auto terrainStart = Clock::now();
             if (published) applyTerrain(*published, false);
             const Camera frameCamera = camera();
+            if (recorder_.active) recordTrajectorySample(frameCamera, elapsed);
             trackClipmapMotion(frameCamera.eye, elapsed);
             streamElapsed += elapsed;
             if ((streamElapsed >= dt || profile.is_open()) &&
@@ -1582,7 +1606,9 @@ private:
         const auto textureSeed = std::uint32_t((opts_.seed ^ (opts_.seed >> 32)) % 1021);
         const auto cloudSeed=opts_.cloudWeatherSeed.value_or(opts_.seed);
         if (freeView_) {
-            Camera view{flight_.position(), flight_.right(), flight_.up(), flight_.forward(), 0.05, 20 * planetRadius,
+            const double freeAlt = std::max(0.0, length(flight_.position()) - planetRadius);
+            const double freeNear = trajectory_.active ? std::clamp(freeAlt * 0.0004, 0.15, 500.0) : 0.05;
+            Camera view{flight_.position(), flight_.right(), flight_.up(), flight_.forward(), freeNear, 20 * planetRadius,
                     lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(flight_.position())};
             view.cloudWeatherSeed=cloudSeed;
             view.meadowSeed=meadowCommunitySeed(opts_.seed);
@@ -2219,7 +2245,18 @@ private:
         return std::pair{path,planet_.surface(unit(pose.position))};
     }
 
-    struct FlightPose { double progress; Vec eye,forward; };
+    struct FlightPose { double seconds{}, progress{}; Vec eye,forward; };
+    struct TrajectoryPlayback {
+        std::vector<FlightPose> poses;
+        double elapsed{}, duration{};
+        bool active{}, paused{};
+        std::wstring name;
+    };
+    struct TrajectoryRecorder {
+        bool active{};
+        double elapsed{}, nextSample{};
+        std::vector<FlightPose> poses;
+    };
     static std::vector<FlightPose> readFlightPoses(const std::filesystem::path& path) {
         std::ifstream file(path);
         std::string line;
@@ -2227,23 +2264,330 @@ private:
         if (!std::getline(file,line) || line!=header) throw std::invalid_argument("Invalid flight trajectory header");
         std::vector<FlightPose> result;
         while (std::getline(file,line)) {
+            if (!line.empty() && line.back()=='\r') line.pop_back();
+            if (line.empty()) continue;
             std::replace(line.begin(),line.end(),',',' ');
             std::istringstream row(line);
             std::size_t frame{};
-            double seconds{};
             FlightPose pose{};
-            if (!(row>>frame>>seconds>>pose.progress>>pose.eye.x>>pose.eye.y>>pose.eye.z>>
+            if (!(row>>frame>>pose.seconds>>pose.progress>>pose.eye.x>>pose.eye.y>>pose.eye.z>>
                      pose.forward.x>>pose.forward.y>>pose.forward.z) ||
                 frame!=result.size() || !(pose.progress>=0 && pose.progress<=1) ||
                 (!result.empty() && pose.progress<=result.back().progress) ||
                 !std::isfinite(length(pose.eye)) || !(std::abs(length(pose.forward)-1)<.001))
                 throw std::invalid_argument("Invalid row in flight trajectory");
+            pose.forward = unit(pose.forward);
             result.push_back(pose);
         }
         if (!file.eof() || result.empty() || result.front().progress!=0 ||
             (result.size()>1 && result.back().progress!=1))
             throw std::invalid_argument("Incomplete flight trajectory");
         return result;
+    }
+
+    static void saveFlightPoses(const std::filesystem::path& path, const std::vector<FlightPose>& poses) {
+        if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        out << std::setprecision(17)
+            << "frame,seconds,route_progress,eye_x_m,eye_y_m,eye_z_m,forward_x,forward_y,forward_z\n";
+        for (std::size_t i = 0; i < poses.size(); ++i) {
+            const auto& p = poses[i];
+            out << i << ',' << p.seconds << ',' << p.progress << ','
+                << p.eye.x << ',' << p.eye.y << ',' << p.eye.z << ','
+                << p.forward.x << ',' << p.forward.y << ',' << p.forward.z << '\n';
+        }
+    }
+
+    std::vector<FlightPose> orbitToCtrl6Trajectory(double durationSeconds = 60.0, double fps = 30.0) const {
+        const auto [endView, ground] = alpineView(0);
+        const Vec endEye = endView.eye;
+        const Vec endFwd = unit(endView.forward);
+        const Vec up = unit(ground);
+        const Vec horizFwd = unit(endFwd - up * dot(endFwd, up), {1, 0, 0});
+        const int frames = std::max(2, int(std::llround(durationSeconds * fps)) + 1);
+        constexpr double dStart = 9'500'000.0; // 9,500 km outer orbit: whole planet visible
+        constexpr double dKnee = 140.0;        // controls smooth exponential deceleration tail
+        auto smooth01 = [](double a, double b, double x) {
+            const double t = std::clamp((x - a) / (b - a), 0.0, 1.0);
+            return t * t * (3.0 - 2.0 * t);
+        };
+        std::vector<FlightPose> poses;
+        poses.reserve(std::size_t(frames));
+        for (int i = 0; i < frames; ++i) {
+            const double u = double(i) / double(frames - 1);
+            const double sec = u * durationSeconds;
+            // Strictly monotonically decreasing descent speed (s = (1-u)^1.25 -> smooth 0 m/s landing at Ctrl+6).
+            const double s = std::pow(std::max(0.0, 1.0 - u), 1.25);
+            const double alt = (i + 1 == frames) ? 0.0 : dKnee * (std::pow((dStart + dKnee) / dKnee, s) - 1.0);
+            const double back = alt * 0.34 * smooth01(0.0, 0.72, 1.0 - u);
+            Vec eye = endEye + up * alt - horizFwd * back;
+            if (i + 1 < frames) {
+                const Vec dir = unit(eye);
+                const double surfR = length(planet_.surface(dir)) + 19.0;
+                if (length(eye) < surfR) eye = dir * surfR;
+            } else {
+                eye = endEye;
+            }
+            const Vec downDir = unit(endEye - eye, up * -1.0);
+            const double pitchW = smooth01(0.42, 0.94, u);
+            const Vec fwd = (i + 1 == frames) ? endFwd : unit(downDir * (1.0 - pitchW) + endFwd * pitchW, endFwd);
+            poses.push_back({sec, u, eye, fwd});
+        }
+        return poses;
+    }
+
+    void applyTrajectoryPose(double seconds) {
+        const auto& poses = trajectory_.poses;
+        if (poses.empty()) return;
+        Vec eye = poses.front().eye, fwd = poses.front().forward;
+        if (poses.size() > 1) {
+            if (seconds <= poses.front().seconds) {
+                eye = poses.front().eye; fwd = poses.front().forward;
+            } else if (seconds >= poses.back().seconds) {
+                eye = poses.back().eye; fwd = poses.back().forward;
+            } else {
+                const auto next = std::lower_bound(poses.begin(), poses.end(), seconds,
+                    [](const FlightPose& p, double t) { return p.seconds < t; });
+                const auto& a = *std::prev(next);
+                const auto& b = *next;
+                const double span = std::max(1e-9, b.seconds - a.seconds);
+                const double t = std::clamp((seconds - a.seconds) / span, 0.0, 1.0);
+                eye = a.eye + (b.eye - a.eye) * t;
+                fwd = unit(a.forward + (b.forward - a.forward) * t, b.forward);
+            }
+        }
+        flight_.reset(eye, fwd, unit(eye));
+    }
+
+    static std::filesystem::path trajectoryDirectory() {
+        for (const char* base : {"assets", "../assets", "../../assets"}) {
+            if (std::filesystem::exists(base) && std::filesystem::is_directory(base)) {
+                return std::filesystem::path(base) / "trajectories";
+            }
+        }
+        return std::filesystem::path("assets") / "trajectories";
+    }
+
+    static std::wstring defaultTrajectoryName() {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t buf[64]{};
+        std::swprintf(buf, std::size(buf), L"rec_%04u%02u%02u_%02u%02u%02u",
+                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        return buf;
+    }
+
+    static std::wstring sanitizeTrajectoryName(const std::wstring& raw) {
+        std::wstring clean;
+        for (wchar_t ch : raw) {
+            if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') ||
+                ch == L'_' || ch == L'-' || ch == L'.') clean.push_back(ch);
+            else if (ch == L' ') clean.push_back(L'_');
+        }
+        while (!clean.empty() && (clean.front() == L'.' || clean.front() == L' ')) clean.erase(clean.begin());
+        while (!clean.empty() && clean.back() == L'.') clean.pop_back();
+        if (clean.empty()) clean = defaultTrajectoryName();
+        if (clean.size() < 4 || clean.substr(clean.size() - 4) != L".csv") clean += L".csv";
+        return clean;
+    }
+
+    std::vector<TrajectoryEntry> listSavedTrajectories() const {
+        std::vector<TrajectoryEntry> out;
+        const auto dir = trajectoryDirectory();
+        if (!std::filesystem::exists(dir) || !std::filesystem::is_directory(dir)) return out;
+        for (const auto& item : std::filesystem::directory_iterator(dir)) {
+            if (!item.is_regular_file() || item.path().extension() != L".csv") continue;
+            try {
+                const auto poses = readFlightPoses(item.path());
+                if (poses.empty()) continue;
+                TrajectoryEntry e;
+                e.path = item.path();
+                e.name = item.path().filename().wstring();
+                e.durationSeconds = poses.back().seconds;
+                e.frameCount = poses.size();
+                e.startAltKm = std::max(0.0, (length(poses.front().eye) - planetRadius) * 0.001);
+                e.endAltKm = std::max(0.0, (length(poses.back().eye) - planetRadius) * 0.001);
+                out.push_back(std::move(e));
+            } catch (...) {}
+        }
+        std::sort(out.begin(), out.end(), [](const TrajectoryEntry& a, const TrajectoryEntry& b) {
+            return a.name < b.name;
+        });
+        return out;
+    }
+
+    void startRecordingTrajectory() {
+        trajectory_.active = false;
+        trajectory_.paused = false;
+        recorder_ = {};
+        recorder_.active = true;
+        const Camera cur = camera();
+        recorder_.poses.push_back({0.0, 0.0, cur.eye, unit(cur.forward)});
+        recorder_.nextSample = 1.0 / 30.0;
+        trajectoryNotice_ = L"Recording camera trajectory... (Ctrl+R to stop & save)";
+        repaintButtons();
+        updateFooter();
+    }
+
+    void recordTrajectorySample(const Camera& cur, double stepDt) {
+        if (!recorder_.active) return;
+        recorder_.elapsed += stepDt;
+        if (recorder_.elapsed >= recorder_.nextSample) {
+            recorder_.poses.push_back({recorder_.elapsed, 0.0, cur.eye, unit(cur.forward)});
+            recorder_.nextSample = recorder_.elapsed + (1.0 / 30.0);
+        }
+    }
+
+    void stopAndSaveRecording(const std::wstring& requestedName = {}) {
+        if (!recorder_.active) return;
+        const Camera cur = camera();
+        if (recorder_.poses.empty() || recorder_.elapsed > recorder_.poses.back().seconds + 1e-4) {
+            recorder_.poses.push_back({std::max(recorder_.elapsed, recorder_.poses.empty() ? 0.0 : recorder_.poses.back().seconds + 1e-3),
+                                       1.0, cur.eye, unit(cur.forward)});
+        }
+        recorder_.active = false;
+        const std::size_t n = recorder_.poses.size();
+        if (n >= 2) {
+            const double total = std::max(1e-6, recorder_.poses.back().seconds);
+            for (std::size_t i = 0; i < n; ++i) {
+                recorder_.poses[i].progress = (i + 1 == n) ? 1.0 : std::clamp(recorder_.poses[i].seconds / total, 0.0, 0.999999);
+                if (i > 0 && recorder_.poses[i].progress <= recorder_.poses[i - 1].progress) {
+                    recorder_.poses[i].progress = std::min(1.0, recorder_.poses[i - 1].progress + 1e-6);
+                }
+            }
+            recorder_.poses.front().progress = 0.0;
+            recorder_.poses.back().progress = 1.0;
+            const auto fileName = sanitizeTrajectoryName(requestedName);
+            const auto outPath = trajectoryDirectory() / fileName;
+            try {
+                saveFlightPoses(outPath, recorder_.poses);
+                wchar_t msg[256]{};
+                std::swprintf(msg, std::size(msg), L"Saved trajectory '%ls' (%.1f s, %zu frames)",
+                              fileName.c_str(), total, n);
+                trajectoryNotice_ = msg;
+            } catch (const std::exception& e) {
+                MessageBoxA(window_, e.what(), "Save camera trajectory", MB_OK | MB_ICONERROR);
+            }
+        } else {
+            trajectoryNotice_ = L"Recording cancelled (too short).";
+        }
+        recorder_.poses.clear();
+        repaintButtons();
+        updateFooter();
+    }
+
+    void startTrajectory(std::vector<FlightPose> poses, Vec anchorGround, std::wstring name = {}) {
+        if (poses.empty()) return;
+        if (recorder_.active) recorder_.active = false;
+        detachInvoker();
+        invokers_[selected_] = invokerLodSources_[selected_] = anchorGround;
+        invokerGround_[selected_] = {};
+        invokerRoutes_[selected_].reset(anchorGround, int(selected_));
+        returning_[selected_] = false;
+        freeView_ = true;
+        trajectory_.poses = std::move(poses);
+        trajectory_.elapsed = 0.0;
+        trajectory_.duration = std::max(0.0, trajectory_.poses.back().seconds);
+        trajectory_.active = true;
+        trajectory_.paused = false;
+        trajectory_.name = std::move(name);
+        trajectoryNotice_.clear();
+        applyTrajectoryPose(0.0);
+        renderer_->resetTemporalHistory();
+        requestTerrainUpdate(flight_.position());
+        repaintButtons();
+        updateFooter();
+    }
+
+    void advanceTrajectory(double stepDt) {
+        if (!trajectory_.active) return;
+        if (!trajectory_.paused) trajectory_.elapsed += stepDt;
+        if (trajectory_.elapsed >= trajectory_.duration) {
+            applyTrajectoryPose(trajectory_.duration);
+            trajectory_.active = false;
+            trajectory_.paused = false;
+            repaintButtons();
+            updateFooter();
+            return;
+        }
+        applyTrajectoryPose(trajectory_.elapsed);
+    }
+
+    void toggleOrbitToCtrl6Trajectory() {
+        if (trajectory_.active) {
+            trajectory_.active = false;
+            trajectory_.paused = false;
+            repaintButtons();
+            updateFooter();
+            return;
+        }
+        if (opts_.terrain != TerrainPreset::Ecology) return;
+        std::vector<FlightPose> poses;
+        std::wstring label = L"orbit_to_ctrl6_60s.csv";
+        const auto primary = trajectoryDirectory() / "orbit_to_ctrl6_60s.csv";
+        if (std::filesystem::exists(primary)) {
+            try { poses = readFlightPoses(primary); } catch (...) {}
+        }
+        if (poses.empty()) poses = orbitToCtrl6Trajectory(60.0, 30.0);
+        const Vec anchor = planet_.surface(unit(poses.back().eye));
+        startTrajectory(std::move(poses), anchor, label);
+    }
+
+    void openTrajectoryManager() {
+        for (;;) {
+            const auto dir = trajectoryDirectory();
+            const auto entries = listSavedTrajectories();
+            const auto res = showTrajectoryDialog(
+                window_, entries, dir, trajectory_.active, recorder_.active,
+                recorder_.elapsed, recorder_.poses.size(), defaultTrajectoryName(),
+                opts_.terrain == TerrainPreset::Ecology);
+            if (res.action == TrajectoryDialogAction::None) break;
+            if (res.action == TrajectoryDialogAction::Play && !res.selectedPath.empty()) {
+                try {
+                    auto poses = readFlightPoses(res.selectedPath);
+                    const Vec anchor = planet_.surface(unit(poses.back().eye));
+                    startTrajectory(std::move(poses), anchor, res.selectedPath.filename().wstring());
+                } catch (const std::exception& e) {
+                    MessageBoxA(window_, e.what(), "Play camera trajectory", MB_OK | MB_ICONERROR);
+                }
+                break;
+            }
+            if (res.action == TrajectoryDialogAction::StopPlayback) {
+                trajectory_.active = false;
+                trajectory_.paused = false;
+                repaintButtons();
+                updateFooter();
+                break;
+            }
+            if (res.action == TrajectoryDialogAction::StartRecording) {
+                startRecordingTrajectory();
+                break;
+            }
+            if (res.action == TrajectoryDialogAction::StopAndSaveRecording) {
+                stopAndSaveRecording(res.saveName);
+                continue; // Reopen manager so the newly saved trajectory is immediately visible!
+            }
+            if (res.action == TrajectoryDialogAction::GenerateOrbitToCtrl6 && opts_.terrain == TerrainPreset::Ecology) {
+                try {
+                    const auto outPath = dir / "orbit_to_ctrl6_60s.csv";
+                    saveFlightPoses(outPath, orbitToCtrl6Trajectory(60.0, 30.0));
+                    trajectoryNotice_ = L"Generated 'orbit_to_ctrl6_60s.csv' (60.0 s, 1801 frames)";
+                    updateFooter();
+                } catch (const std::exception& e) {
+                    MessageBoxA(window_, e.what(), "Generate trajectory", MB_OK | MB_ICONERROR);
+                }
+                continue; // Reopen manager to show the newly generated preset in the list!
+            }
+            if (res.action == TrajectoryDialogAction::Delete && !res.selectedPath.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(res.selectedPath, ec);
+                if (!ec) trajectoryNotice_ = L"Deleted '" + res.selectedPath.filename().wstring() + L"'";
+                updateFooter();
+                continue;
+            }
+            break;
+        }
     }
 
     int exportFlight() {
@@ -4095,6 +4439,8 @@ private:
             if (cpuProfiler_) cpuProfiler_->toggle();
         } else if (command == GpuStats) {
             if (gpuProfiler_) gpuProfiler_->toggle();
+        } else if (command == Trajectories) {
+            openTrajectoryManager();
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < LRESULT(voxelDensities.size())) {
@@ -4376,8 +4722,14 @@ private:
     }
 
     bool key(WPARAM code, bool first) {
+        if (first && opts_.terrain == TerrainPreset::Ecology && code == '0' &&
+            (GetKeyState(VK_CONTROL) & 0x8000)) {
+            toggleOrbitToCtrl6Trajectory();
+            return true;
+        }
         if (first && opts_.terrain == TerrainPreset::Ecology && code >= '1' && code <= '8' &&
             (GetKeyState(VK_CONTROL) & 0x8000)) {
+            trajectory_.active = false;
             const auto [view,ground]=code<='5' ? [&] {
                 const auto biome=biomes[std::size_t(code-'1')];
                 return std::pair{ecologyView(biome),planet_.surface(planet_.ecologySite(biome))};
@@ -4393,7 +4745,11 @@ private:
         }
         if (code == VK_ESCAPE) {
             if (first) {
-                if (selectedModel_ || selectedEcology_) {
+                if (trajectory_.active) {
+                    trajectory_.active = false;
+                    trajectory_.paused = false;
+                    updateFooter();
+                } else if (selectedModel_ || selectedEcology_) {
                     selectedModel_ = selectedEcology_ = 0;
                     modelStatus_.clear();
                     updateFooter();
@@ -4475,8 +4831,18 @@ private:
         }
         else if (code == 'U') action(SurfaceFree);
         else if (code == 'B') action(Drop);
+        else if (code == 'R' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            if (recorder_.active) stopAndSaveRecording();
+            else startRecordingTrajectory();
+        }
+        else if (code == 'T' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+            openTrajectoryManager();
+        }
         else if (code == 'R') action(Reset);
-        else if (code == VK_SPACE) action(Pause);
+        else if (code == VK_SPACE) {
+            if (trajectory_.active) { trajectory_.paused = !trajectory_.paused; updateFooter(); }
+            else action(Pause);
+        }
         else if (code == VK_TAB) {
             SendMessageW(combo(CameraTarget), CB_SETCURSEL, (selected_ + 1) % invokers_.size() + 1, 0);
             action(CameraTarget);
@@ -4756,6 +5122,16 @@ private:
                 overview << L")";
             }
         }
+        if (trajectory_.active) {
+            overview << L"\r\n[PLAY] " << (trajectory_.name.empty() ? L"Trajectory" : trajectory_.name)
+                     << L" " << std::fixed << std::setprecision(1) << trajectory_.elapsed << L" / " << trajectory_.duration
+                     << L" s" << (trajectory_.paused ? L" (Paused)" : L"") << L" | Space: pause | Esc / Ctrl+0: stop";
+        } else if (recorder_.active) {
+            overview << L"\r\n[REC] Recording trajectory " << std::fixed << std::setprecision(1) << recorder_.elapsed
+                     << L" s (" << recorder_.poses.size() << L" frames) | Ctrl+R or Trajectories...: stop & save";
+        } else if (!trajectoryNotice_.empty()) {
+            overview << L"\r\n" << trajectoryNotice_;
+        }
         footerPages_[FooterOverview] = overview.str();
 
         std::wostringstream lodInfo;
@@ -4840,7 +5216,8 @@ private:
                      << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
         if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
-            << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits";
+            << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits | Ctrl+0: Orbit -> Ctrl+6 (60s descent)";
+        controls << L"\r\nTrajectories: Ctrl+T manager UI | Ctrl+R start/stop & save recording | Space pause | Esc stop";
         controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure"
                  << L"\r\nCtrl+Y: Sky Light | Ctrl+G: render debug | Ctrl+O: overdraw"
                  << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
@@ -4965,6 +5342,7 @@ private:
                             (button == SurfaceFree && opts_.render.freeCameraSurfaceMode) ||
                             (button == CpuStats && cpuProfiler_ && cpuProfiler_->visible()) ||
                             (button == GpuStats && gpuProfiler_ && gpuProfiler_->visible()) ||
+                            (button == Trajectories && (trajectory_.active || recorder_.active)) ||
                             (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const HBRUSH fill = CreateSolidBrush(active ? RGB(34, 72, 88) : pressed ? RGB(52, 65, 84) : RGB(31, 42, 58));
@@ -5011,7 +5389,7 @@ private:
                 } else if (command >= Density && command <= TerrainStyle) {
                     if (notification == CBN_SELENDOK || (notification == CBN_SELCHANGE &&
                         !SendMessageW(app->combo(command), CB_GETDROPPEDSTATE, 0, 0))) app->pending_ = command;
-                } else if (command >= Mesh && command <= GpuStats && notification == BN_CLICKED) app->pending_ = command;
+                } else if (command >= Mesh && command <= Trajectories && notification == BN_CLICKED) app->pending_ = command;
                 return 0;
             }
             case WM_CTLCOLOREDIT:
@@ -5153,6 +5531,9 @@ private:
     bool closed_{}, dragging_{}, clickEcology_{}, surface_{}, lodTint_{}, showRanges_{}, wireframe_{}, paused_{};
     bool freeView_{}, controlling_{}, manualControl_{};
     FreeCamera flight_;
+    TrajectoryPlayback trajectory_;
+    TrajectoryRecorder recorder_;
+    std::wstring trajectoryNotice_;
     double flightSpeed_{200};
     POINT mouse_{};
     double simulationTime_{}, streamMs_{}, fps_{};

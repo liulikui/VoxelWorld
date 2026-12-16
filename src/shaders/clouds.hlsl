@@ -60,7 +60,10 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
     float transmittance = 1, weightedDistance = 0, weight = 0;
     float3 radiance = 0;
     float mu = dot(ray, sunlight.xyz);
-    float phase = 0.8 * cloudPhase(mu, 0.65) + 0.2 * cloudPhase(mu, -0.2);
+    float phaseOrbit = 0.80 * cloudPhase(mu, 0.65) + 0.20 * cloudPhase(mu, -0.22);
+    float phase0 = 0.78 * cloudPhase(mu, 0.80) + 0.22 * cloudPhase(mu, -0.26);
+    float phase1 = cloudPhase(mu, 0.42);
+    float phase2 = cloudPhase(mu, 0.12);
     float pixelAngle = 2 / max(1, cloudRender.w * projection.y);
     const float travel=length(eyeDeltaHi.xyz+eyeDeltaLo.xyz);
     [loop] for (int segment = 0; segment < 2; ++segment) {
@@ -97,7 +100,9 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
         // is pulled toward neutral: straight skylight keeps the dusty red of a
         // thick Martian atmosphere and turns cloud interiors into brown smudge.
         float skyLum = dot(skyAmbient, float3(0.2126, 0.7152, 0.0722));
-        float3 ambient = lerp(skyAmbient, skyLum * float3(0.85, 0.93, 1.06), 0.55) * 2.4;
+        float3 ambientOrbitalBase = lerp(skyAmbient, skyLum * float3(0.85, 0.93, 1.06), 0.55) * 2.35;
+        float3 ambientTop = lerp(skyAmbient, skyLum * float3(0.86, 0.93, 1.05), 0.55) * 1.38;
+        float3 ambientBelly = lerp(skyAmbient, skyLum * float3(0.50, 0.60, 0.76), 0.72) * 0.15;
         float raySquared = dot(ray, ray);
         [loop] for (int i = 0; i < steps; ++i) {
             float a = float(i) / steps, b = float(i + 1) / steps;
@@ -112,6 +117,9 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
             const float localWeight=localCloudWeight(middle);
             const float stable=1-cloudFastMotion(middle,travel);
             float offset=lerp(.5,sampleOffset,stable*lerp(.20,1,smoothstep(6000,75000,middle)));
+            // Smooth cloud entry: restore jitter near camera so quadratic close steps never slice/band.
+            const float nearEntry = 1.0 - smoothstep(140, 1400, middle);
+            offset = lerp(offset, sampleOffset, nearEntry * 0.75 * stable);
             const float thickPhase=lerp(spatialPhase,sampleOffset,cloudTemporal.x);
             offset=lerp(offset,.5+(thickPhase-.5)*.58,thickDeck);
             float t = span * lerp(s0, s1, offset), distance = start + t;
@@ -146,19 +154,31 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
                 result.distances.w+=2;
             }
             if (sampleDensity <= 0.0001) continue;
-            float alpha = 1 - exp(-sampleDensity * cloudLayer.w * step);
-            float3 sun=cloudSun(position,height,footprint,localWeight);
+            // Gentle 16 m near-camera mist ramp prevents harsh near-plane clipping when flying into a billow.
+            sampleDensity *= smoothstep(0.0, 16.0, distance);
+            if (sampleDensity <= 0.0001) continue;
+            float localExt = cloudLayer.w * lerp(1.0, 2.20, localWeight);
+            float alpha = 1 - exp(-sampleDensity * localExt * step);
+            float3 sun = cloudSun(position, height, footprint, localWeight);
             float h = saturate((height - (cloudLayer.x - atmosphere.x)) / (cloudLayer.y - cloudLayer.x));
-            float day = smoothstep(-0.12, 0.08, dot(normalize(position), sunlight.xyz));
-            float3 sunRadiance = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
-            float powder = 1 - exp(-sampleDensity * 2.0);
-            // Light entering from the top decays as it penetrates the layer.
-            // Without this term the whole deck is lit uniformly and every puff
-            // reads as a flat paper cut-out, which is the main reason the field
-            // never looked like cumulus no matter how the phase was tuned.
-            float shade = exp(-(1 - h) * cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.38);
-            float3 light = (ambient * (0.35 + 0.65 * h) +
-                            20 * phase * sunRadiance * (0.30 + 0.70 * powder)) * day * shade + 0.002;
+            float sunElev = dot(normalize(position), sunlight.xyz);
+            float day = smoothstep(-0.12, 0.08, sunElev);
+            // Smoothly blend orbital satellite lighting -> dramatic RDR2 low-altitude cumulus lighting
+            // across localWeight (220 km -> 35 km) so planet-to-ground descent has zero brightness seams.
+            float orbitPowder = 1 - exp(-sampleDensity * 2.0);
+            float orbitShade = exp(-(1 - h) * cloudLayer.w * (cloudLayer.y - cloudLayer.x) * 0.38);
+            float3 orbitSun = sunTint * (sun.x * 0.72 + sun.y * 0.44 + sun.z * 0.22);
+            float3 lightOrbital = (ambientOrbitalBase * (0.35 + 0.65 * h) +
+                                   20.0 * phaseOrbit * orbitSun * (0.30 + 0.70 * orbitPowder)) * orbitShade;
+            float rawPowder = 1.0 - 0.72 * exp(-sampleDensity * localExt * step * 2.6);
+            float powder = lerp(rawPowder, 1.0, smoothstep(0.15, 0.85, mu));
+            float sunScatter = sun.x * phase0 * (0.78 * powder) + sun.y * phase1 * 0.46 + sun.z * phase2 * 0.20;
+            float3 warmSun = sunTint * lerp(float3(1.06, 0.91, 0.74), float3(1.02, 0.99, 0.93), smoothstep(0.06, 0.42, sunElev));
+            float ambOcc = exp(-sampleDensity * 1.25);
+            float3 ambLocal = lerp(ambientBelly, ambientTop, smoothstep(0.06, 0.84, h)) * (0.42 + 0.58 * ambOcc);
+            float localShade = lerp(0.26, 1.0, smoothstep(0.0, 0.74, h));
+            float3 lightLocal = ambLocal + 28.0 * warmSun * sunScatter * (0.42 + 0.58 * localShade);
+            float3 light = lerp(lightOrbital, lightLocal, localWeight) * day + 0.002;
             float w = transmittance * alpha;
             radiance += w * light;
             weightedDistance += w * distance;
@@ -171,9 +191,13 @@ CloudOutput traceCloudDeck(CloudRay camera, int2 pixel) {
         float meanDistance = weightedDistance / weight;
         float3 airTransmittance;
         float3 air = scatter(planetEye(), ray, meanDistance, airTransmittance);
-        // Approximate the atmospheric segment in front of the cloud layer.
-        // Premultiplied radiance + remaining transmittance compose into HDR.
-        result.light = float4(radiance * airTransmittance + air * (1 - transmittance), transmittance);
+        // Attenuate foreground air inscatter in front of dark brooding low-altitude cloud bellies
+        // (which shadow the air column beneath them) while preserving full atmospheric haze in orbit.
+        const float opacity = 1 - transmittance;
+        const float cloudLum = dot(radiance / max(1e-4, opacity), float3(0.2126, 0.7152, 0.0722));
+        const float nearBelly = localCloudWeight(meanDistance) * (1 - smoothstep(25000, 95000, meanDistance));
+        const float airMod = lerp(1.0, lerp(0.42, 0.94, smoothstep(0.10, 0.75, cloudLum)), nearBelly);
+        result.light = float4(radiance * airTransmittance + air * airMod * opacity, transmittance);
         result.distances.x = meanDistance;
     }
     return result;

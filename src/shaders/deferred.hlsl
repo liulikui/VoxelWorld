@@ -218,6 +218,7 @@ float4 deferredPS(Sky input) : SV_Target {
     }
     float3 transmittance;
     float3 inscatter = scatter(planetEye(), viewDirection, airDistance, transmittance);
+    inscatter = crepuscularInscatter(inscatter, viewDirection, airDistance, pixel);
     return float4(compositeLandscapeAir(radiance * transmittance + inscatter, uv, viewDirection, distance), 1);
 }
 float4 linePS(Surface input) : SV_Target { return float4(input.material.rgb * 2, 0); } // Reactive debug overlay.

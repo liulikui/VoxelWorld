@@ -127,13 +127,13 @@ float stormDensity(float3 p,StormFrame cell,float footprint) {
     const float envelope=max(tower,anvil);
     [branch] if (envelope<-.22) return 0;
     const float3 seed=float3(cell.phase,.37+cell.phase*.61,.79-cell.phase*.43);
-    const float period=cell.radius*2.8;
+    const float period=cell.radius*2.4;
     const float coarse=cloudNoise.SampleLevel(cloudSampler,p/period+seed,cloudLod(footprint,period)).g;
-    const float pockets=cloudNoise.SampleLevel(cloudSampler,p.zxy/(period*.43)+seed.zxy,cloudLod(footprint,period*.43)).g;
-    const float edge=cloudDetailBand(p.yzx,footprint,period*.28,seed.yzx);
-    const float variation=(coarse-.49)*1.17+(pockets-.50)*.44+edge*.40;
-    const float towerProfile=smoothstep(.012,.11,h)*(1-smoothstep(.92,1.01,h));
-    const float density=smoothstep(.025,.40,tower+variation)*towerProfile*(.58+.42*smoothstep(.18,.69,pockets));
+    const float pockets=cloudNoise.SampleLevel(cloudSampler,p.zxy/(period*.38)+seed.zxy,cloudLod(footprint,period*.38)).g;
+    const float edge=cloudDetailBand(p.yzx,footprint,period*.20,seed.yzx);
+    const float variation=(coarse-.48)*1.28+(pockets-.49)*.58+edge*.55;
+    const float towerProfile=smoothstep(.010,.09,h)*(1-smoothstep(.92,1.01,h));
+    const float density=smoothstep(.015,.34,tower+variation)*towerProfile*(.52+.48*smoothstep(.15,.68,pockets));
     const float ice=smoothstep(.09,.61,anvil+variation*.69)*smoothstep(.70,.85,h);
     return max(density,ice*.56);
 }
@@ -172,10 +172,13 @@ StormLighting traceStorm(float3 ray,float2 interval,uint index,float jitter) {
     const float nearBias=1-smoothstep(2600,15000,interval.x);
     const float3 sun=stormVector(sunlight.xyz,cell);
     const float day=smoothstep(-.09,.13,sun.z);
-    const float phase=.90*cloudPhase(dot(ray,sunlight.xyz),.58)+.10*cloudPhase(dot(ray,sunlight.xyz),-.18);
-    const float extinction=cloudLayer.w*1.48;
+    const float mu=dot(ray,sunlight.xyz);
+    const float phase0=.78*cloudPhase(mu,.78)+.22*cloudPhase(mu,-.26);
+    const float phase1=cloudPhase(mu,.40);
+    const float phase2=cloudPhase(mu,.10);
+    const float extinction=cloudLayer.w*2.35;
     const float pixelAngle=2/max(1,cloudRender.w*projection.y);
-    const float3 sunlightTint=lerp(float3(1,.80,.61),float3(1,.98,.94),saturate(2.5*sun.z));
+    const float3 sunlightTint=lerp(float3(1.0,.76,.50),float3(1.0,.96,.88),saturate(2.2*sun.z));
     float3 radiance=0;
     float transmittance=1, distanceSum=0;
     [loop] for (int i=0;i<steps;++i) {
@@ -201,16 +204,20 @@ StormLighting traceStorm(float3 ray,float2 interval,uint index,float jitter) {
         const float cloud=density*cell.strength;
         if (cloud<.0005) continue;
         const float h=saturate(location.z/cell.rise);
-        float direct=1;
+        float3 sunOct=float3(1,1,1);
         [branch] if (day>.001 && cloudShape.w>0) {
-            const float nearProbe=580*stormDensity(location+sun*400,cell,max(footprint,140));
+            const float nearProbe=420*stormDensity(location+sun*240,cell,max(footprint,95))+
+                                  680*stormDensity(location+sun*720,cell,max(footprint,210));
             const float optical=(nearProbe+stormFarOptical(location,cell,index))*extinction*cloudShape.w*cell.strength;
-            direct=.74*exp(-optical)+.26*exp(-optical*.32);
+            sunOct=float3(exp(-optical*1.15),exp(-optical*.42),exp(-optical*.14));
         }
-        const float lift=smoothstep(.05,.84,h);
-        const float3 ambient=lerp(float3(.10,.14,.19),float3(.33,.40,.47),lift);
-        const float powder=.55+.45*(1-exp(-cloud*3));
-        const float3 light=day*(ambient+sunlightTint*direct*phase*(6+7*lift)*powder)+.002;
+        const float lift=smoothstep(.06,.86,h);
+        const float ambOcc=exp(-cloud*.95);
+        const float3 ambient=lerp(float3(.045,.058,.078),float3(.34,.39,.46),lift)*(.55+.45*ambOcc);
+        const float rawPowder=1.0-.70*exp(-cloud*extinction*step*2.8);
+        const float powder=lerp(rawPowder,1.0,smoothstep(.15,.85,mu));
+        const float sunScatter=sunOct.x*phase0*(.72*powder)+sunOct.y*phase1*.44+sunOct.z*phase2*.18;
+        const float3 light=day*(ambient+sunlightTint*sunScatter*(11.5+10.5*lift))+.002;
         const float alpha=1-exp(-cloud*extinction*step);
         const float weight=transmittance*alpha;
         radiance+=weight*light;
