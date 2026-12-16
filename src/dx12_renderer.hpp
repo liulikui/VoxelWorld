@@ -79,6 +79,13 @@ struct MaterialGpuTiming {
     double atlasScale{1};
     std::uint64_t atlasBytes{}, materialBytes{};
 };
+struct RendererCpuTiming {
+    double fenceWaitMs{};
+    double objectUploadMs{};
+    double dx12RecordMs{};
+    double presentMs{};
+    std::size_t visiblePages{};
+};
 struct GpuMemoryInfo {
     std::uint64_t usage{}, budget{};
     bool available{}, shared{};
@@ -122,6 +129,7 @@ public:
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;
     MaterialGpuTiming materialGpuTiming() const;
+    RendererCpuTiming cpuTiming() const;
     GpuMemoryInfo gpuMemoryInfo() const;
     bool isWarp() const;
 private:

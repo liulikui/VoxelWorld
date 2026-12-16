@@ -31,6 +31,11 @@ public:
     // Thread-safe const forward pass (zero heap allocation; safe inside tbb::parallel_for).
     void predict(const float* xIn, float* yOut, float* outGatingWeights = nullptr) const;
 
+    // Cache-optimal batched forward pass across `count` agents simultaneously: streams each
+    // expert weight matrix from RAM once and dots each L1-hot row against all active agents via AVX2+FMA.
+    void predictBatch(std::size_t count, const float* xInBatch, float* yOutBatch,
+                      float* outGatingBatch = nullptr) const;
+
     const std::vector<float>& xMean() const { return xMean_; }
     const std::vector<float>& yMean() const { return yMean_; }
 
@@ -42,7 +47,7 @@ private:
     };
 
     bool loaded_{};
-    std::vector<float> xMean_, xStd_, yMean_, yStd_;
+    std::vector<float> xMean_, xStd_, xInvStd_, yMean_, yStd_;
     Matrix wc0_w_, wc0_b_, wc1_w_, wc1_b_, wc2_w_, wc2_b_;
     std::array<Matrix, kNumExperts> cp0_a_, cp0_b_, cp1_a_, cp1_b_, cp2_a_, cp2_b_;
 };
@@ -102,6 +107,21 @@ struct MannAgentState {
     std::array<float, MannNetwork::kNumExperts> lastGating{};
 
     void initialize(const MannNetwork& network, const MannSkeletonBinding* binding = nullptr);
+
+    // Split two-phase step API for zero-redundancy batched MANN inference across a pack of wolves.
+    struct StepContext {
+        Vec curRootPos{};
+        Vec curRootFwd{0, 0, 1};
+        Vec curRootRight{1, 0, 0};
+        double effectiveTurn{};
+        bool stationaryIdle{};
+        std::array<double, MannNetwork::kNumStyles> desiredStyles{};
+        const MannSkeletonBinding* binding{};
+    };
+    bool beginStep(const MannNetwork& network, double dt, double desiredSpeed, double turnCmd,
+                   const std::array<double, MannNetwork::kNumStyles>& desiredStyles,
+                   const MannSkeletonBinding* binding, float* outXIn, StepContext& outCtx);
+    void finishStep(const float* yOut, const StepContext& ctx);
 
     // Steps the 60 Hz MANN neural controller for dt seconds given desired forward speed (m/s, native scale),
     // desired turn command [-1..+1] (+right / -left), and style weights [Idle, Move, Jump, Sit, Stand, Lie].

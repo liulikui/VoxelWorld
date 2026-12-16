@@ -1,6 +1,8 @@
 #include "dx12_renderer.hpp"
+#include "cpu_profiler_window.hpp"
 #include "gpu_profiler_window.hpp"
 #include "voxel_wildlife.hpp"
+#include "voxel_birds.hpp"
 #include "cloud_noise.hpp"
 #include "ecology_mesh.hpp"
 #include "terrain_material_data.hpp"
@@ -63,15 +65,16 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, SurfaceFree, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, CpuStats, GpuStats, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
-constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
+constexpr std::array<ToolbarButton, GpuStats> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Planet Free [U]", 124}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
-    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108}
+    {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108},
+    {L"CPU stats", 82}, {L"GPU stats", 82}
 }};
 
 enum class FlightRoute { Forest, Alpine, Cloud };
@@ -106,6 +109,7 @@ struct Options {
     std::filesystem::path captures;
     FlightExport flightExport;
     std::filesystem::path streamProfile;
+    std::filesystem::path gorgeProfile;
     std::filesystem::path modelScene;
     std::filesystem::path stressModel;
     bool stressModelBaseline{};
@@ -356,6 +360,7 @@ Options readOptions() {
         }
         else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
+        else if (option == L"--profile-gorge") result.gorgeProfile = next();
         else if (option == L"--model-scene") result.modelScene = next();
         else if (option == L"--model-spacing") result.modelSpacing = parseVoxelDensity(next());
         else if (option == L"--model-coarsest-spacing") result.modelCoarsestSpacing = parseVoxelDensity(next());
@@ -546,6 +551,8 @@ public:
     }
     ~App() {
         gpuProfiler_.reset();
+        cpuProfiler_.reset();
+        birds_.reset();
         wildlife_.reset();
         ecology_.reset();
         world_.reset();
@@ -613,6 +620,7 @@ public:
         UpdateWindow(window_);
         renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, opts_.d3dDebug || !opts_.captures.empty());
         gpuProfiler_ = std::make_unique<GpuProfilerWindow>(window_);
+        cpuProfiler_ = std::make_unique<CpuProfilerWindow>(window_);
         if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0)
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
@@ -661,7 +669,7 @@ public:
         if (opts_.stormCaptures || opts_.stormFormCaptures) return captureCloudStorm();
         if (!opts_.captures.empty()) return captureAll();
         renderer_->setFramePipelining(true);
-        std::ofstream profile;
+        std::ofstream profile, gorgeProfile;
         int profileFrame = 0;
         double profileSeconds = 0;
         if (!opts_.streamProfile.empty()) {
@@ -671,6 +679,16 @@ public:
                        "lod0_covered,lod_update_ms,plan_ms,sample_cpu_ms,lod0_headroom_m,rolled_invoker,rolled_lod\n";
             selectCameraTarget(1);
         }
+        if (!opts_.gorgeProfile.empty() && opts_.terrain == TerrainPreset::Ecology) {
+            const auto [view, ground] = alpineView(0);
+            moveEcologyView(view, ground);
+            updateTerrain(false);
+            gorgeProfile.open(opts_.gorgeProfile);
+            gorgeProfile.exceptions(std::ios::badbit | std::ios::failbit);
+            gorgeProfile << "frame,wall_ms,cpu_work_ms,gpu_total_ms,fence_wait_ms,present_ms,physics_ms,"
+                            "terrain_stream_ms,ecology_stream_ms,wildlife_ms,birds_ms,obj_upload_ms,"
+                            "dx12_record_ms,ui_status_ms,other_cpu_ms,wolves,birds,dyn_verts,vis_pages\n";
+        }
         std::vector<ClipmapWindow> profiledWindows;
         MSG message{};
         auto previous = Clock::now();
@@ -678,6 +696,7 @@ public:
         double accumulator = 0, streamElapsed = 0;
         while (!closed_) {
             const auto frameStart = Clock::now();
+            const auto msgStart = frameStart;
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_QUIT) return int(message.wParam);
                 if ((message.message == WM_KEYDOWN || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10)) &&
@@ -686,6 +705,7 @@ public:
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            const double msgMs = milliseconds(msgStart);
             if (closed_) break;
             if (pending_) {
                 const int value = std::exchange(pending_, 0);
@@ -736,12 +756,55 @@ public:
                 updateFooter();
                 lastFooterRefresh = statusStart;
             }
-            const double statusMs = milliseconds(statusStart);
             updateCameraInfo(frameCamera);
+            const double statusMs = milliseconds(statusStart);
+            const auto buildObjStart = Clock::now();
             buildObjects(elapsed);
+            const double buildObjMs = milliseconds(buildObjStart);
             const auto drawStart = Clock::now();
             drawTerrain(frameCamera, objects_);
-            if (gpuProfiler_) gpuProfiler_->push(renderer_->materialGpuTiming(), fps_);
+            const double drawMs = milliseconds(drawStart);
+            const double wallFrameMs = milliseconds(frameStart);
+            const auto rCpu = renderer_->cpuTiming();
+            const auto gpuT = renderer_->materialGpuTiming();
+            const double terrainStageMs = std::max(0.0, publicationMs + terrainMs);
+            const double uiStageMs = msgMs + statusMs;
+            const double buildOtherMs = std::max(0.0, buildObjMs - lastWildlifeMs_ - lastBirdsMs_);
+            const double drawHostOtherMs = std::max(0.0, drawMs - lastEcologyStreamMs_ - rCpu.fenceWaitMs - rCpu.objectUploadMs - rCpu.dx12RecordMs - rCpu.presentMs);
+            const double otherCpuMs = buildOtherMs + drawHostOtherMs;
+            const double cpuWorkMs = physicsMs + terrainStageMs + lastEcologyStreamMs_ + lastWildlifeMs_ +
+                                     lastBirdsMs_ + rCpu.objectUploadMs + rCpu.dx12RecordMs + uiStageMs + otherCpuMs;
+            cpuLastMs_ = cpuLastMs_ > 0.0 ? (cpuLastMs_ * 0.85 + cpuWorkMs * 0.15) : cpuWorkMs;
+            CpuFrameTiming cpuFrame{};
+            cpuFrame.physicsInputMs = physicsMs;
+            cpuFrame.terrainStreamMs = terrainStageMs;
+            cpuFrame.ecologyStreamMs = lastEcologyStreamMs_;
+            cpuFrame.wildlifeMs = lastWildlifeMs_;
+            cpuFrame.birdsMs = lastBirdsMs_;
+            cpuFrame.objectUploadMs = rCpu.objectUploadMs;
+            cpuFrame.dx12RecordMs = rCpu.dx12RecordMs;
+            cpuFrame.uiStatusMs = uiStageMs;
+            cpuFrame.otherCpuMs = otherCpuMs;
+            cpuFrame.cpuWorkMs = cpuWorkMs;
+            cpuFrame.fenceWaitMs = rCpu.fenceWaitMs;
+            cpuFrame.presentMs = rCpu.presentMs;
+            cpuFrame.wallFrameMs = wallFrameMs;
+            cpuFrame.activeWolves = wildlifeStats_.activeWolves;
+            cpuFrame.activeBirds = birdStats_.activeBirds;
+            cpuFrame.dynamicVertices = objects_.size();
+            cpuFrame.visiblePages = rCpu.visiblePages;
+            cpuFrame.vsyncEnabled = opts_.render.vsyncEnabled;
+            if (cpuProfiler_) cpuProfiler_->push(cpuFrame, fps_);
+            if (gpuProfiler_) gpuProfiler_->push(gpuT, fps_);
+            if (gorgeProfile.is_open()) {
+                gorgeProfile << profileFrame++ << ',' << wallFrameMs << ',' << cpuWorkMs << ',' << gpuT.totalMs << ','
+                             << rCpu.fenceWaitMs << ',' << rCpu.presentMs << ',' << physicsMs << ','
+                             << terrainStageMs << ',' << lastEcologyStreamMs_ << ',' << lastWildlifeMs_ << ','
+                             << lastBirdsMs_ << ',' << rCpu.objectUploadMs << ',' << rCpu.dx12RecordMs << ','
+                             << uiStageMs << ',' << otherCpuMs << ',' << wildlifeStats_.activeWolves << ','
+                             << birdStats_.activeBirds << ',' << objects_.size() << ',' << rCpu.visiblePages << '\n';
+                if (profileFrame >= 150) return 0;
+            }
             if (profile.is_open()) {
                 const auto& windows = world_->clipmapWindows();
                 const auto point = invokers_[selected_];
@@ -912,10 +975,12 @@ private:
         selectedEcology_ = 0;
         ecology_.reset();
         wildlife_.reset();
+        birds_.reset();
         renderer_->setEcology(nullptr);
         if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects) {
             ecology_ = std::make_unique<EcologyStream>(planet_, opts_.seed);
             wildlife_ = std::make_unique<WildlifeManager>(planet_, opts_.seed);
+            birds_ = std::make_unique<BirdFlockManager>(planet_, opts_.seed);
             renderer_->setSkinnedMeshes(wildlife_->gpuLodMeshes());
         } else {
             renderer_->setSkinnedInstances({}, {});
@@ -1147,6 +1212,7 @@ private:
                 scene.alpineRegion=AlpineAtmosphereRegion{region->up,region->across,region->along,region->phase,
                                                          region->span,region->floor,region->bend};
         }
+        const auto ecoStart = Clock::now();
         if (ecology_) {
             std::optional<Vec> cameraSurface;
             const auto bounds=planet_.elevationRange();
@@ -1165,6 +1231,7 @@ private:
                 }
             }
         }
+        lastEcologyStreamMs_ = milliseconds(ecoStart);
         // World workers only read terrainPages_/chunks. Residency changes the
         // renderer and this separate set, so camera teleport works even while
         // the next CPU generation is still building.
@@ -1405,6 +1472,8 @@ private:
 
     void buildObjects(double wildlifeDt = 0.0) {
         objects_.clear();
+        lastWildlifeMs_ = 0.0;
+        lastBirdsMs_ = 0.0;
         if (surface_ || freeView_) {
             const Vec focus = freeView_ ? flight_.position() : invokers_[selected_];
             for (const auto& body : shapes_) {
@@ -1417,19 +1486,29 @@ private:
                 else appendRound(objects_, shape, pose.position, body.material);
                 for (auto i = first; i < objects_.size(); ++i) objects_[i].motionId = body.index + 1;
             }
+            std::vector<Vec> spawnSources = invokers_;
+            if (freeView_) spawnSources.push_back(flight_.position());
             if (wildlife_) {
-                std::vector<Vec> spawnSources = invokers_;
-                if (freeView_) spawnSources.push_back(flight_.position());
+                const auto wStart = Clock::now();
                 // GPU Hardware Skinning: CPU computes only compact bone palettes (<0.15ms), GPU skins in VS!
                 wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, paused_ ? 0.0 : wildlifeDt,
                                                       skinnedInstances_, skinnedBones_);
                 renderer_->setSkinnedInstances(skinnedInstances_, skinnedBones_);
+                lastWildlifeMs_ = milliseconds(wStart);
             } else {
                 wildlifeStats_ = {};
                 renderer_->setSkinnedInstances({}, {});
             }
+            if (birds_) {
+                const auto bStart = Clock::now();
+                birdStats_ = birds_->update(spawnSources, paused_ ? 0.0 : wildlifeDt, objects_);
+                lastBirdsMs_ = milliseconds(bStart);
+            } else {
+                birdStats_ = {};
+            }
         } else {
             wildlifeStats_ = {};
+            birdStats_ = {};
             renderer_->setSkinnedInstances({}, {});
         }
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
@@ -3953,6 +4032,10 @@ private:
         } else if (command == UseClipmap) {
             opts_.clipmap = !opts_.clipmap;
             world_->setClipmapEnabled(opts_.clipmap);
+        } else if (command == CpuStats) {
+            if (cpuProfiler_) cpuProfiler_->toggle();
+        } else if (command == GpuStats) {
+            if (gpuProfiler_) gpuProfiler_->toggle();
         } else if (command == Density) {
             const auto selected = SendMessageW(combo(Density), CB_GETCURSEL, 0, 0);
             if (selected >= 0 && selected < LRESULT(voxelDensities.size())) {
@@ -3975,6 +4058,7 @@ private:
                     Planet next(opts_.seed, preset);
                     // The old streamer holds a reference to this planet. Join
                     // its work before installing the new procedural field.
+                    birds_.reset();
                     wildlife_.reset();
                     ecology_.reset();
                     world_.reset();
@@ -4304,6 +4388,7 @@ private:
         else if (code == 'G' && (GetKeyState(VK_CONTROL)&0x8000)) {
             if (GetKeyState(VK_SHIFT) & 0x8000) {
                 if (gpuProfiler_) gpuProfiler_->toggle();
+                repaintButtons();
             } else {
                 opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
                 updateFooter();
@@ -4321,7 +4406,14 @@ private:
                                                 hdrParameters.front().minimum, hdrParameters.front().maximum);
             updateFooter();
         }
-        else if (code == 'C') action(FreeView);
+        else if (code == 'C') {
+            if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+                if (cpuProfiler_) cpuProfiler_->toggle();
+                repaintButtons();
+            } else if (!(GetKeyState(VK_CONTROL) & 0x8000)) {
+                action(FreeView);
+            }
+        }
         else if (code == 'U') action(SurfaceFree);
         else if (code == 'B') action(Drop);
         else if (code == 'R') action(Reset);
@@ -4523,7 +4615,8 @@ private:
         std::wostringstream fpsInfo;
         if (fps_ > 0) fpsInfo << std::fixed << std::setprecision(0) << fps_ << L" FPS";
         else fpsInfo << L"-- FPS";
-        fpsInfo << L" | GPU " << std::fixed << std::setprecision(2) << gpu.totalMs
+        fpsInfo << L" | CPU " << std::fixed << std::setprecision(2) << cpuLastMs_
+                << L" ms | GPU " << gpu.totalMs
                 << L" ms | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off");
         footerFps_ = fpsInfo.str();
 
@@ -4597,6 +4690,11 @@ private:
                 if (wildlifeStats_.dormantWolves) overview << L", " << wildlifeStats_.dormantWolves << L" idle-far";
                 overview << L", anim " << wildlifeStats_.animation.updateMs << L" ms / "
                          << wildlifeStats_.animation.workerThreads << L"T)";
+            }
+            if (birdStats_.activeBirds) {
+                overview << L" | Birds " << birdStats_.activeBirds << L" (" << birdStats_.activeFlocks << L" flocks";
+                if (birdStats_.dormantBirds) overview << L", " << birdStats_.dormantBirds << L" idle-far";
+                overview << L")";
             }
         }
         footerPages_[FooterOverview] = overview.str();
@@ -4689,7 +4787,7 @@ private:
                  << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
-                 << L"\r\nF11 pick path endpoints | F12 clear path | Ctrl+Shift+G: GPU timing chart"
+                 << L"\r\nF11 pick path endpoints | F12 clear path | Ctrl+Shift+C: CPU chart | Ctrl+Shift+G: GPU chart"
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
@@ -4806,6 +4904,8 @@ private:
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
                             (button == SurfaceFree && opts_.render.freeCameraSurfaceMode) ||
+                            (button == CpuStats && cpuProfiler_ && cpuProfiler_->visible()) ||
+                            (button == GpuStats && gpuProfiler_ && gpuProfiler_->visible()) ||
                             (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const HBRUSH fill = CreateSolidBrush(active ? RGB(34, 72, 88) : pressed ? RGB(52, 65, 84) : RGB(31, 42, 58));
@@ -4852,7 +4952,7 @@ private:
                 } else if (command >= Density && command <= TerrainStyle) {
                     if (notification == CBN_SELENDOK || (notification == CBN_SELCHANGE &&
                         !SendMessageW(app->combo(command), CB_GETDROPPEDSTATE, 0, 0))) app->pending_ = command;
-                } else if (command >= Mesh && command <= UseClipmap && notification == BN_CLICKED) app->pending_ = command;
+                } else if (command >= Mesh && command <= GpuStats && notification == BN_CLICKED) app->pending_ = command;
                 return 0;
             }
             case WM_CTLCOLOREDIT:
@@ -4943,6 +5043,8 @@ private:
     std::unique_ptr<EcologyStream> ecology_;
     std::unique_ptr<WildlifeManager> wildlife_;
     WildlifeStats wildlifeStats_{};
+    std::unique_ptr<BirdFlockManager> birds_;
+    BirdFlockStats birdStats_{};
     std::vector<GpuSkinnedInstance> skinnedInstances_;
     std::vector<GpuSkinMatrix> skinnedBones_;
     int standardShadowResolution_{shadowResolutions.front()};
@@ -4964,6 +5066,8 @@ private:
     HBRUSH background_{};
     std::unique_ptr<Dx12Renderer> renderer_;
     std::unique_ptr<GpuProfilerWindow> gpuProfiler_;
+    std::unique_ptr<CpuProfilerWindow> cpuProfiler_;
+    double cpuLastMs_{}, lastWildlifeMs_{}, lastBirdsMs_{}, lastEcologyStreamMs_{};
     std::unique_ptr<World> world_;
     std::vector<Vec> invokers_;
     std::vector<Vec> invokerLodSources_;

@@ -1133,12 +1133,21 @@ WolfAsset makeWolfAsset() {
     return asset;
 }
 
+struct WildlifeManager::MannArena {
+    tbb::task_arena arena;
+    int threads{};
+    explicit MannArena(int n) : arena(n), threads(n) {}
+};
+
 WildlifeManager::WildlifeManager(const Planet& planet, std::uint64_t seed, int animationThreads)
     : planet_(planet),
       baseSeed_(seed),
       rngState_(seed ^ 0x576f6c665061636bull),
       asset_(makeWolfAsset()),
-      animation_(animationThreads) {}
+      animation_(animationThreads),
+      mannArena_(std::make_unique<MannArena>(std::max(4, std::min(8, animationThreads > 4 ? animationThreads : 6)))) {}
+
+WildlifeManager::~WildlifeManager() = default;
 
 void WildlifeManager::reset() {
     wolves_.clear();
@@ -1150,16 +1159,24 @@ void WildlifeManager::reset() {
 
 double WildlifeManager::nextRand() { return randUnit(rngState_); }
 
-bool WildlifeManager::isGrasslandHabitat(Vec dir, double& outElevation) const {
+bool WildlifeManager::isGrasslandBiomeAt(Vec dir, double elevation) const {
     if (planet_.preset() != TerrainPreset::Ecology) return false;
-    const auto surface = planet_.sampleSurface(dir, 1.0, true);
-    outElevation = surface.elevation;
-    if (dot(surface.normal, dir) < 0.76) return false;
-    const auto climate = planet_.climate(dir, surface.elevation);
+    const auto climate = planet_.climate(dir, elevation);
     const Biome biome = climate.biome();
     if (biome != Biome::Grassland && biome != Biome::Forest) return false;
-    const auto bands = vegetationElevationBands(climate, surface.elevation);
+    const auto bands = vegetationElevationBands(climate, elevation);
     return bands.grass > 0.35;
+}
+
+bool WildlifeManager::isGrasslandHabitat(Vec dir, double& outElevation) const {
+    if (planet_.preset() != TerrainPreset::Ecology) return false;
+    // Fast single-sample biome reject before computing 5-sample finite-difference slope normal.
+    const double elev = planet_.elevation(dir);
+    outElevation = elev;
+    if (!isGrasslandBiomeAt(dir, elev)) return false;
+    const auto surface = planet_.sampleSurface(dir, 1.0, true);
+    outElevation = surface.elevation;
+    return dot(surface.normal, dir) >= 0.76;
 }
 
 Vec WildlifeManager::randomGrasslandPoint(Vec origin, double minDist, double maxDist) {
@@ -1171,7 +1188,7 @@ Vec WildlifeManager::randomGrasslandPoint(Vec origin, double minDist, double max
         const double dist = minDist + (maxDist - minDist) * std::sqrt(nextRand());
         const Vec candDir = unit(origin + (east * std::cos(angle) + north * std::sin(angle)) * dist);
         double elev = 0.0;
-        if (isGrasslandHabitat(candDir, elev)) return planet_.surface(candDir);
+        if (isGrasslandHabitat(candDir, elev)) return candDir * (planetRadius + elev);
     }
     return origin;
 }
@@ -1307,7 +1324,7 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
         if (wolves_.size() >= kMaxTotalWolves) break;
         double elev = 0.0;
         if (!isGrasslandHabitat(cand.packDir, elev)) continue;
-        const Vec packCenter = planet_.surface(cand.packDir);
+        const Vec packCenter = cand.packDir * (planetRadius + elev);
 
         double minSrcDist = 1e30;
         for (const Vec& src : invokers) minSrcDist = std::min(minSrcDist, length(packCenter - src));
@@ -1334,9 +1351,12 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
             const double a = (kTau * double(m)) / std::max(1, packSize) + randUnit(tileRng) * 0.6;
             const double r = (m == 0) ? 0.0 : (2.8 + randUnit(tileRng) * 4.5);
             Vec spawnDir = unit(packCenter + (pEast * std::cos(a) + pNorth * std::sin(a)) * r);
-            double memberElev = 0.0;
-            if (!isGrasslandHabitat(spawnDir, memberElev)) spawnDir = cand.packDir;
-            const Vec spawnPos = planet_.surface(spawnDir);
+            double memberElev = elev;
+            if (!isGrasslandHabitat(spawnDir, memberElev)) {
+                spawnDir = cand.packDir;
+                memberElev = elev;
+            }
+            const Vec spawnPos = spawnDir * (planetRadius + memberElev);
             const Vec sUp = unit(spawnPos);
             Vec sEast, sNorth;
             tangentFrame(sUp, sEast, sNorth);
@@ -1668,12 +1688,14 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         const double actualHorizDist = length(moved - up * dot(moved, up));
         const double actualSpeed = (dt > 1e-6) ? (actualHorizDist / dt) : 0.0;
 
-        // Terrain slope alignment + acceleration/braking pitch
-        const Vec frontSurf = planet_.surface(unit(w.position + newFwd * (0.44 * w.scale)));
-        const Vec backSurf  = planet_.surface(unit(w.position - newFwd * (0.44 * w.scale)));
-        const double terrainPitch = std::clamp(std::atan2(dot(frontSurf - backSurf, up), 0.88 * w.scale), -0.42, 0.42);
-        const double inertiaPitch = std::clamp(-forwardAccel * 0.016, -0.12, 0.12);
-        w.bodyPitch += ((terrainPitch + inertiaPitch) - w.bodyPitch) * (1.0 - std::exp(-9.0 * dt));
+        // Terrain slope alignment + acceleration/braking pitch (procedural fallback only; MANN builds its own pose)
+        if (!asset_.usingMann) {
+            const Vec frontSurf = planet_.surface(unit(w.position + newFwd * (0.44 * w.scale)));
+            const Vec backSurf  = planet_.surface(unit(w.position - newFwd * (0.44 * w.scale)));
+            const double terrainPitch = std::clamp(std::atan2(dot(frontSurf - backSurf, up), 0.88 * w.scale), -0.42, 0.42);
+            const double inertiaPitch = std::clamp(-forwardAccel * 0.016, -0.12, 0.12);
+            w.bodyPitch += ((terrainPitch + inertiaPitch) - w.bodyPitch) * (1.0 - std::exp(-9.0 * dt));
+        }
 
         // Update stride-locked phase & Motion Matching desired trajectory feature
         const double estStride = (actualSpeed < 2.7 ? 1.52 : (actualSpeed < 5.2 ? 2.15 : 2.80)) * w.scale;
@@ -1862,64 +1884,98 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
 
     const std::size_t jCount = asset_.skeleton.jointCount();
     if (asset_.usingMann) {
-        // Run SIGGRAPH 2018 Mode-Adaptive Neural Network (8-expert MLP) in a bounded TBB arena
-        // ONLY for awake (non-dormant) wolves so distant hibernating wolves cost zero CPU!
+        // Batched AVX2+FMA SIGGRAPH 2018 Mode-Adaptive Neural Network in a persistent TBB arena:
+        // streams each expert weight matrix ONCE from RAM across all awake wolves simultaneously!
         const auto t0 = std::chrono::steady_clock::now();
         std::size_t awakeCount = 0;
-        for (const auto& w : wolves_) if (!w.dormant) ++awakeCount;
+        batchWolfIdx_.clear();
+        batchCtx_.clear();
+        for (std::size_t i = 0; i < wolves_.size(); ++i) {
+            auto& w = wolves_[i];
+            auto& inst = instances_[i];
+            if (w.dormant) {
+                if (inst.palette.skinMatrices.size() != jCount) {
+                    w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                0.0, 0.0, 0.0, inst.palette);
+                }
+                continue;
+            }
+            ++awakeCount;
+            const std::size_t slot = batchWolfIdx_.size();
+            batchXIn_.resize((slot + 1) * std::size_t(MannNetwork::kXDim));
+            MannAgentState::StepContext ctx{};
+            if (w.mann.beginStep(asset_.mann, clampedDt, w.desiredSpeed, w.desiredTurnCmd,
+                                 w.desiredStyles, &asset_.mannBinding,
+                                 batchXIn_.data() + slot * std::size_t(MannNetwork::kXDim), ctx)) {
+                batchWolfIdx_.push_back(i);
+                batchCtx_.push_back(ctx);
+            }
+        }
 
-        tbb::task_arena arena(4);
-        arena.execute([&] {
-            tbb::parallel_for(tbb::blocked_range<std::size_t>(0, wolves_.size(), 1), [&](const auto& range) {
-                for (std::size_t i = range.begin(); i != range.end(); ++i) {
-                    auto& w = wolves_[i];
-                    auto& inst = instances_[i];
-                    if (w.dormant) {
-                        // Hold frozen pose with zero neural network cost; build once if never initialized.
-                        if (inst.palette.skinMatrices.size() != jCount) {
-                            w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
-                                                        0.0, 0.0, 0.0, inst.palette);
+        const std::size_t batchCount = batchWolfIdx_.size();
+        mannArena_->arena.execute([&] {
+            if (batchCount > 0) {
+                batchYOut_.resize(batchCount * std::size_t(MannNetwork::kYDim));
+                batchGating_.resize(batchCount * std::size_t(MannNetwork::kNumExperts));
+                asset_.mann.predictBatch(batchCount, batchXIn_.data(), batchYOut_.data(), batchGating_.data());
+
+                tbb::parallel_for(tbb::blocked_range<std::size_t>(0, batchCount, 1), [&](const auto& range) {
+                    for (std::size_t b = range.begin(); b != range.end(); ++b) {
+                        const std::size_t i = batchWolfIdx_[b];
+                        auto& w = wolves_[i];
+                        auto& inst = instances_[i];
+                        std::copy_n(batchGating_.data() + b * std::size_t(MannNetwork::kNumExperts),
+                                    std::size_t(MannNetwork::kNumExperts), w.mann.lastGating.data());
+                        w.mann.finishStep(batchYOut_.data() + b * std::size_t(MannNetwork::kYDim), batchCtx_[b]);
+
+                        // Apply exact MANN-predicted root motion onto the planet surface (1 single elevation eval!)
+                        const Vec up = unit(w.position);
+                        const double prevElev = length(w.position) - planetRadius;
+                        Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
+                        Vec right = unit(cross(fwd, up));
+                        const double dyaw = w.mann.lastYawDeltaRad;
+                        if (std::abs(dyaw) > 1e-6) {
+                            fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
+                            right = unit(cross(fwd, up));
                         }
-                        continue;
-                    }
-                    w.mann.step(asset_.mann, clampedDt, w.desiredSpeed, w.desiredTurnCmd, w.desiredStyles,
-                                &asset_.mannBinding);
-
-                    // Apply exact MANN-predicted root motion onto the planet surface (zero foot sliding!)
-                    const Vec up = unit(w.position);
-                    Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
-                    Vec right = unit(cross(fwd, up));
-                    const double dyaw = w.mann.lastYawDeltaRad;
-                    if (std::abs(dyaw) > 1e-6) {
-                        fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
-                        right = unit(cross(fwd, up));
-                    }
-                    const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
-                    if (length(disp) > 1e-6) {
-                        const Vec nextPos = planet_.surface(unit(w.position + disp));
-                        double elev = 0.0;
-                        if (isGrasslandHabitat(unit(nextPos), elev)) {
-                            w.position = nextPos;
+                        const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
+                        const double stepLen = length(disp);
+                        if (stepLen > 1e-6) {
+                            const Vec nextDir = unit(w.position + disp);
+                            const double nextElev = planet_.elevation(nextDir);
+                            const double slopeTan = std::abs(nextElev - prevElev) / std::max(stepLen, 0.02);
+                            if (slopeTan < 0.85 && isGrasslandBiomeAt(nextDir, nextElev)) {
+                                w.position = nextDir * (planetRadius + nextElev);
+                            }
                         }
+                        w.up = unit(w.position);
+                        w.forward = unit(fwd - w.up * dot(fwd, w.up), fwd);
+                        const Vec finalRight = unit(cross(w.forward, w.up));
+
+                        inst.worldOrigin = w.position;
+                        inst.worldRight = finalRight;
+                        inst.worldForward = w.forward;
+                        inst.worldUp = w.up;
+                        inst.worldScale = w.scale;
+
+                        w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                    w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
                     }
-                    w.up = unit(w.position);
-                    w.forward = unit(fwd - w.up * dot(fwd, w.up), fwd);
-                    const Vec finalRight = unit(cross(w.forward, w.up));
-
-                    inst.worldOrigin = w.position;
-                    inst.worldRight = finalRight;
-                    inst.worldForward = w.forward;
-                    inst.worldUp = w.up;
-                    inst.worldScale = w.scale;
-
+                });
+            }
+            // Ensure any awake wolf that didn't step this tick still has a valid palette (e.g. dt==0 or >60Hz)
+            for (std::size_t i = 0; i < wolves_.size(); ++i) {
+                auto& w = wolves_[i];
+                auto& inst = instances_[i];
+                if (!w.dormant && inst.palette.skinMatrices.size() != jCount) {
                     w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
                                                 w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
                 }
-            });
+            }
         });
         stats.animation.activeInstances = awakeCount;
         stats.animation.totalJoints = awakeCount * jCount;
-        stats.animation.workerThreads = 4;
+        stats.animation.workerThreads = mannArena_->threads;
         stats.animation.updateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     } else {
         // CPU evaluates ONLY the compact bone matrices in parallel (< 0.15 ms total, ZERO CPU vertex skinning!).

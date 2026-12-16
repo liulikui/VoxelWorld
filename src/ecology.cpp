@@ -154,7 +154,7 @@ MeadowCommunity meadowCommunity(Vec referenceSurface,std::uint32_t seed) {
     const Vec p=meadowCommunityCoordinates(referenceSurface);
     const Vec n=communityNoise(p,seed)*.82+communityNoise(p*2,seed^0x67a91df3u)*.18;
     const double fox=smooth(.43,.72,n.x);
-    return {fox,smooth(.54,.83,n.y)*(1-.91*fox),smooth(.59,.86,n.z)*(1-.84*fox)};
+    return {fox,smooth(.54,.83,n.y)*(1-.91*fox),smooth(.44,.74,n.z)*(1-.82*fox)};
 }
 
 double foxtailHabitat(double moisture) {
@@ -271,8 +271,8 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                     size*=1-.18*fox;
                 } else {
                     const double foxtail=(.009+.84*community.foxtail)*foxtailHabitat(wet);
-                    const double flower=.28*community.flower*smooth(.34,.44,wet);
-                    const double plume=.24*community.plume*smooth(.33,.49,wet);
+                    const double flower=.24*community.flower*smooth(.34,.44,wet);
+                    const double plume=(.18+.78*community.plume)*smooth(.26,.39,wet);
                     const double pick=rand01(hash^29305);
                     if (pick<foxtail) {
                         kind=PlantKind::Foxtail;
@@ -281,8 +281,8 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                         kind=wet>.59?PlantKind::Iris:climate.temperature<12?PlantKind::Lupine:PlantKind::Goldenrod;
                         size=.59+.45*r;
                     } else if (pick<foxtail+flower+plume) {
-                        kind=wet>.64?PlantKind::Rush:PlantKind::Silvergrass;
-                        size=.64+.32*r;
+                        kind=wet>.68?PlantKind::Rush:PlantKind::Silvergrass;
+                        size=(.82+.44*r)*(.90+.22*community.plume);
                     } else if (r<.09*community.flower) {
                         kind=PlantKind::Clover;
                     } else if (r>.97 && wet<.37) {

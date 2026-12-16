@@ -37,7 +37,7 @@ float3 meadowCommunities(float3 relative,float3 radial,float footprint) {
     [branch] if (fine>0)
         n+=.18*fine*(meadowCommunityNoise(meadowCommunityCell*2,p*2,meadowSeed^0x67a91df3u)-.5);
     const float fox=smoothstep(.43,.72,n.x);
-    const float3 communities=float3(fox,smoothstep(.54,.83,n.y)*(1-.91*fox),smoothstep(.59,.86,n.z)*(1-.84*fox));
+    const float3 communities=float3(fox,smoothstep(.54,.83,n.y)*(1-.91*fox),smoothstep(.44,.74,n.z)*(1-.82*fox));
     return lerp(communities,float3(.27,.14,.09),smoothstep(24,84,footprint));
 }
 

@@ -514,35 +514,63 @@ struct Dx12Renderer::Impl {
     }
 
     void uploadPreviousObjects(const std::vector<Vertex>& vertices, const Camera& camera) {
-        std::unordered_map<std::uint64_t, std::vector<Vec>> next;
-        for (const auto& vertex : vertices) next[vertex.motionId].push_back(vertex.position);
-        std::unordered_map<std::uint64_t, std::size_t> indices;
-        std::vector<std::array<float, 4>> positions;
-        positions.reserve(std::max<std::size_t>(1, vertices.size()));
-        for (const auto& vertex : vertices) {
-            const auto index = indices[vertex.motionId]++;
-            const auto previous = previousObjects.find(vertex.motionId);
-            const bool valid = previousCamera && previous != previousObjects.end() &&
-                               previous->second.size() == next.at(vertex.motionId).size();
-            const Vec p = valid ? previous->second[index] - previousCamera->eye : vertex.position - camera.eye;
-            positions.push_back({float(p.x), float(p.y), float(p.z), valid ? 1.0f : 0.0f});
+        // Zero-allocation O(N) contiguous-run motion lookup (1 hash lookup per object instead of 4 per vertex).
+        nextMotionRanges.clear();
+        nextMotionPositions.resize(vertices.size());
+        scratchMotionOut.resize(std::max<std::size_t>(1, vertices.size()));
+
+        const bool havePrevCam = previousCamera.has_value();
+        const Vec prevEye = havePrevCam ? previousCamera->eye : Vec{};
+        const Vec curEye = camera.eye;
+
+        std::size_t i = 0;
+        const std::size_t n = vertices.size();
+        while (i < n) {
+            const std::uint64_t mid = vertices[i].motionId;
+            std::size_t runEnd = i + 1;
+            while (runEnd < n && vertices[runEnd].motionId == mid) ++runEnd;
+            const std::size_t runLen = runEnd - i;
+
+            for (std::size_t k = 0; k < runLen; ++k) {
+                nextMotionPositions[i + k] = vertices[i + k].position;
+            }
+            nextMotionRanges[mid] = {i, runLen};
+
+            const auto prevIt = havePrevCam ? prevMotionRanges.find(mid) : prevMotionRanges.end();
+            const bool valid = havePrevCam && prevIt != prevMotionRanges.end() && prevIt->second.second == runLen;
+            if (valid) {
+                const std::size_t prevBase = prevIt->second.first;
+                for (std::size_t k = 0; k < runLen; ++k) {
+                    const Vec p = prevMotionPositions[prevBase + k] - prevEye;
+                    scratchMotionOut[i + k] = {float(p.x), float(p.y), float(p.z), 1.0f};
+                }
+            } else {
+                for (std::size_t k = 0; k < runLen; ++k) {
+                    const Vec p = vertices[i + k].position - curEye;
+                    scratchMotionOut[i + k] = {float(p.x), float(p.y), float(p.z), 0.0f};
+                }
+            }
+            i = runEnd;
         }
-        if (positions.empty()) positions.push_back({});
-        const auto size = UINT64(positions.size() * sizeof(positions.front()));
+        if (n == 0) scratchMotionOut[0] = {};
+
+        const auto size = UINT64(scratchMotionOut.size() * sizeof(scratchMotionOut.front()));
         if (previousObjectUpload.capacity < size) {
-            const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD); const auto desc = buffer(size);
+            const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD);
+            const auto desc = buffer(std::max(size, previousObjectUpload.capacity + previousObjectUpload.capacity / 2));
             require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(previousObjectUpload.resource.ReleaseAndGetAddressOf())), "Create object motion upload");
-            previousObjectUpload.capacity = size;
+            previousObjectUpload.capacity = desc.Width;
         }
         void* pointer = nullptr; const D3D12_RANGE noReads{0, 0};
         require(previousObjectUpload.resource->Map(0, &noReads, &pointer), "Map object motion upload");
-        std::memcpy(pointer, positions.data(), SIZE_T(size)); previousObjectUpload.resource->Unmap(0, nullptr);
+        std::memcpy(pointer, scratchMotionOut.data(), SIZE_T(size)); previousObjectUpload.resource->Unmap(0, nullptr);
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER; view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Buffer.NumElements = UINT(positions.size()); view.Buffer.StructureByteStride = sizeof(positions.front());
+        view.Buffer.NumElements = UINT(scratchMotionOut.size()); view.Buffer.StructureByteStride = sizeof(scratchMotionOut.front());
         device->CreateShaderResourceView(previousObjectUpload.resource.Get(), &view, shaderView(17));
-        previousObjects = std::move(next);
+        prevMotionRanges.swap(nextMotionRanges);
+        prevMotionPositions.swap(nextMotionPositions);
     }
 
     void createCloudTextureView(ID3D12Resource* resource,UINT levels,bool cube,UINT slot) {
@@ -1678,7 +1706,10 @@ struct Dx12Renderer::Impl {
     void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline) {
         // One submitted frame may overlap the next CPU simulation. Finish it
         // before reusing the allocator, upload buffers, descriptors or queries.
+        const auto completeStart = Clock::now();
         completeFrame();
+        const double completeMs = milliseconds(completeStart);
+        const auto afterCompleteStart = Clock::now();
         const double fadeProgress=retiringTerrain.empty()?1:milliseconds(terrainFadeStart)/terrainTransitionMs;
         if (fadeProgress>=1) retiringTerrain.clear();
         const unsigned weight=retiringTerrain.empty()?0:unsigned(std::clamp(fadeProgress*65535,1.0,65534.0));
@@ -1719,9 +1750,11 @@ struct Dx12Renderer::Impl {
         const bool cloudAccumulation = settings.taaEnabled && settings.cloudsEnabled && settings.cloudTemporalEnabled;
         const UINT historyWrite = temporalFrame & 1u, historyRead = 1 - historyWrite;
         historyViews(historyRead, historyWrite, settings.taaEnabled, cloudAccumulation);
+        const auto uploadObjStart = Clock::now();
         uploadPreviousObjects(vertices, camera);
         upload(objects, vertices);
         flushSkinnedInstances();
+        const double uploadObjMs = milliseconds(uploadObjStart);
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
         frame.debugLighting[0]=float(settings.renderDebug);
@@ -1793,7 +1826,7 @@ struct Dx12Renderer::Impl {
             camera.nearPlane, camera.farPlane, double(width) / height, sun, settings);
         const bool shadowEnabled = settings.shadowsEnabled && csm.enabled;
         const bool forceAllCascades = !capture.empty() || inspectPipeline || !shadowEnabled ||
-            weight != 0 || terrainCopiesPending || objects.count > 0;
+            weight != 0 || terrainCopiesPending;
         if (forceAllCascades && !shadowEnabled) {
             for (auto& entry : shadowCache) entry.valid = false;
         }
@@ -2000,7 +2033,7 @@ struct Dx12Renderer::Impl {
         for (const auto& [key,page] : terrainPages) collectPage(page);
         for (const auto& [key,page] : modelPages) collectPage(page);
         for (const auto& page : retiringTerrain) collectPage(page);
-        auto geometry = [&](const std::vector<const TerrainPage*>& pages) {
+        auto geometry = [&](const std::vector<const TerrainPage*>& pages, bool drawDynamicObjects = true) {
             UINT primitiveBase=0;
             const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
                 if (!count) return;
@@ -2017,8 +2050,10 @@ struct Dx12Renderer::Impl {
                 drawBatch(page->view,page->staging.count);
             } else for (const auto* page : pages) drawBatch(page->view,page->staging.count);
             list->SetGraphicsRoot32BitConstant(1,0,4);
-            list->SetGraphicsRoot32BitConstant(1, 1, 1);
-            drawBatch(objects.view, objects.count);
+            if (drawDynamicObjects) {
+                list->SetGraphicsRoot32BitConstant(1, 1, 1);
+                drawBatch(objects.view, objects.count);
+            }
         };
         // Four conventional-depth CSM layers; scene depth remains reverse Z.
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,8);
@@ -2035,7 +2070,7 @@ struct Dx12Renderer::Impl {
                 list->SetGraphicsRoot32BitConstant(1, i, 0);
                 if (frame.shadow[0] > 0) {
                     list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
-                    geometry(casters[i]);
+                    geometry(casters[i], i < 2 || !capture.empty() || inspectPipeline);
                     if (i < 3) drawSkinned(true, false);
                     if (drawPlants && i < 2) drawEcology(true, false, i);
                 }
@@ -2202,10 +2237,19 @@ struct Dx12Renderer::Impl {
         if (computeQueueUsed) require(queue->Wait(computeFence.Get(), computeFenceValue), "Direct queue wait on compute queue");
         else if (copyQueueUsed) require(queue->Wait(copyFence.Get(), copyFenceValue), "Direct queue wait on copy queue");
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
+        const double recordTotalMs = milliseconds(afterCompleteStart);
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
         const auto presentStart = Clock::now();
         const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
-        pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, copiedSkinned, settings.vsyncEnabled, presentFlags != 0,
+        const double presentMs = milliseconds(presentStart);
+        lastCpuTiming = RendererCpuTiming{
+            completeMs,
+            uploadObjMs,
+            std::max(0.0, recordTotalMs - uploadObjMs),
+            presentMs,
+            visible.size()
+        };
+        pendingFrame = PendingFrame{presentMs, copiedTerrain, copiedSkinned, settings.vsyncEnabled, presentFlags != 0,
                                     settings.materialAtlas != MaterialAtlas::Off,
                                     cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,
                                     copyQueueUsed, computeQueueUsed, stormCacheUpdates};
@@ -2466,7 +2510,10 @@ struct Dx12Renderer::Impl {
     std::optional<Camera> previousCamera;
     std::array<float, 2> previousJitter{}, previousProjection{};
     Upload previousObjectUpload;
-    std::unordered_map<std::uint64_t, std::vector<Vec>> previousObjects;
+    std::unordered_map<std::uint64_t, std::pair<std::size_t, std::size_t>> prevMotionRanges, nextMotionRanges;
+    std::vector<Vec> prevMotionPositions, nextMotionPositions;
+    std::vector<std::array<float, 4>> scratchMotionOut;
+    RendererCpuTiming lastCpuTiming{};
 };
 
 Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug, Mode mode)
@@ -2616,6 +2663,7 @@ std::optional<CloudWeatherInfo> Dx12Renderer::cloudWeatherInfo(TerrainPreset ter
     return info;
 }
 MaterialGpuTiming Dx12Renderer::materialGpuTiming() const { return impl_->lastMaterialTiming; }
+RendererCpuTiming Dx12Renderer::cpuTiming() const { return impl_->lastCpuTiming; }
 GpuMemoryInfo Dx12Renderer::gpuMemoryInfo() const {
     return impl_->ownerMemoryInfo();
 }

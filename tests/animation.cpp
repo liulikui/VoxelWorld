@@ -1,6 +1,7 @@
 #include "voxel_animation.hpp"
 #include "voxel_glb.hpp"
 #include "voxel_wildlife.hpp"
+#include "voxel_birds.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,10 +17,96 @@ namespace {
 void check(bool condition, const char* error) {
     if (!condition) throw std::runtime_error(error);
 }
+
+void runBirdFlockTests() {
+    Planet ecologyPlanet(42, TerrainPreset::Ecology);
+    const Vec grassDir = ecologyPlanet.ecologySite(Biome::Grassland);
+    const Vec grassSite = ecologyPlanet.surface(grassDir);
+    const Vec forestDir = ecologyPlanet.ecologySite(Biome::Forest);
+    const Vec forestSite = ecologyPlanet.surface(forestDir);
+    const Vec desertDir = ecologyPlanet.ecologySite(Biome::Desert);
+    const Vec desertSite = ecologyPlanet.surface(desertDir);
+    const auto& alpineR = ecologyPlanet.alpineRegion();
+    const Vec gorgeDir = alpineR.direction(alpineR.canyonCenter(-7900.0) + 180.0, -7900.0);
+    const Vec gorgeSite = ecologyPlanet.surface(gorgeDir);
+
+    BirdFlockManager birds(ecologyPlanet, 42);
+    std::vector<Vertex> verts0, verts1;
+    BirdFlockStats st0{};
+    for (int f = 0; f < 5; ++f) {
+        verts0.clear();
+        st0 = birds.update({grassSite}, 1.0 / 60.0, verts0);
+    }
+    check(st0.activeFlocks >= 1 && st0.activeBirds >= 10 && st0.dormantBirds == 0,
+          "bird flocks spawn over Grassland");
+    check(!verts0.empty() && verts0.size() % 3 == 0, "bird meshes emit valid triangle list");
+    for (const auto& v : verts0) {
+        check(std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z) &&
+              std::isfinite(v.normal.x) && std::isfinite(v.normal.y) && std::isfinite(v.normal.z),
+              "bird vertex positions and normals are finite");
+        check((v.motionId >> 62) == 2ull, "bird vertices carry dedicated bird motionId namespace");
+    }
+
+    // Advance 30 frames and verify birds actively fly & flap
+    BirdFlockStats st1{};
+    for (int f = 0; f < 30; ++f) {
+        verts1.clear();
+        st1 = birds.update({grassSite}, 1.0 / 60.0, verts1);
+    }
+    check(st1.activeBirds == st0.activeBirds && verts1.size() == verts0.size(),
+          "bird flock count stays stable while orbiting");
+    double maxDelta = 0.0;
+    for (std::size_t i = 0; i < verts0.size(); ++i) {
+        maxDelta = std::max(maxDelta, length(verts1[i].position - verts0[i].position));
+    }
+    check(maxDelta > 0.5, "birds visibly fly and animate over 0.5 s");
+
+    // Observer retreats into dormancy band (400 m above ground: > 340 m sleep, < 480 m despawn)
+    const Vec hover400 = grassSite + unit(grassSite) * 400.0;
+    std::vector<Vertex> frozenA, frozenB;
+    BirdFlockStats stSleepA = birds.update({hover400}, 1.0 / 60.0, frozenA);
+    check(stSleepA.activeBirds == st0.activeBirds && stSleepA.dormantBirds == stSleepA.activeBirds,
+          "birds beyond 340 m automatically enter dormant state");
+    BirdFlockStats stSleepB{};
+    for (int f = 0; f < 30; ++f) {
+        frozenB.clear();
+        stSleepB = birds.update({hover400}, 1.0 / 60.0, frozenB);
+    }
+    check(stSleepB.dormantBirds == st0.activeBirds && frozenA.size() == frozenB.size(),
+          "dormant birds stay resident within despawn range");
+    for (std::size_t i = 0; i < frozenA.size(); ++i) {
+        check(length(frozenB[i].position - frozenA[i].position) == 0.0,
+              "dormant bird vertices remain completely frozen");
+    }
+
+    // Observer moves to Desert (> 480 m away & non-bird habitat): all flocks despawn
+    std::vector<Vertex> desertVerts;
+    BirdFlockStats stDesert{};
+    for (int f = 0; f < 50; ++f) {
+        desertVerts.clear();
+        stDesert = birds.update({desertSite}, 1.0 / 60.0, desertVerts);
+    }
+    check(stDesert.activeBirds == 0 && stDesert.activeFlocks == 0 && desertVerts.empty(),
+          "birds despawn beyond 480 m and do not spawn in Desert");
+
+    // Verify Biome::Forest (Ctrl+2) and Alpine Gorge (Ctrl+6) also spawn soaring flocks
+    BirdFlockManager forestBirds(ecologyPlanet, 42);
+    std::vector<Vertex> tmpVerts;
+    const BirdFlockStats stForest = forestBirds.update({forestSite}, 1.0 / 60.0, tmpVerts);
+    BirdFlockManager gorgeBirds(ecologyPlanet, 42);
+    tmpVerts.clear();
+    const BirdFlockStats stGorge = gorgeBirds.update({gorgeSite}, 1.0 / 60.0, tmpVerts);
+    check(stForest.activeFlocks >= 1 && stForest.activeBirds >= 10, "bird flocks spawn in Biome::Forest");
+    check(stGorge.activeFlocks >= 1 && stGorge.activeBirds >= 10, "bird flocks spawn in Ctrl+6 alpine gorge");
+    std::cout << "BirdFlockManager verified: Grassland=" << st0.activeBirds << " (" << st0.activeFlocks
+              << " flocks), Forest=" << stForest.activeBirds << " (" << stForest.activeFlocks
+              << " flocks), Gorge=" << stGorge.activeBirds << " (" << stGorge.activeFlocks << " flocks).\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
+        runBirdFlockTests();
         // 1. Verify anatomical wildlife skeleton (SIGGRAPH 2018 MANN 66-joint Wolf, Blender Lion, or built-in wolf).
         const WolfAsset wolf = makeWolfAsset();
         check(wolf.skeleton.finalized() && wolf.skeleton.jointCount() >= 24, "wildlife skeleton has >= 24 finalized joints");

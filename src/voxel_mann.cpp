@@ -1,11 +1,19 @@
 #include "voxel_mann.hpp"
 
+#include <tbb/parallel_for.h>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <unordered_map>
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <immintrin.h>
+#include <intrin.h>
+#define VOXEL_MANN_X86_SIMD 1
+#endif
 
 namespace voxel {
 namespace {
@@ -35,12 +43,177 @@ constexpr std::array<const char*, MannNetwork::kNumJoints> kMannBoneNames{{
 
 inline float elu(float x) { return x > 0.0f ? x : (std::exp(x) - 1.0f); }
 
-void matVecAccum(const float* mat, const float* bias, const float* x, float* out, int rows, int cols, float scale) {
+#ifdef VOXEL_MANN_X86_SIMD
+bool detectAvx2Fma() {
+    int info[4]{};
+    __cpuid(info, 0);
+    if (info[0] < 7) return false;
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx = (info[2] & (1 << 28)) != 0;
+    const bool fma = (info[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma) return false;
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ull) != 0x6ull) return false;
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0; // AVX2
+}
+
+inline bool hasAvx2Fma() {
+    static const bool supported = detectAvx2Fma();
+    return supported;
+}
+
+__declspec(noinline) float hsum256(__m256 v) {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(lo, hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 1));
+    return _mm_cvtss_f32(sum);
+}
+
+__declspec(noinline) void matVecAccumAvx2(const float* mat, const float* bias, const float* x,
+                                          float* out, int rows, int cols, float scale) {
+    const int cols32 = cols & ~31;
+    const int cols8 = cols & ~7;
+    for (int r = 0; r < rows; ++r) {
+        const float* row = mat + std::size_t(r) * std::size_t(cols);
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int c = 0;
+        for (; c < cols32; c += 32) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c),      _mm256_loadu_ps(x + c),      a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c + 8),  _mm256_loadu_ps(x + c + 8),  a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c + 16), _mm256_loadu_ps(x + c + 16), a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c + 24), _mm256_loadu_ps(x + c + 24), a3);
+        }
+        a0 = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        for (; c < cols8; c += 8) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c), _mm256_loadu_ps(x + c), a0);
+        }
+        float sum = bias[r] + hsum256(a0);
+        for (; c < cols; ++c) sum += row[c] * x[c];
+        out[r] += sum * scale;
+    }
+}
+
+// Multi-agent L1-cached row broadcast kernel: reads each matrix row ONCE and dots against
+// 4 active agents simultaneously in YMM registers, cutting RAM traffic by N×.
+__declspec(noinline) void matVecBatchAccumAvx2(const float* mat, const float* bias,
+                                               const float* const* xPtrs, float* const* outPtrs,
+                                               const float* scales, std::size_t activeCount,
+                                               int rowBegin, int rowEnd, int cols) {
+    const int cols8 = cols & ~7;
+    const int cols16 = cols & ~15;
+    for (int r = rowBegin; r < rowEnd; ++r) {
+        const float* row = mat + std::size_t(r) * std::size_t(cols);
+        const float b = bias[r];
+        std::size_t a = 0;
+        for (; a + 4 <= activeCount; a += 4) {
+            const float* x0 = xPtrs[a + 0];
+            const float* x1 = xPtrs[a + 1];
+            const float* x2 = xPtrs[a + 2];
+            const float* x3 = xPtrs[a + 3];
+            __m256 s0 = _mm256_setzero_ps();
+            __m256 s1 = _mm256_setzero_ps();
+            __m256 s2 = _mm256_setzero_ps();
+            __m256 s3 = _mm256_setzero_ps();
+            int c = 0;
+            for (; c < cols16; c += 16) {
+                const __m256 w0 = _mm256_loadu_ps(row + c);
+                s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + c), s0);
+                s1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + c), s1);
+                s2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + c), s2);
+                s3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + c), s3);
+                const __m256 w1 = _mm256_loadu_ps(row + c + 8);
+                s0 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x0 + c + 8), s0);
+                s1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x1 + c + 8), s1);
+                s2 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x2 + c + 8), s2);
+                s3 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x3 + c + 8), s3);
+            }
+            for (; c < cols8; c += 8) {
+                const __m256 w0 = _mm256_loadu_ps(row + c);
+                s0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x0 + c), s0);
+                s1 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x1 + c), s1);
+                s2 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x2 + c), s2);
+                s3 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x3 + c), s3);
+            }
+            float r0 = b + hsum256(s0);
+            float r1 = b + hsum256(s1);
+            float r2 = b + hsum256(s2);
+            float r3 = b + hsum256(s3);
+            for (; c < cols; ++c) {
+                const float w = row[c];
+                r0 += w * x0[c];
+                r1 += w * x1[c];
+                r2 += w * x2[c];
+                r3 += w * x3[c];
+            }
+            outPtrs[a + 0][r] += r0 * scales[a + 0];
+            outPtrs[a + 1][r] += r1 * scales[a + 1];
+            outPtrs[a + 2][r] += r2 * scales[a + 2];
+            outPtrs[a + 3][r] += r3 * scales[a + 3];
+        }
+        for (; a < activeCount; ++a) {
+            const float* xa = xPtrs[a];
+            __m256 s0 = _mm256_setzero_ps();
+            __m256 s1 = _mm256_setzero_ps();
+            int c = 0;
+            for (; c < cols16; c += 16) {
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c),     _mm256_loadu_ps(xa + c),     s0);
+                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c + 8), _mm256_loadu_ps(xa + c + 8), s1);
+            }
+            s0 = _mm256_add_ps(s0, s1);
+            for (; c < cols8; c += 8) {
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + c), _mm256_loadu_ps(xa + c), s0);
+            }
+            float ra = b + hsum256(s0);
+            for (; c < cols; ++c) ra += row[c] * xa[c];
+            outPtrs[a][r] += ra * scales[a];
+        }
+    }
+}
+#endif
+
+void matVecAccumScalar(const float* mat, const float* bias, const float* x, float* out, int rows, int cols, float scale) {
     for (int r = 0; r < rows; ++r) {
         const float* row = mat + std::size_t(r) * std::size_t(cols);
         float sum = bias[r];
         for (int c = 0; c < cols; ++c) sum += row[c] * x[c];
         out[r] += sum * scale;
+    }
+}
+
+void matVecAccum(const float* mat, const float* bias, const float* x, float* out, int rows, int cols, float scale) {
+#ifdef VOXEL_MANN_X86_SIMD
+    if (cols >= 32 && hasAvx2Fma()) {
+        matVecAccumAvx2(mat, bias, x, out, rows, cols, scale);
+        return;
+    }
+#endif
+    matVecAccumScalar(mat, bias, x, out, rows, cols, scale);
+}
+
+void matVecBatchAccum(const float* mat, const float* bias, const float* const* xPtrs, float* const* outPtrs,
+                      const float* scales, std::size_t activeCount, int rowBegin, int rowEnd, int cols) {
+#ifdef VOXEL_MANN_X86_SIMD
+    if (cols >= 32 && hasAvx2Fma()) {
+        matVecBatchAccumAvx2(mat, bias, xPtrs, outPtrs, scales, activeCount, rowBegin, rowEnd, cols);
+        return;
+    }
+#endif
+    for (int r = rowBegin; r < rowEnd; ++r) {
+        const float* row = mat + std::size_t(r) * std::size_t(cols);
+        const float b = bias[r];
+        for (std::size_t a = 0; a < activeCount; ++a) {
+            const float* xa = xPtrs[a];
+            float sum = b;
+            for (int c = 0; c < cols; ++c) sum += row[c] * xa[c];
+            outPtrs[a][r] += sum * scales[a];
+        }
     }
 }
 
@@ -194,6 +367,11 @@ bool MannNetwork::load(const std::string& binPath, std::string* outError) {
         }
     }
 
+    xInvStd_.resize(kXDim);
+    for (int i = 0; i < kXDim; ++i) {
+        const float sd = xStd_[std::size_t(i)];
+        xInvStd_[std::size_t(i)] = (std::abs(sd) > 1e-6f) ? (1.0f / sd) : 0.0f;
+    }
     loaded_ = true;
     return true;
 }
@@ -204,8 +382,7 @@ void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights
     // 1. Normalize input X
     float xn[kXDim];
     for (int i = 0; i < kXDim; ++i) {
-        const float sd = xStd_[std::size_t(i)];
-        xn[i] = (std::abs(sd) > 1e-6f) ? ((xIn[i] - xMean_[std::size_t(i)]) / sd) : 0.0f;
+        xn[i] = (xIn[i] - xMean_[std::size_t(i)]) * xInvStd_[std::size_t(i)];
     }
 
     // 2. Gating Network: 19 -> 32 (ELU) -> 32 (ELU) -> 8 (SoftMax)
@@ -258,6 +435,92 @@ void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights
     // 4. Renormalize output Y
     for (int i = 0; i < kYDim; ++i) {
         yOut[i] = yn[i] * yStd_[std::size_t(i)] + yMean_[std::size_t(i)];
+    }
+}
+
+void MannNetwork::predictBatch(std::size_t count, const float* xInBatch, float* yOutBatch,
+                               float* outGatingBatch) const {
+    if (!loaded_ || count == 0) return;
+    if (count == 1) {
+        predict(xInBatch, yOutBatch, outGatingBatch);
+        return;
+    }
+
+    std::vector<float> xnBuf(count * std::size_t(kXDim));
+    std::vector<float> h0Buf(count * std::size_t(kHDim), 0.0f);
+    std::vector<float> h1Buf(count * std::size_t(kHDim), 0.0f);
+    std::vector<float> ynBuf(count * std::size_t(kYDim), 0.0f);
+    std::vector<std::array<float, kNumExperts>> gAll(count);
+
+    for (std::size_t a = 0; a < count; ++a) {
+        const float* xIn = xInBatch + a * std::size_t(kXDim);
+        float* xn = xnBuf.data() + a * std::size_t(kXDim);
+        for (int i = 0; i < kXDim; ++i) {
+            xn[i] = (xIn[i] - xMean_[std::size_t(i)]) * xInvStd_[std::size_t(i)];
+        }
+        float bx[kGatingIn];
+        for (int i = 0; i < kGatingIn; ++i) bx[i] = xn[kControlNeurons[std::size_t(i)]];
+
+        float g0[kGatingHidden], g1[kGatingHidden], gLogits[kNumExperts]{};
+        matVecElu(wc0_w_.data.data(), wc0_b_.data.data(), bx, g0, kGatingHidden, kGatingIn);
+        matVecElu(wc1_w_.data.data(), wc1_b_.data.data(), g0, g1, kGatingHidden, kGatingHidden);
+        matVecAccum(wc2_w_.data.data(), wc2_b_.data.data(), g1, gLogits, kNumExperts, kGatingHidden, 1.0f);
+
+        float maxLogit = gLogits[0];
+        for (int e = 1; e < kNumExperts; ++e) maxLogit = std::max(maxLogit, gLogits[e]);
+        float gSum = 0.0f;
+        for (int e = 0; e < kNumExperts; ++e) {
+            gAll[a][std::size_t(e)] = std::exp(gLogits[e] - maxLogit);
+            gSum += gAll[a][std::size_t(e)];
+        }
+        const float invGSum = gSum > 1e-8f ? (1.0f / gSum) : (1.0f / float(kNumExperts));
+        for (int e = 0; e < kNumExperts; ++e) {
+            gAll[a][std::size_t(e)] *= invGSum;
+            if (outGatingBatch) outGatingBatch[a * std::size_t(kNumExperts) + std::size_t(e)] = gAll[a][std::size_t(e)];
+        }
+    }
+
+    auto runLayer = [&](const std::array<Matrix, kNumExperts>& weights,
+                        const std::array<Matrix, kNumExperts>& biases,
+                        const float* inBuf, int inDim, float* outBuf, int outDim, bool applyElu) {
+        tbb::parallel_for(tbb::blocked_range<int>(0, outDim, 32), [&](const tbb::blocked_range<int>& range) {
+            std::vector<const float*> xPtrs(count);
+            std::vector<float*> outPtrs(count);
+            std::vector<float> scales(count);
+            for (int e = 0; e < kNumExperts; ++e) {
+                std::size_t active = 0;
+                for (std::size_t a = 0; a < count; ++a) {
+                    const float gw = gAll[a][std::size_t(e)];
+                    if (gw <= 1e-5f) continue;
+                    xPtrs[active] = inBuf + a * std::size_t(inDim);
+                    outPtrs[active] = outBuf + a * std::size_t(outDim);
+                    scales[active] = gw;
+                    ++active;
+                }
+                if (active == 0) continue;
+                matVecBatchAccum(weights[std::size_t(e)].data.data(), biases[std::size_t(e)].data.data(),
+                                 xPtrs.data(), outPtrs.data(), scales.data(), active,
+                                 range.begin(), range.end(), inDim);
+            }
+            if (applyElu) {
+                for (std::size_t a = 0; a < count; ++a) {
+                    float* dst = outBuf + a * std::size_t(outDim);
+                    for (int r = range.begin(); r < range.end(); ++r) dst[r] = elu(dst[r]);
+                }
+            }
+        });
+    };
+
+    runLayer(cp0_a_, cp0_b_, xnBuf.data(), kXDim, h0Buf.data(), kHDim, true);
+    runLayer(cp1_a_, cp1_b_, h0Buf.data(), kHDim, h1Buf.data(), kHDim, true);
+    runLayer(cp2_a_, cp2_b_, h1Buf.data(), kHDim, ynBuf.data(), kYDim, false);
+
+    for (std::size_t a = 0; a < count; ++a) {
+        const float* yn = ynBuf.data() + a * std::size_t(kYDim);
+        float* yOut = yOutBatch + a * std::size_t(kYDim);
+        for (int i = 0; i < kYDim; ++i) {
+            yOut[i] = yn[i] * yStd_[std::size_t(i)] + yMean_[std::size_t(i)];
+        }
     }
 }
 
@@ -442,300 +705,284 @@ void MannAgentState::initialize(const MannNetwork& network, const MannSkeletonBi
     }
 }
 
-void MannAgentState::step(const MannNetwork& network, double dt, double desiredSpeed, double turnCmd,
-                          const std::array<double, MannNetwork::kNumStyles>& desiredStyles,
-                          const MannSkeletonBinding* binding) {
-    if (!network.loaded()) return;
+bool MannAgentState::beginStep(const MannNetwork& network, double dt, double desiredSpeed, double turnCmd,
+                               const std::array<double, MannNetwork::kNumStyles>& desiredStyles,
+                               const MannSkeletonBinding* binding, float* outXIn, StepContext& outCtx) {
+    if (!network.loaded()) return false;
     if (!initialized) initialize(network, binding);
 
     lastRootDeltaLocal = {};
     lastYawDeltaRad = 0.0;
-    if (dt <= 0.0) return;
+    if (dt <= 0.0) return false;
 
-    // Cap to at most 1 neural network step per frame so a transient hitch can never spiral into a stall loop!
-    timeAccum = std::min(timeAccum + dt, 1.0 / double(kFramerate) * 1.5);
     constexpr double kStepDt = 1.0 / double(kFramerate);
-    int stepsRun = 0;
+    timeAccum = std::min(timeAccum + dt, kStepDt * 1.5);
+    if (timeAccum < kStepDt) return false;
+    timeAccum -= kStepDt;
 
-    while (timeAccum >= kStepDt && stepsRun < 1) {
-        timeAccum -= kStepDt;
-        ++stepsRun;
+    const double turn = std::clamp(turnCmd, -1.0, 1.0);
+    const double clampedReqSpeed = std::clamp(desiredSpeed, 0.0, 2.55);
+    const double speedFrac = std::clamp(clampedReqSpeed / 2.4, 0.0, 1.0);
+    const double turnSlowdown = 1.0 - 0.48 * std::abs(turn) * speedFrac;
+    const double targetSpeedMag = clampedReqSpeed * turnSlowdown;
+    const bool stationaryIdle = (targetSpeedMag <= 0.05) && (desiredStyles[0] > 0.5) && (desiredStyles[1] <= 0.05);
+    const double effectiveTurn = stationaryIdle ? 0.0 : turn;
+    const double maxTurnDeg = 50.0 - 18.0 * speedFrac;
 
-        // 1. Predict future trajectory (port of BioAnimation_Wolf::PredictTrajectory)
-        //    Keep turn angle and speed inside MANN's trained locomotion manifold so sharp turns
-        //    during Flee/Alert never push xIn out-of-distribution, and smoothly decelerate in
-        //    Move style before entering Idle so root brakes never slam mid-gallop.
-        const double turn = std::clamp(turnCmd, -1.0, 1.0);
-        const double clampedReqSpeed = std::clamp(desiredSpeed, 0.0, 2.55);
-        const double speedFrac = std::clamp(clampedReqSpeed / 2.4, 0.0, 1.0);
-        const double turnSlowdown = 1.0 - 0.48 * std::abs(turn) * speedFrac;
-        const double targetSpeedMag = clampedReqSpeed * turnSlowdown;
-        const bool stationaryIdle = (targetSpeedMag <= 0.05) && (desiredStyles[0] > 0.5) && (desiredStyles[1] <= 0.05);
-        const double effectiveTurn = stationaryIdle ? 0.0 : turn;
-        const double maxTurnDeg = 50.0 - 18.0 * speedFrac;
+    const bool control = (std::abs(effectiveTurn) > 0.01) || (targetSpeedMag > 0.05) || (desiredStyles[1] > 0.05);
+    const double dirGain = control ? 0.25 : 0.08;
+    const double velGain = control ? 0.25 : 0.20;
 
-        const bool control = (std::abs(effectiveTurn) > 0.01) || (targetSpeedMag > 0.05) || (desiredStyles[1] > 0.05);
-        const double dirGain = control ? 0.25 : 0.08;
-        const double velGain = control ? 0.25 : 0.20;
+    const Vec rootDir = unit(traj[kRootIndex].dir, {0, 0, 1});
+    const Vec goalDir = rotateYUnity(rootDir, effectiveTurn * maxTurnDeg);
+    targetDir = unit(targetDir + (goalDir - targetDir) * dirGain, {0, 0, 1});
+    const Vec goalVel = targetDir * targetSpeedMag;
+    targetVel = targetVel + (goalVel - targetVel) * velGain;
+    const double targetVelMag = length(targetVel);
+    trajCorrection += ((control ? 0.85 : 1.0) - trajCorrection) * 0.25;
 
-        const Vec rootDir = unit(traj[kRootIndex].dir, {0, 0, 1});
-        const Vec goalDir = rotateYUnity(rootDir, effectiveTurn * maxTurnDeg);
-        targetDir = unit(targetDir + (goalDir - targetDir) * dirGain, {0, 0, 1});
-        const Vec goalVel = targetDir * targetSpeedMag;
-        targetVel = targetVel + (goalVel - targetVel) * velGain;
-        const double targetVelMag = length(targetVel);
-        // Keep future trajectory strongly anchored to MANN's predicted manifold (especially while
-        // stopping/idle so stale gallop velocities can never linger and trap the network OOD).
-        trajCorrection += ((control ? 0.85 : 1.0) - trajCorrection) * 0.25;
+    std::array<double, MannNetwork::kNumStyles> effStyles = desiredStyles;
+    const double curMoveSpeed = std::max(targetVelMag, length(traj[kRootIndex].vel));
+    if (effStyles[0] > 0.0 && curMoveSpeed > 0.18) {
+        const double moveKeep = std::clamp((curMoveSpeed - 0.18) / 0.38, 0.0, 1.0);
+        const double shift = effStyles[0] * moveKeep;
+        effStyles[0] -= shift;
+        effStyles[1] += shift;
+    }
 
-        // Avoid switching abruptly to 100% Idle style while the wolf is still running fast:
-        // blend smoothly from Move -> Idle as velocity actually decelerates below 0.50 m/s.
-        std::array<double, MannNetwork::kNumStyles> effStyles = desiredStyles;
-        const double curMoveSpeed = std::max(targetVelMag, length(traj[kRootIndex].vel));
-        if (effStyles[0] > 0.0 && curMoveSpeed > 0.18) {
-            const double moveKeep = std::clamp((curMoveSpeed - 0.18) / 0.38, 0.0, 1.0);
-            const double shift = effStyles[0] * moveKeep;
-            effStyles[0] -= shift;
-            effStyles[1] += shift;
+    std::array<Vec, kPoints> blendPos;
+    blendPos[kRootIndex] = traj[kRootIndex].pos;
+    const double invFuture = 1.0 / double(kFuturePoints);
+    for (int i = kRootIndex + 1; i < kPoints; ++i) {
+        const double w = double(i - kRootIndex) * invFuture;
+        const double scalePos = 1.0 - std::pow(1.0 - w, 0.75);
+        const double scaleDir = 1.0 - std::pow(1.0 - w, 1.25);
+        const double scaleVel = 1.0 - std::pow(1.0 - w, 1.00);
+        const Vec nextDir = unit(traj[std::size_t(i)].dir + (targetDir - traj[std::size_t(i)].dir) * scaleDir, {0, 0, 1});
+        const Vec desVelAtI = nextDir * targetVelMag;
+        const Vec prevStep = traj[std::size_t(i)].pos - traj[std::size_t(i - 1)].pos;
+        const Vec desStep = desVelAtI * kStepDt;
+        blendPos[std::size_t(i)] = blendPos[std::size_t(i - 1)] + (prevStep + (desStep - prevStep) * scalePos);
+        traj[std::size_t(i)].dir = nextDir;
+        traj[std::size_t(i)].vel = traj[std::size_t(i)].vel + (desVelAtI - traj[std::size_t(i)].vel) * scaleVel;
+    }
+    for (int i = kRootIndex + 1; i < kPoints; ++i) traj[std::size_t(i)].pos = blendPos[std::size_t(i)];
+    for (int i = kRootIndex; i < kPoints; ++i) {
+        const double w = double(i - kRootIndex) * invFuture;
+        const double stBlend = std::clamp(0.15 + 0.85 * w, 0.0, 1.0);
+        double sSum = 0.0;
+        for (int s = 0; s < MannNetwork::kNumStyles; ++s) {
+            traj[std::size_t(i)].styles[std::size_t(s)] += (effStyles[std::size_t(s)] - traj[std::size_t(i)].styles[std::size_t(s)]) * stBlend;
+            sSum += traj[std::size_t(i)].styles[std::size_t(s)];
         }
+        if (sSum > 1e-6) for (double& sv : traj[std::size_t(i)].styles) sv /= sSum;
+        traj[std::size_t(i)].speed += (targetVelMag - traj[std::size_t(i)].speed) * velGain;
+    }
 
-        std::array<Vec, kPoints> blendPos;
-        blendPos[kRootIndex] = traj[kRootIndex].pos;
-        const double invFuture = 1.0 / double(kFuturePoints);
-        for (int i = kRootIndex + 1; i < kPoints; ++i) {
-            const double w = double(i - kRootIndex) * invFuture;
-            const double scalePos = 1.0 - std::pow(1.0 - w, 0.75);
-            const double scaleDir = 1.0 - std::pow(1.0 - w, 1.25);
-            const double scaleVel = 1.0 - std::pow(1.0 - w, 1.00);
-            const Vec nextDir = unit(traj[std::size_t(i)].dir + (targetDir - traj[std::size_t(i)].dir) * scaleDir, {0, 0, 1});
-            const Vec desVelAtI = nextDir * targetVelMag;
-            const Vec prevStep = traj[std::size_t(i)].pos - traj[std::size_t(i - 1)].pos;
-            const Vec desStep = desVelAtI * kStepDt;
-            blendPos[std::size_t(i)] = blendPos[std::size_t(i - 1)] + (prevStep + (desStep - prevStep) * scalePos);
-            traj[std::size_t(i)].dir = nextDir;
-            traj[std::size_t(i)].vel = traj[std::size_t(i)].vel + (desVelAtI - traj[std::size_t(i)].vel) * scaleVel;
+    const RootFrame2D curRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
+    int cursor = 0;
+    for (int s = 0; s < kPointSamples; ++s) {
+        const auto& pt = traj[std::size_t(std::min(s * kPointDensity, kPoints - 1))];
+        const Vec lp = curRoot.toLocalPos(pt.pos);
+        const Vec ld = curRoot.toLocalDir(pt.dir);
+        const Vec lv = curRoot.toLocalDir(pt.vel);
+        outXIn[cursor + 0] = float(lp.x);
+        outXIn[cursor + 1] = float(lp.z);
+        outXIn[cursor + 2] = float(ld.x);
+        outXIn[cursor + 3] = float(ld.z);
+        outXIn[cursor + 4] = float(lv.x);
+        outXIn[cursor + 5] = float(lv.z);
+        outXIn[cursor + 6] = float(pt.speed);
+        for (int st = 0; st < MannNetwork::kNumStyles; ++st) {
+            outXIn[cursor + 7 + st] = float(pt.styles[std::size_t(st)]);
         }
-        for (int i = kRootIndex + 1; i < kPoints; ++i) traj[std::size_t(i)].pos = blendPos[std::size_t(i)];
-        for (int i = kRootIndex; i < kPoints; ++i) {
-            const double w = double(i - kRootIndex) * invFuture;
-            const double stBlend = std::clamp(0.15 + 0.85 * w, 0.0, 1.0);
-            double sSum = 0.0;
-            for (int s = 0; s < MannNetwork::kNumStyles; ++s) {
-                traj[std::size_t(i)].styles[std::size_t(s)] += (effStyles[std::size_t(s)] - traj[std::size_t(i)].styles[std::size_t(s)]) * stBlend;
-                sSum += traj[std::size_t(i)].styles[std::size_t(s)];
+        cursor += kTrajDimIn;
+    }
+
+    const RootFrame2D prevRoot = RootFrame2D::from(traj[kRootIndex - 1].pos, traj[kRootIndex - 1].dir);
+    for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
+        const Vec lp = prevRoot.toLocalPos(bonePos[std::size_t(j)]);
+        const Vec lf = prevRoot.toLocalDir(boneFwd[std::size_t(j)]);
+        const Vec lu = prevRoot.toLocalDir(boneUp[std::size_t(j)]);
+        const Vec lv = prevRoot.toLocalDir(boneVel[std::size_t(j)]);
+        outXIn[cursor +  0] = float(lp.x); outXIn[cursor +  1] = float(lp.y); outXIn[cursor +  2] = float(lp.z);
+        outXIn[cursor +  3] = float(lf.x); outXIn[cursor +  4] = float(lf.y); outXIn[cursor +  5] = float(lf.z);
+        outXIn[cursor +  6] = float(lu.x); outXIn[cursor +  7] = float(lu.y); outXIn[cursor +  8] = float(lu.z);
+        outXIn[cursor +  9] = float(lv.x); outXIn[cursor + 10] = float(lv.y); outXIn[cursor + 11] = float(lv.z);
+        cursor += kJointDimIn;
+    }
+
+    outCtx = StepContext{curRoot.pos, curRoot.fwd, curRoot.right, effectiveTurn, stationaryIdle, desiredStyles, binding};
+    return true;
+}
+
+void MannAgentState::finishStep(const float* yOut, const StepContext& ctx) {
+    constexpr double kStepDt = 1.0 / double(kFramerate);
+    const RootFrame2D curRoot{ctx.curRootPos, ctx.curRootFwd, ctx.curRootRight};
+    const auto& desiredStyles = ctx.desiredStyles;
+    const MannSkeletonBinding* binding = ctx.binding;
+    const double effectiveTurn = ctx.effectiveTurn;
+    const bool stationaryIdle = ctx.stationaryIdle;
+
+    for (int i = 0; i < kRootIndex; ++i) traj[std::size_t(i)] = traj[std::size_t(i + 1)];
+
+    const auto& rStyles = traj[kRootIndex].styles;
+    const double updateGain = std::min(
+        std::pow(std::max(0.0, 1.0 - rStyles[0]), 0.25),
+        std::pow(std::max(0.0, 1.0 - (rStyles[3] + rStyles[4] + rStyles[5])), 0.5)
+    );
+    const int rmBase = kTrajDimOut * 6 + kJointDimOut * MannNetwork::kNumJoints;
+    const double rmX = updateGain * double(yOut[rmBase + 0]) * kStepDt;
+    const double rmAngleDeg = updateGain * double(yOut[rmBase + 1]) * kStepDt;
+    const double rmZ = updateGain * double(yOut[rmBase + 2]) * kStepDt;
+
+    lastRootDeltaLocal.x += rmX;
+    lastRootDeltaLocal.y += rmZ;
+    lastYawDeltaRad += rmAngleDeg * (kPi / 180.0);
+
+    const Vec localTrans{rmX, 0.0, rmZ};
+    traj[kRootIndex].pos = curRoot.fromLocalPos(localTrans);
+    traj[kRootIndex].dir = unit(rotateYUnity(traj[kRootIndex].dir, rmAngleDeg), {0, 0, 1});
+    traj[kRootIndex].vel = curRoot.fromLocalDir(localTrans) * double(kFramerate);
+    traj[kRootIndex].speed = length(traj[kRootIndex].vel);
+    const RootFrame2D nextRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
+
+    const Vec worldStep = curRoot.fromLocalDir(localTrans);
+    for (int i = kRootIndex + 1; i < kPoints; ++i) {
+        const Vec relPos = traj[std::size_t(i)].pos - curRoot.pos;
+        traj[std::size_t(i)].pos = curRoot.pos + worldStep + rotateYUnity(relPos, rmAngleDeg);
+        traj[std::size_t(i)].dir = unit(rotateYUnity(traj[std::size_t(i)].dir, rmAngleDeg), {0, 0, 1});
+        traj[std::size_t(i)].vel = rotateYUnity(traj[std::size_t(i)].vel, rmAngleDeg);
+    }
+    for (int i = kRootIndex + 1; i < kPoints; ++i) {
+        const int prevS = (i / kPointDensity) - 6;
+        const int nextS = std::min(5, (i % kPointDensity == 0) ? prevS : (prevS + 1));
+        const double f = double(i % kPointDensity) / double(kPointDensity);
+        auto readTraj = [&](int sIdx, Vec& oPos, Vec& oDir, Vec& oVel) {
+            const int b = std::clamp(sIdx, 0, 5) * kTrajDimOut;
+            oPos = nextRoot.fromLocalPos({double(yOut[b + 0]), 0.0, double(yOut[b + 1])});
+            oDir = nextRoot.fromLocalDir(unit({double(yOut[b + 2]), 0.0, double(yOut[b + 3])}, {0, 0, 1}));
+            oVel = nextRoot.fromLocalDir({double(yOut[b + 4]), 0.0, double(yOut[b + 5])});
+        };
+        Vec p0, d0, v0, p1, d1, v1;
+        readTraj(prevS, p0, d0, v0);
+        readTraj(nextS, p1, d1, v1);
+        const Vec pos = p0 + (p1 - p0) * f;
+        const Vec dir = unit(d0 + (d1 - d0) * f, {0, 0, 1});
+        const Vec vel = v0 + (v1 - v0) * f;
+        const double tc = std::clamp(trajCorrection, 0.0, 1.0);
+        traj[std::size_t(i)].pos = traj[std::size_t(i)].pos + (pos - traj[std::size_t(i)].pos) * tc;
+        traj[std::size_t(i)].dir = unit(traj[std::size_t(i)].dir + (dir - traj[std::size_t(i)].dir) * tc, {0, 0, 1});
+        traj[std::size_t(i)].vel = traj[std::size_t(i)].vel + (vel - traj[std::size_t(i)].vel) * tc;
+    }
+
+    const int boneBase = kTrajDimOut * 6;
+    for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
+        const int b = boneBase + j * kJointDimOut;
+        const Vec pos = curRoot.fromLocalPos({double(yOut[b + 0]), double(yOut[b + 1]), double(yOut[b + 2])});
+        const Vec fwd = curRoot.fromLocalDir(unit({double(yOut[b + 3]), double(yOut[b + 4]), double(yOut[b + 5])}, {0, 0, 1}));
+        const Vec up  = curRoot.fromLocalDir(unit({double(yOut[b + 6]), double(yOut[b + 7]), double(yOut[b + 8])}, {0, 1, 0}));
+        const Vec vel = curRoot.fromLocalDir({double(yOut[b + 9]), double(yOut[b + 10]), double(yOut[b + 11])});
+
+        bonePos[std::size_t(j)] = (bonePos[std::size_t(j)] + vel * kStepDt) * 0.5 + pos * 0.5;
+        boneFwd[std::size_t(j)] = fwd;
+        boneUp[std::size_t(j)]  = up;
+        boneVel[std::size_t(j)] = vel;
+    }
+
+    if (binding && binding->valid && desiredStyles[2] < 0.05 && desiredStyles[3] < 0.05 &&
+        desiredStyles[4] < 0.05 && desiredStyles[5] < 0.05) {
+        const double straightFactor = std::clamp(1.0 - std::abs(effectiveTurn) / 0.20, 0.0, 1.0);
+        if (stationaryIdle) {
+            constexpr double kIdleLatDamp = 0.45;
+            for (int j : {0, 1, 2, 3, 4, 5, 24, 25, 26}) {
+                Vec lp = curRoot.toLocalPos(bonePos[std::size_t(j)]);
+                Vec lf = curRoot.toLocalDir(boneFwd[std::size_t(j)]);
+                Vec lu = curRoot.toLocalDir(boneUp[std::size_t(j)]);
+                lp.x *= (1.0 - kIdleLatDamp);
+                lf.y *= (1.0 - kIdleLatDamp);
+                lf.z *= (1.0 - kIdleLatDamp);
+                lu.x *= (1.0 - kIdleLatDamp);
+                bonePos[std::size_t(j)] = curRoot.fromLocalPos(lp);
+                boneFwd[std::size_t(j)] = curRoot.fromLocalDir(unit(lf, {(j == 4 || j == 5) ? -1.0 : 1.0, 0.0, 0.0}));
+                boneUp[std::size_t(j)]  = curRoot.fromLocalDir(unit(lu, {0.0, 1.0, 0.0}));
             }
-            if (sSum > 1e-6) for (double& sv : traj[std::size_t(i)].styles) sv /= sSum;
-            traj[std::size_t(i)].speed += (targetVelMag - traj[std::size_t(i)].speed) * velGain;
-        }
-
-        // 2. Pack 480-dim MANN input vector X
-        float xIn[MannNetwork::kXDim]{};
-        const RootFrame2D curRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
-        int cursor = 0;
-        for (int s = 0; s < kPointSamples; ++s) {
-            const auto& pt = traj[std::size_t(std::min(s * kPointDensity, kPoints - 1))];
-            const Vec lp = curRoot.toLocalPos(pt.pos);
-            const Vec ld = curRoot.toLocalDir(pt.dir);
-            const Vec lv = curRoot.toLocalDir(pt.vel);
-            xIn[cursor + 0] = float(lp.x);
-            xIn[cursor + 1] = float(lp.z);
-            xIn[cursor + 2] = float(ld.x);
-            xIn[cursor + 3] = float(ld.z);
-            xIn[cursor + 4] = float(lv.x);
-            xIn[cursor + 5] = float(lv.z);
-            xIn[cursor + 6] = float(pt.speed);
-            for (int st = 0; st < MannNetwork::kNumStyles; ++st) {
-                xIn[cursor + 7 + st] = float(pt.styles[std::size_t(st)]);
+        } else if (straightFactor > 1e-3) {
+            const double headPull = 0.58 * straightFactor;
+            for (int j = 4; j <= 5; ++j) {
+                Vec lp = curRoot.toLocalPos(bonePos[std::size_t(j)]);
+                Vec lf = curRoot.toLocalDir(boneFwd[std::size_t(j)]);
+                Vec lu = curRoot.toLocalDir(boneUp[std::size_t(j)]);
+                lp.x *= (1.0 - headPull);
+                lf.z *= (1.0 - headPull);
+                lu.x *= (1.0 - headPull);
+                bonePos[std::size_t(j)] = curRoot.fromLocalPos(lp);
+                boneFwd[std::size_t(j)] = curRoot.fromLocalDir(unit(lf, {j >= 4 ? -1.0 : 1.0, 0.0, 0.0}));
+                boneUp[std::size_t(j)]  = curRoot.fromLocalDir(unit(lu, {0.0, 1.0, 0.0}));
             }
-            cursor += kTrajDimIn;
-        }
-
-        const RootFrame2D prevRoot = RootFrame2D::from(traj[kRootIndex - 1].pos, traj[kRootIndex - 1].dir);
-        for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
-            const Vec lp = prevRoot.toLocalPos(bonePos[std::size_t(j)]);
-            const Vec lf = prevRoot.toLocalDir(boneFwd[std::size_t(j)]);
-            const Vec lu = prevRoot.toLocalDir(boneUp[std::size_t(j)]);
-            const Vec lv = prevRoot.toLocalDir(boneVel[std::size_t(j)]);
-            xIn[cursor +  0] = float(lp.x); xIn[cursor +  1] = float(lp.y); xIn[cursor +  2] = float(lp.z);
-            xIn[cursor +  3] = float(lf.x); xIn[cursor +  4] = float(lf.y); xIn[cursor +  5] = float(lf.z);
-            xIn[cursor +  6] = float(lu.x); xIn[cursor +  7] = float(lu.y); xIn[cursor +  8] = float(lu.z);
-            xIn[cursor +  9] = float(lv.x); xIn[cursor + 10] = float(lv.y); xIn[cursor + 11] = float(lv.z);
-            cursor += kJointDimIn;
-        }
-
-        // 3. Run Mode-Adaptive Neural Network forward pass!
-        float yOut[MannNetwork::kYDim]{};
-        network.predict(xIn, yOut, lastGating.data());
-
-        // 4. Shift past trajectory
-        for (int i = 0; i < kRootIndex; ++i) traj[std::size_t(i)] = traj[std::size_t(i + 1)];
-
-        // 5. Update root motion from MANN output
-        const auto& rStyles = traj[kRootIndex].styles;
-        const double updateGain = std::min(
-            std::pow(std::max(0.0, 1.0 - rStyles[0]), 0.25),
-            std::pow(std::max(0.0, 1.0 - (rStyles[3] + rStyles[4] + rStyles[5])), 0.5)
-        );
-        const int rmBase = kTrajDimOut * 6 + kJointDimOut * MannNetwork::kNumJoints;
-        const double rmX = updateGain * double(yOut[rmBase + 0]) * kStepDt;
-        const double rmAngleDeg = updateGain * double(yOut[rmBase + 1]) * kStepDt;
-        const double rmZ = updateGain * double(yOut[rmBase + 2]) * kStepDt;
-
-        // Accumulate root motion for VoxelWorld placement (Unity +X=right, +Z=forward -> Voxel +X=right, +Y=forward)
-        lastRootDeltaLocal.x += rmX;
-        lastRootDeltaLocal.y += rmZ;
-        lastYawDeltaRad += rmAngleDeg * (kPi / 180.0);
-
-        const Vec localTrans{rmX, 0.0, rmZ};
-        traj[kRootIndex].pos = curRoot.fromLocalPos(localTrans);
-        traj[kRootIndex].dir = unit(rotateYUnity(traj[kRootIndex].dir, rmAngleDeg), {0, 0, 1});
-        traj[kRootIndex].vel = curRoot.fromLocalDir(localTrans) * double(kFramerate);
-        traj[kRootIndex].speed = length(traj[kRootIndex].vel);
-        const RootFrame2D nextRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
-
-        // 6. Update future trajectory points with MANN predictions.
-        //    Rigidly transport the prior future curve with root motion (position translation + heading/velocity
-        //    rotation only; never add translational velocity onto velocity!), then blend with MANN's prediction.
-        const Vec worldStep = curRoot.fromLocalDir(localTrans);
-        for (int i = kRootIndex + 1; i < kPoints; ++i) {
-            const Vec relPos = traj[std::size_t(i)].pos - curRoot.pos;
-            traj[std::size_t(i)].pos = curRoot.pos + worldStep + rotateYUnity(relPos, rmAngleDeg);
-            traj[std::size_t(i)].dir = unit(rotateYUnity(traj[std::size_t(i)].dir, rmAngleDeg), {0, 0, 1});
-            traj[std::size_t(i)].vel = rotateYUnity(traj[std::size_t(i)].vel, rmAngleDeg);
-        }
-        for (int i = kRootIndex + 1; i < kPoints; ++i) {
-            const int prevS = (i / kPointDensity) - 6;
-            const int nextS = std::min(5, (i % kPointDensity == 0) ? prevS : (prevS + 1));
-            const double f = double(i % kPointDensity) / double(kPointDensity);
-            auto readTraj = [&](int sIdx, Vec& oPos, Vec& oDir, Vec& oVel) {
-                const int b = std::clamp(sIdx, 0, 5) * kTrajDimOut;
-                oPos = nextRoot.fromLocalPos({double(yOut[b + 0]), 0.0, double(yOut[b + 1])});
-                oDir = nextRoot.fromLocalDir(unit({double(yOut[b + 2]), 0.0, double(yOut[b + 3])}, {0, 0, 1}));
-                oVel = nextRoot.fromLocalDir({double(yOut[b + 4]), 0.0, double(yOut[b + 5])});
-            };
-            Vec p0, d0, v0, p1, d1, v1;
-            readTraj(prevS, p0, d0, v0);
-            readTraj(nextS, p1, d1, v1);
-            const Vec pos = p0 + (p1 - p0) * f;
-            const Vec dir = unit(d0 + (d1 - d0) * f, {0, 0, 1});
-            const Vec vel = v0 + (v1 - v0) * f;
-            const double tc = std::clamp(trajCorrection, 0.0, 1.0);
-            traj[std::size_t(i)].pos = traj[std::size_t(i)].pos + (pos - traj[std::size_t(i)].pos) * tc;
-            traj[std::size_t(i)].dir = unit(traj[std::size_t(i)].dir + (dir - traj[std::size_t(i)].dir) * tc, {0, 0, 1});
-            traj[std::size_t(i)].vel = traj[std::size_t(i)].vel + (vel - traj[std::size_t(i)].vel) * tc;
-        }
-
-        // 7. Unpack 27 MANN-predicted bone positions, orientations & velocities
-        const int boneBase = kTrajDimOut * 6;
-        for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
-            const int b = boneBase + j * kJointDimOut;
-            const Vec pos = curRoot.fromLocalPos({double(yOut[b + 0]), double(yOut[b + 1]), double(yOut[b + 2])});
-            const Vec fwd = curRoot.fromLocalDir(unit({double(yOut[b + 3]), double(yOut[b + 4]), double(yOut[b + 5])}, {0, 0, 1}));
-            const Vec up  = curRoot.fromLocalDir(unit({double(yOut[b + 6]), double(yOut[b + 7]), double(yOut[b + 8])}, {0, 1, 0}));
-            const Vec vel = curRoot.fromLocalDir({double(yOut[b + 9]), double(yOut[b + 10]), double(yOut[b + 11])});
-
-            bonePos[std::size_t(j)] = (bonePos[std::size_t(j)] + vel * kStepDt) * 0.5 + pos * 0.5;
-            boneFwd[std::size_t(j)] = fwd;
-            boneUp[std::size_t(j)]  = up;
-            boneVel[std::size_t(j)] = vel;
-        }
-
-        // 7a. Gentle sagittal-symmetry stabilizer for MANN's learned neural biases:
-        //     - During stationary Idle, MANN's unconstrained attractor slowly twists Becken/Brust/Kopf
-        //       by 20-37 deg into a permanent S-curve; a subtle pull toward the symmetrized standing
-        //       Idle reference preserves natural breathing while keeping the stance square.
-        //     - During straight locomotion (|turn| ~ 0), MANN's SGD-trained weights exhibit a ~17 deg
-        //       leftward head bias; gently relaxing neck/head lateral yaw when going straight keeps
-        //       the wolf looking straight ahead while allowing full natural head-lead during turns.
-        if (binding && binding->valid && desiredStyles[2] < 0.05 && desiredStyles[3] < 0.05 &&
-            desiredStyles[4] < 0.05 && desiredStyles[5] < 0.05) {
-            const double straightFactor = std::clamp(1.0 - std::abs(effectiveTurn) / 0.20, 0.0, 1.0);
-            if (stationaryIdle) {
-                // Relax only lateral/yaw/roll asymmetry on spine, head and tail so Idle keeps
-                // full vertical breathing while never twisting into a 37 deg S-curve over time.
-                constexpr double kIdleLatDamp = 0.45;
-                for (int j : {0, 1, 2, 3, 4, 5, 24, 25, 26}) {
-                    Vec lp = curRoot.toLocalPos(bonePos[std::size_t(j)]);
-                    Vec lf = curRoot.toLocalDir(boneFwd[std::size_t(j)]);
-                    Vec lu = curRoot.toLocalDir(boneUp[std::size_t(j)]);
-                    lp.x *= (1.0 - kIdleLatDamp);
-                    lf.y *= (1.0 - kIdleLatDamp);
-                    lf.z *= (1.0 - kIdleLatDamp);
-                    lu.x *= (1.0 - kIdleLatDamp);
-                    bonePos[std::size_t(j)] = curRoot.fromLocalPos(lp);
-                    boneFwd[std::size_t(j)] = curRoot.fromLocalDir(unit(lf, {(j == 4 || j == 5) ? -1.0 : 1.0, 0.0, 0.0}));
-                    boneUp[std::size_t(j)]  = curRoot.fromLocalDir(unit(lu, {0.0, 1.0, 0.0}));
-                }
-            } else if (straightFactor > 1e-3) {
-                const double headPull = 0.58 * straightFactor;
-                for (int j = 4; j <= 5; ++j) {
-                    Vec lp = curRoot.toLocalPos(bonePos[std::size_t(j)]);
-                    Vec lf = curRoot.toLocalDir(boneFwd[std::size_t(j)]);
-                    Vec lu = curRoot.toLocalDir(boneUp[std::size_t(j)]);
-                    lp.x *= (1.0 - headPull);
-                    lf.z *= (1.0 - headPull);
-                    lu.x *= (1.0 - headPull);
-                    bonePos[std::size_t(j)] = curRoot.fromLocalPos(lp);
-                    boneFwd[std::size_t(j)] = curRoot.fromLocalDir(unit(lf, {j >= 4 ? -1.0 : 1.0, 0.0, 0.0}));
-                    boneUp[std::size_t(j)]  = curRoot.fromLocalDir(unit(lu, {0.0, 1.0, 0.0}));
-                }
-            }
-        }
-
-        // 7b. Autoregressive manifold safety guard: if extreme steering ever nudges MANN toward
-        //     sitting/rearing/collapse or non-finite values while only Idle/Move are active,
-        //     gently blend the neural state back toward the converged standing Idle reference.
-        if (binding && binding->valid && desiredStyles[2] < 0.05 && desiredStyles[3] < 0.05 &&
-            desiredStyles[4] < 0.05 && desiredStyles[5] < 0.05) {
-            bool nonFinite = false;
-            double maxVelMag = 0.0;
-            for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
-                const Vec& bp = bonePos[std::size_t(j)];
-                const Vec& bv = boneVel[std::size_t(j)];
-                if (!std::isfinite(bp.x) || !std::isfinite(bp.y) || !std::isfinite(bp.z) ||
-                    !std::isfinite(bv.x) || !std::isfinite(bv.y) || !std::isfinite(bv.z)) {
-                    nonFinite = true;
-                    break;
-                }
-                maxVelMag = std::max(maxVelMag, length(bv));
-            }
-            const Vec pelvisL = curRoot.toLocalPos(bonePos[0]);
-            const Vec chestL  = curRoot.toLocalPos(bonePos[3]);
-            const bool collapsed = nonFinite || pelvisL.y < 0.25 || pelvisL.y > 0.62 ||
-                                   (chestL.y - pelvisL.y) > 0.14 || (chestL.y - pelvisL.y) < -0.14 ||
-                                   maxVelMag > 14.0;
-            if (collapsed) {
-                const double pull = nonFinite ? 1.0 : 0.15;
-                for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
-                    const Vec refPosW = curRoot.fromLocalPos(binding->idleBonePosUnity[std::size_t(j)]);
-                    const Vec refFwdW = curRoot.fromLocalDir(binding->idleBoneFwdUnity[std::size_t(j)]);
-                    const Vec refUpW  = curRoot.fromLocalDir(binding->idleBoneUpUnity[std::size_t(j)]);
-                    if (nonFinite) {
-                        bonePos[std::size_t(j)] = refPosW;
-                        boneFwd[std::size_t(j)] = refFwdW;
-                        boneUp[std::size_t(j)]  = refUpW;
-                        boneVel[std::size_t(j)] = {};
-                    } else {
-                        bonePos[std::size_t(j)] = bonePos[std::size_t(j)] + (refPosW - bonePos[std::size_t(j)]) * pull;
-                        boneFwd[std::size_t(j)] = unit(boneFwd[std::size_t(j)] + (refFwdW - boneFwd[std::size_t(j)]) * pull, refFwdW);
-                        boneUp[std::size_t(j)]  = unit(boneUp[std::size_t(j)]  + (refUpW  - boneUp[std::size_t(j)])  * pull, refUpW);
-                        boneVel[std::size_t(j)] = boneVel[std::size_t(j)] * (1.0 - pull);
-                    }
-                }
-                if (nonFinite) {
-                    targetVel = {};
-                    for (auto& pt : traj) { pt.pos = curRoot.pos; pt.dir = curRoot.fwd; pt.vel = {}; pt.speed = 0.0; }
-                }
-            }
-        }
-
-        // 8. Recenter local Unity trajectory around origin periodically to prevent float drift
-        const Vec drift{traj[kRootIndex].pos.x, 0.0, traj[kRootIndex].pos.z};
-        if (length(drift) > 5.0) {
-            for (auto& pt : traj) pt.pos = pt.pos - drift;
-            for (auto& bp : bonePos) bp = bp - drift;
         }
     }
+
+    if (binding && binding->valid && desiredStyles[2] < 0.05 && desiredStyles[3] < 0.05 &&
+        desiredStyles[4] < 0.05 && desiredStyles[5] < 0.05) {
+        bool nonFinite = false;
+        double maxVelMag = 0.0;
+        for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
+            const Vec& bp = bonePos[std::size_t(j)];
+            const Vec& bv = boneVel[std::size_t(j)];
+            if (!std::isfinite(bp.x) || !std::isfinite(bp.y) || !std::isfinite(bp.z) ||
+                !std::isfinite(bv.x) || !std::isfinite(bv.y) || !std::isfinite(bv.z)) {
+                nonFinite = true;
+                break;
+            }
+            maxVelMag = std::max(maxVelMag, length(bv));
+        }
+        const Vec pelvisL = curRoot.toLocalPos(bonePos[0]);
+        const Vec chestL  = curRoot.toLocalPos(bonePos[3]);
+        const bool collapsed = nonFinite || pelvisL.y < 0.25 || pelvisL.y > 0.62 ||
+                               (chestL.y - pelvisL.y) > 0.14 || (chestL.y - pelvisL.y) < -0.14 ||
+                               maxVelMag > 14.0;
+        if (collapsed) {
+            const double pull = nonFinite ? 1.0 : 0.15;
+            for (int j = 0; j < MannNetwork::kNumJoints; ++j) {
+                const Vec refPosW = curRoot.fromLocalPos(binding->idleBonePosUnity[std::size_t(j)]);
+                const Vec refFwdW = curRoot.fromLocalDir(binding->idleBoneFwdUnity[std::size_t(j)]);
+                const Vec refUpW  = curRoot.fromLocalDir(binding->idleBoneUpUnity[std::size_t(j)]);
+                if (nonFinite) {
+                    bonePos[std::size_t(j)] = refPosW;
+                    boneFwd[std::size_t(j)] = refFwdW;
+                    boneUp[std::size_t(j)]  = refUpW;
+                    boneVel[std::size_t(j)] = {};
+                } else {
+                    bonePos[std::size_t(j)] = bonePos[std::size_t(j)] + (refPosW - bonePos[std::size_t(j)]) * pull;
+                    boneFwd[std::size_t(j)] = unit(boneFwd[std::size_t(j)] + (refFwdW - boneFwd[std::size_t(j)]) * pull, refFwdW);
+                    boneUp[std::size_t(j)]  = unit(boneUp[std::size_t(j)]  + (refUpW  - boneUp[std::size_t(j)])  * pull, refUpW);
+                    boneVel[std::size_t(j)] = boneVel[std::size_t(j)] * (1.0 - pull);
+                }
+            }
+            if (nonFinite) {
+                targetVel = {};
+                for (auto& pt : traj) { pt.pos = curRoot.pos; pt.dir = curRoot.fwd; pt.vel = {}; pt.speed = 0.0; }
+            }
+        }
+    }
+
+    const Vec drift{traj[kRootIndex].pos.x, 0.0, traj[kRootIndex].pos.z};
+    if (length(drift) > 5.0) {
+        for (auto& pt : traj) pt.pos = pt.pos - drift;
+        for (auto& bp : bonePos) bp = bp - drift;
+    }
+}
+
+void MannAgentState::step(const MannNetwork& network, double dt, double desiredSpeed, double turnCmd,
+                          const std::array<double, MannNetwork::kNumStyles>& desiredStyles,
+                          const MannSkeletonBinding* binding) {
+    float xIn[MannNetwork::kXDim]{};
+    StepContext ctx{};
+    if (!beginStep(network, dt, desiredSpeed, turnCmd, desiredStyles, binding, xIn, ctx)) return;
+    float yOut[MannNetwork::kYDim]{};
+    network.predict(xIn, yOut, lastGating.data());
+    finishStep(yOut, ctx);
 }
 
 void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSkeletonBinding& binding,

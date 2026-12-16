@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace voxel {
@@ -53,6 +54,7 @@ struct WildlifeStats {
 class WildlifeManager {
 public:
     WildlifeManager(const Planet& planet, std::uint64_t seed, int animationThreads = 0);
+    ~WildlifeManager();
 
     void reset();
 
@@ -143,9 +145,11 @@ private:
     void despawnFar(const std::vector<Vec>& invokers);
     void stepBehavior(double dt, const std::vector<Vec>& spawnSources, const std::vector<Vec>& threatSources);
     bool isGrasslandHabitat(Vec dir, double& outElevation) const;
+    bool isGrasslandBiomeAt(Vec dir, double elevation) const;
     Vec randomGrasslandPoint(Vec origin, double minDist, double maxDist);
     double nextRand();
 
+    struct MannArena;
     const Planet& planet_;
     std::uint64_t baseSeed_{};
     std::uint64_t rngState_{};
@@ -153,6 +157,12 @@ private:
     std::uint64_t nextPackId_{1};
     WolfAsset asset_;
     AnimationSystem animation_;
+    std::unique_ptr<MannArena> mannArena_;
+    std::vector<std::size_t> batchWolfIdx_;
+    std::vector<MannAgentState::StepContext> batchCtx_;
+    std::vector<float> batchXIn_;
+    std::vector<float> batchYOut_;
+    std::vector<float> batchGating_;
     std::vector<WolfAgent> wolves_;
     std::vector<AnimatedInstance> instances_;
     double spawnCheckTimer_{};
