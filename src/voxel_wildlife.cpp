@@ -1373,7 +1373,9 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
             agent.up = sUp;
             agent.forward = unit(sEast * std::cos(heading) + sNorth * std::sin(heading));
             agent.waypoint = initialWaypoint;
-            const double baseScale = asset_.usingMann ? 1.50 : 1.0;
+            // wolf_mann.glb raw shoulder height is ~0.40 m (medium dog); 1.95x yields true adult grey wolf
+            // dimensions (~0.75-0.88 m shoulder height, ~1.05-1.25 m ear height, ~1.85-2.15 m nose-to-tail).
+            const double baseScale = asset_.usingMann ? 1.95 : 1.0;
             agent.scale = baseScale * (agent.isAlpha ? (1.05 + randUnit(tileRng) * 0.07) : (0.92 + randUnit(tileRng) * 0.12));
             if (asset_.usingMann) agent.mann.initialize(asset_.mann, &asset_.mannBinding);
             agent.stateTimer = 2.0 + randUnit(tileRng) * 6.0;
@@ -1928,7 +1930,11 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                                     std::size_t(MannNetwork::kNumExperts), w.mann.lastGating.data());
                         w.mann.finishStep(batchYOut_.data() + b * std::size_t(MannNetwork::kYDim), batchCtx_[b]);
 
-                        // Apply exact MANN-predicted root motion onto the planet surface (1 single elevation eval!)
+                        w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                    w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
+                        w.mann.lockRootDeltaToContacts(asset_.mannBinding, inst.palette);
+
+                        // Apply contact-locked MANN root motion onto the planet surface (1 single elevation eval!)
                         const Vec up = unit(w.position);
                         const double prevElev = length(w.position) - planetRadius;
                         Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
@@ -1946,6 +1952,10 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                             const double slopeTan = std::abs(nextElev - prevElev) / std::max(stepLen, 0.02);
                             if (slopeTan < 0.85 && isGrasslandBiomeAt(nextDir, nextElev)) {
                                 w.position = nextDir * (planetRadius + nextElev);
+                            } else {
+                                // Steer away from steep cliffs or biome edges instead of treading in place.
+                                w.waypoint = w.homePos;
+                                w.speed *= 0.25;
                             }
                         }
                         w.up = unit(w.position);
@@ -1957,9 +1967,6 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                         inst.worldForward = w.forward;
                         inst.worldUp = w.up;
                         inst.worldScale = w.scale;
-
-                        w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
-                                                    w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
                     }
                 });
             }

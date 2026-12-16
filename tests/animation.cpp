@@ -312,6 +312,87 @@ int main(int argc, char** argv) {
                 verifyStraight("Trot1.8", 1.8, {0,1,0,0,0,0});
                 verifyStraight("Gallop2.5", 2.5, {0,1,0,0,0,0});
                 verifyStraight("Idle", 0.0, {1,0,0,0,0,0});
+
+                auto probeFootSlide = [&](const char* label, double spd) {
+                    MannAgentState st;
+                    st.initialize(wolf.mann, &wolf.mannBinding);
+                    const std::array<double, 6> mv{0, 1, 0, 0, 0, 0};
+                    for (int k = 0; k < 180; ++k) st.step(wolf.mann, 1.0 / 60.0, spd, 0.0, mv, &wolf.mannBinding);
+                    constexpr std::array<int, 4> kPaws{9, 14, 19, 23}; // FR, FL, HR, HL
+                    double rootY = 0.0, rootDist = 0.0;
+                    double fkStanceSlip = 0.0, mannStanceSlip = 0.0;
+                    double fkStanceSigned = 0.0, mannStanceSigned = 0.0;
+                    double fkMinY = 1e9, fkMaxY = -1e9, mannMinY = 1e9, mannMaxY = -1e9;
+                    int fkStanceN = 0, mannStanceN = 0;
+                    constexpr int N = 180;
+                    double fkMinZ = 1e9, fkMaxZ = -1e9, mannMinZ = 1e9, mannMaxZ = -1e9;
+                    struct Sample { std::array<Vec, 4> fk, mann; double rootY; };
+                    std::vector<Sample> samples;
+                    samples.reserve(N);
+                    for (int k = 0; k < N; ++k) {
+                        st.step(wolf.mann, 1.0 / 60.0, spd, 0.0, mv, &wolf.mannBinding);
+                        SkinningPalette pal;
+                        st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, pal);
+                        st.lockRootDeltaToContacts(wolf.mannBinding, pal);
+                        rootY += st.lastRootDeltaLocal.y;
+                        rootDist += st.lastRootDeltaLocal.y;
+                        const auto& rootPt = st.traj[MannAgentState::kRootIndex - 1];
+                        const Vec rf = unit({rootPt.dir.x, 0, rootPt.dir.z}, {0, 0, 1});
+                        const Vec rr = {rf.z, 0, -rf.x};
+                        Sample s{}; s.rootY = rootY;
+                        for (int p = 0; p < 4; ++p) {
+                            const int mi = kPaws[std::size_t(p)];
+                            const int si = wolf.mannBinding.mannToSkel[std::size_t(mi)];
+                            const Vec fkL = posedPos(pal, si);
+                            s.fk[std::size_t(p)] = {fkL.x, rootY + fkL.y, fkL.z};
+                            const Vec dU = st.bonePos[std::size_t(mi)] - rootPt.pos;
+                            const Vec mL = {dot(dU, rr), dot(dU, rf), dU.y};
+                            s.mann[std::size_t(p)] = {mL.x, rootY + mL.y, mL.z};
+                            if (p == 0) {
+                                fkMinY = std::min(fkMinY, fkL.y); fkMaxY = std::max(fkMaxY, fkL.y);
+                                mannMinY = std::min(mannMinY, mL.y); mannMaxY = std::max(mannMaxY, mL.y);
+                                fkMinZ = std::min(fkMinZ, fkL.z); fkMaxZ = std::max(fkMaxZ, fkL.z);
+                                mannMinZ = std::min(mannMinZ, mL.z); mannMaxZ = std::max(mannMaxZ, mL.z);
+                            }
+                        }
+                        samples.push_back(s);
+                    }
+                    // True stance phase: paw Z within bottom 1.5 cm of its own ground minimum AND moving backward locally (dy_local < 0)
+                    for (int p = 0; p < 4; ++p) {
+                        double pFkMinZ = 1e9, pMannMinZ = 1e9;
+                        for (const auto& s : samples) {
+                            pFkMinZ = std::min(pFkMinZ, s.fk[std::size_t(p)].z);
+                            pMannMinZ = std::min(pMannMinZ, s.mann[std::size_t(p)].z);
+                        }
+                        for (std::size_t k = 1; k < samples.size(); ++k) {
+                            const auto& a = samples[k - 1]; const auto& b = samples[k];
+                            if (a.fk[std::size_t(p)].z < pFkMinZ + 0.015 && b.fk[std::size_t(p)].z < pFkMinZ + 0.015) {
+                                const double dy = (b.fk[std::size_t(p)].y - a.fk[std::size_t(p)].y) * 60.0;
+                                fkStanceSlip += std::abs(dy); fkStanceSigned += dy; ++fkStanceN;
+                            }
+                            if (a.mann[std::size_t(p)].z < pMannMinZ + 0.015 && b.mann[std::size_t(p)].z < pMannMinZ + 0.015) {
+                                const double dy = (b.mann[std::size_t(p)].y - a.mann[std::size_t(p)].y) * 60.0;
+                                mannStanceSlip += std::abs(dy); mannStanceSigned += dy; ++mannStanceN;
+                            }
+                        }
+                    }
+                    const double avgRootSpd = rootDist / (double(N) / 60.0);
+                    const double avgFkSlip = fkStanceN ? fkStanceSlip / fkStanceN : 0.0;
+                    const double avgFkSign = fkStanceN ? fkStanceSigned / fkStanceN : 0.0;
+                    const double avgMannSlip = mannStanceN ? mannStanceSlip / mannStanceN : 0.0;
+                    const double avgMannSign = mannStanceN ? mannStanceSigned / mannStanceN : 0.0;
+                    std::cout << "  FootSlide [" << label << "]: rootSpd=" << avgRootSpd
+                              << " m/s | FK_slip=" << avgFkSlip << " (signed=" << avgFkSign << ", n=" << fkStanceN
+                              << ") FR_swingY=" << (fkMaxY - fkMinY) << " Z=[" << fkMinZ << "," << fkMaxZ << "]"
+                              << " | MANN_rawSlip=" << avgMannSlip << " (signed=" << avgMannSign << ", n=" << mannStanceN
+                              << ") FR_swingY=" << (mannMaxY - mannMinY) << " Z=[" << mannMinZ << "," << mannMaxZ << "]\n";
+                    check(avgRootSpd > 0.5 && avgFkSlip < 0.22 && std::abs(avgFkSign) < 0.16,
+                          "Contact-locked wolf locomotion keeps stance-phase foot slip low");
+                };
+                probeFootSlide("Walk0.8", 0.8);
+                probeFootSlide("Walk1.1", 1.1);
+                probeFootSlide("Trot1.8", 1.8);
+                probeFootSlide("Gallop2.5", 2.5);
             }
             auto verifyScenario = [&](const char* label, auto cmdFn, int frames) {
                 MannAgentState st;

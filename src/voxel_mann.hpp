@@ -105,6 +105,8 @@ struct MannAgentState {
     Vec lastRootDeltaLocal{}; // x=right, y=forward (in VoxelWorld local coords)
     double lastYawDeltaRad{};
     std::array<float, MannNetwork::kNumExperts> lastGating{};
+    std::array<Vec, 4> prevPawLocal{};
+    bool hasPrevPaws{false};
 
     void initialize(const MannNetwork& network, const MannSkeletonBinding* binding = nullptr);
 
@@ -134,6 +136,10 @@ struct MannAgentState {
     void buildSkinningPalette(const Skeleton& skeleton, const MannSkeletonBinding& binding,
                               double lookAtYaw, double lookAtPitch, double lookAtWeight,
                               SkinningPalette& outPalette) const;
+
+    // Locks lastRootDeltaLocal to actual planted FK paw push-off to eliminate stance-phase foot sliding
+    // while carrying airborne momentum smoothly through gallop suspension phases.
+    void lockRootDeltaToContacts(const MannSkeletonBinding& binding, const SkinningPalette& palette);
 };
 
 }  // namespace voxel

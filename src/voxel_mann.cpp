@@ -676,6 +676,8 @@ void MannAgentState::initialize(const MannNetwork& network, const MannSkeletonBi
     trajCorrection = 1.0;
     lastRootDeltaLocal = {};
     lastYawDeltaRad = 0.0;
+    prevPawLocal = {};
+    hasPrevPaws = false;
 
     for (auto& pt : traj) {
         pt.pos = {};
@@ -1076,6 +1078,84 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
         if (groundLift > 0.0) outPalette.modelMatrices[i].m[2][3] += groundLift;
         outPalette.skinMatrices[i] = outPalette.modelMatrices[i] * skeleton.joint(i).invBindModel;
     }
+}
+
+void MannAgentState::lockRootDeltaToContacts(const MannSkeletonBinding& binding, const SkinningPalette& palette) {
+    if (!binding.valid || !initialized) return;
+    constexpr std::array<int, 4> kPawMannIndices{9, 14, 19, 23}; // FR, FL, HR, HL
+    std::array<Vec, 4> curPaws{};
+    for (int p = 0; p < 4; ++p) {
+        const int si = binding.mannToSkel[std::size_t(kPawMannIndices[std::size_t(p)])];
+        if (si < 0 || std::size_t(si) >= palette.modelMatrices.size()) return;
+        const auto& m = palette.modelMatrices[std::size_t(si)];
+        curPaws[std::size_t(p)] = {m.m[0][3], m.m[1][3], m.m[2][3]};
+    }
+
+    const double rawDx = lastRootDeltaLocal.x;
+    const double rawDy = lastRootDeltaLocal.y;
+    const double rawMag = std::hypot(rawDx, rawDy);
+    if (!hasPrevPaws || rawMag < 1e-5) {
+        prevPawLocal = curPaws;
+        hasPrevPaws = true;
+        return;
+    }
+
+    const double c = std::cos(lastYawDeltaRad);
+    const double s = std::sin(lastYawDeltaRad);
+    auto smooth01 = [](double edge0, double edge1, double x) {
+        const double t = std::clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    };
+
+    double sumW = 0.0, sumDx = 0.0, sumDy = 0.0;
+    // Compute each paw's height above its own bind-pose ground rest height so both front and hind paws
+    // lock cleanly during stance, weighted strongly toward the lowest planted paw(s).
+    std::array<double, 4> pawLift{};
+    double minLift = 1e9;
+    for (int p = 0; p < 4; ++p) {
+        const int mi = kPawMannIndices[std::size_t(p)];
+        const double restZ = std::max(0.008, binding.bindPosVoxel[std::size_t(mi)].z);
+        const double hz = std::max(curPaws[std::size_t(p)].z, prevPawLocal[std::size_t(p)].z);
+        pawLift[std::size_t(p)] = hz - restZ;
+        minLift = std::min(minLift, pawLift[std::size_t(p)]);
+    }
+
+    for (int p = 0; p < 4; ++p) {
+        const Vec& cur = curPaws[std::size_t(p)];
+        const Vec& prev = prevPawLocal[std::size_t(p)];
+        const double absContact = 1.0 - smooth01(0.012, 0.044, pawLift[std::size_t(p)]);
+        const double relContact = 1.0 - smooth01(0.002, 0.015, pawLift[std::size_t(p)] - minLift);
+        const double contactW = absContact * (0.20 + 0.80 * relContact);
+        if (contactW <= 1e-4) continue;
+        // Express previous paw local pos in the yaw-rotated frame so turning adds zero false slip.
+        const double prevRotX = prev.x * c - prev.y * s;
+        const double prevRotY = prev.x * s + prev.y * c;
+        const double lockDx = prevRotX - cur.x;
+        const double lockDy = prevRotY - cur.y;
+        // Only lock to paws actively pushing along the travel direction (reject swing-onset artifacts).
+        if (rawDy > 0.001 && lockDy < -0.002) continue;
+        if (std::hypot(lockDx, lockDy) > std::max(0.06, 2.2 * rawMag)) continue;
+        sumW += contactW;
+        sumDx += lockDx * contactW;
+        sumDy += lockDy * contactW;
+    }
+
+    if (sumW > 1e-4) {
+        const double avgDx = sumDx / sumW;
+        const double avgDy = sumDy / sumW;
+        // Full contact lock whenever >= 1 paw is firmly planted; smoothly release only in airborne flight.
+        const double lockAlpha = smooth01(0.05, 0.40, sumW);
+        double targetDy = rawDy + (avgDy - rawDy) * (0.98 * lockAlpha);
+        if (rawDy > 0.0015) {
+            targetDy = std::clamp(targetDy, 0.25 * rawDy, 1.45 * rawDy);
+        }
+        const double targetDx = rawDx + (avgDx - rawDx) * (0.60 * lockAlpha);
+        lastRootDeltaLocal.x = targetDx;
+        lastRootDeltaLocal.y = targetDy;
+    }
+
+    prevPawLocal = curPaws;
+    hasPrevPaws = true;
 }
 
 }  // namespace voxel
