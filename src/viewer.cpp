@@ -586,7 +586,14 @@ public:
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &screen, 0);
         const int width = std::min(1340L, screen.right - screen.left);
         const int height = std::min(850L, screen.bottom - screen.top);
-        window_ = CreateWindowExW(0, windowClass, L"VoxelWorld  |  Planet collision viewer", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        const auto wideAscii = [](const char* text) {
+            std::wstring out;
+            if (text) for (const char* p = text; *p; ++p) out.push_back(wchar_t(*p));
+            return out;
+        };
+        const std::wstring title = L"VoxelWorld v" + wideAscii(VOXEL_APP_VERSION) + L" (" + wideAscii(VOXEL_GIT_SHA) +
+                                   L")  |  Planet collision viewer";
+        window_ = CreateWindowExW(0, windowClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                    screen.left + (screen.right - screen.left - width) / 2,
                                    screen.top + (screen.bottom - screen.top - height) / 2,
                                    width, height, nullptr, nullptr, instance, this);

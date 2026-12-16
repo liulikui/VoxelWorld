@@ -1,17 +1,3 @@
-struct EcologyInstance {
-    float3 hi; float scale;
-    float3 lo; float yaw;
-    float3 up; float shade;
-    float transition, fromVisibility, toVisibility; uint kind;
-};
-struct EcologyJoint {
-    float3 center; float response;
-    uint parent; float phase, flutter; uint level;
-};
-struct VisiblePlant {
-    float3 wind; uint index;
-    float3 previousWind; uint pad;
-};
 StructuredBuffer<EcologyInstance> ecologyInput : register(t34);
 StructuredBuffer<VisiblePlant> ecologyVisible : register(t35);
 Texture2DArray<float4> ecologyAlbedo : register(t36);
@@ -19,61 +5,6 @@ Texture2DArray<float4> ecologyPbr : register(t43);
 StructuredBuffer<EcologyJoint> ecologyJoints : register(t37);
 RWByteAddressBuffer ecologyArgs : register(u1);
 RWStructuredBuffer<VisiblePlant> ecologyCompact : register(u2);
-
-float3 ecologyRelative(EcologyInstance instance) {
-    DF3 d = df3Sub(df3(instance.hi, instance.lo), df3(cameraEyeHi.xyz, cameraEyeLo.xyz));
-    return d.hi + d.lo;
-}
-
-float ecologyLife(EcologyInstance instance) {
-    return lerp(instance.fromVisibility, instance.toVisibility,
-                smoothstep(0, ecologyParams.y, ecologyParams.x - instance.transition));
-}
-
-struct PlantRanges { float2 nearBand, farBand; float cutoff; };
-bool ecologyGrass(uint kind) { return kind<5 || (kind>=15 && kind<20) || kind==22; }
-bool ecologyTree(uint kind) { return (kind>=9 && kind<12) || kind==20 || kind==21; }
-float ecologyHerbTone(float shade) { return shade>=65536?.78+.38*float(uint(shade)&255u)/255:shade; }
-PlantRanges ecologyRanges(uint kind,float shade) {
-    PlantRanges range;
-    if (kind == 4) {
-        range.nearBand=float2(12,20); range.farBand=float2(40,64); range.cutoff=134+48*(ecologyHerbTone(shade)-.97);
-    } else if (kind < 5) {
-        range.nearBand=float2(16,26); range.farBand=float2(72,118); range.cutoff=610;
-    } else if (kind < 9) {
-        range.nearBand=float2(10,20); range.farBand=float2(150,270); range.cutoff=680;
-    } else if (ecologyTree(kind)) {
-        range.nearBand=float2(48,88); range.farBand=float2(280,460); range.cutoff=2000;
-    } else if (kind == 22) {
-        range.nearBand=float2(16,26); range.farBand=float2(78,128); range.cutoff=590;
-    } else if (kind >= 15) {
-        range.nearBand=float2(18,28); range.farBand=float2(72,118); range.cutoff=530;
-    } else {
-        range.nearBand=float2(41,81); range.farBand=float2(135,228); range.cutoff=493;
-    }
-    return range;
-}
-
-void ecologyFrame(EcologyInstance item, out float3 right, out float3 forward) {
-    const float3 tangent = normalize(cross(abs(item.up.z) < .9 ? float3(0,0,1) : float3(0,1,0), item.up));
-    const float3 across = cross(item.up, tangent);
-    float s,c;
-    sincos(item.yaw, s, c);
-    right = tangent * c + across * s;
-    forward = across * c - tangent * s;
-}
-
-float3 planetaryWind(EcologyInstance item, float3 radial, float time, float3 right, float3 forward) {
-    const float3 east = cross(float3(0,0,1),radial);
-    const float3 prevailing=float3(.78,.23,.56);
-    const float3 crosswind=prevailing-radial*dot(prevailing,radial);
-    const float latitude=abs(radial.z);
-    const float3 drift=east*(.42 + .46*sin(6.4*latitude-.82))+crosswind*.44;
-    const float terrainPhase=dot(item.hi,float3(.017,.011,.023))+dot(item.lo,float3(.017,.011,.023));
-    const float gust=.72+.32*sin(time*1.35+terrainPhase)+.22*sin(time*2.31+terrainPhase*1.39);
-    const float3 flow=drift*gust+crosswind*(.13*sin(time*3.81-terrainPhase*.73));
-    return float3(dot(flow,right),dot(flow,forward),0) * ecologyWind.z;
-}
 
 void ecologyAppend(uint command, VisiblePlant input) {
     const uint kinds=(uint)ecologyParams.w;
@@ -84,6 +15,26 @@ void ecologyAppend(uint command, VisiblePlant input) {
     ecologyArgs.InterlockedAdd(offset+12,1,index);
     if (index<cap) ecologyCompact[ecologyArgs.Load(offset)+index]=input;
     else ecologyArgs.InterlockedMin(offset+12,cap);
+}
+
+void ecologyEmitVisible(uint kinds, uint kind, float d2, float dist, float life, bool solid, bool tree,
+                        PlantRanges range, VisiblePlant record) {
+    if (ecologySelection.y!=0) {
+        ecologyAppend(((life>=.9999?0u:4u)+(ecologySelection.y-1))*kinds+kind,record);
+        return;
+    }
+    if (d2<range.nearBand.y*range.nearBand.y)
+        ecologyAppend((solid && dist<=range.nearBand.x ? 0u : 4u)*kinds+kind,record);
+    if (d2>range.nearBand.x*range.nearBand.x && d2<range.farBand.y*range.farBand.y)
+        ecologyAppend((solid && dist>=range.nearBand.y && dist<=range.farBand.x ? 1u : 5u)*kinds+kind,record);
+    if (d2>range.farBand.x*range.farBand.x) {
+        if (tree) {
+            if (dist<760) ecologyAppend((solid && dist>=range.farBand.y && dist<=560 ? 2u : 6u)*kinds+kind,record);
+            if (dist>560) ecologyAppend((solid && dist>=760 ? 3u : 7u)*kinds+kind,record);
+        } else {
+            ecologyAppend((solid && dist>=range.farBand.y ? 2u : 6u)*kinds+kind,record);
+        }
+    }
 }
 
 [numthreads(128,1,1)]
@@ -100,8 +51,10 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     if (d2>range.cutoff*range.cutoff) return;
     const bool tree=ecologyTree(item.kind);
     const bool grass=ecologyGrass(item.kind);
-    const float radius=item.scale*(tree?7.4:grass?3.3:1.8);
-    const float3 center=rel+item.up*(tree?item.scale*5.1:item.scale*.49);
+    const bool plume=item.kind==15u;
+    const bool carpet=item.kind==4u;
+    const float radius=item.scale*(tree?7.4:plume?4.2:grass?3.3:1.8);
+    const float3 center=rel+item.up*(tree?item.scale*5.1:plume?item.scale*1.05:item.scale*.49);
     const float depth=dot(center,cameraForward.xyz);
     const float x=dot(center,cameraRight.xyz)*projection.x;
     const float y=dot(center,cameraUp.xyz)*projection.y;
@@ -111,17 +64,17 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     if (!visible && !casts) return;
     const float dist=sqrt(d2);
     float widthBoost=1;
-    if (visible && grass && dist>110 && ecologySelection.y==0) {
-        const float keep=lerp(1,.16,smoothstep(110,560,dist));
-        uint h=asuint(item.yaw)^asuint(item.hi.x)^asuint(item.lo.y*1024);
-        h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+    if (visible && grass && dist>(plume?140:110) && ecologySelection.y==0) {
+        const float keep=plume ? lerp(1,.46,smoothstep(140,540,dist)) : lerp(1,.16,smoothstep(110,560,dist));
+        const uint h=ecologyHash(asuint(item.yaw)^asuint(item.hi.x)^asuint(item.lo.y*1024));
         if (float(h&65535u)/65536.0>keep) return;
-        widthBoost=min(1.85,rsqrt(keep));
+        widthBoost=min(plume?2.15:1.85,rsqrt(keep));
     }
     VisiblePlant record=(VisiblePlant)0;
     record.index=thread.x;
     record.pad=asuint(widthBoost);
-    const float windFade=grass ? (1-smoothstep(38,95,dist)) : (1-smoothstep(90,220,dist));
+    record.sub=float4(0,0,0,1);
+    const float windFade=grass ? (1-smoothstep(plume?55:38,plume?145:95,dist)) : (1-smoothstep(90,220,dist));
     if ((item.kind<12 || item.kind>=15) && ecologyWind.z>0 && windFade>.001) {
         float3 right,forward;
         ecologyFrame(item,right,forward);
@@ -138,19 +91,30 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     }
     const uint kinds=(uint)ecologyParams.w;
     const bool solid=life>=.9999 && dist<=range.cutoff*(grass?.78:.73);
-    if (visible && ecologySelection.y!=0) {
-        ecologyAppend(((life>=.9999?0u:4u)+(ecologySelection.y-1))*kinds+item.kind,record);
-    } else if (visible) {
-        if (d2<range.nearBand.y*range.nearBand.y)
-            ecologyAppend((solid && dist<=range.nearBand.x ? 0u : 4u)*kinds+item.kind,record);
-        if (d2>range.nearBand.x*range.nearBand.x && d2<range.farBand.y*range.farBand.y)
-            ecologyAppend((solid && dist>=range.nearBand.y && dist<=range.farBand.x ? 1u : 5u)*kinds+item.kind,record);
-        if (d2>range.farBand.x*range.farBand.x) {
-            if (tree) {
-                if (dist<760) ecologyAppend((solid && dist>=range.farBand.y && dist<=560 ? 2u : 6u)*kinds+item.kind,record);
-                if (dist>560) ecologyAppend((solid && dist>=760 ? 3u : 7u)*kinds+item.kind,record);
-            } else {
-                ecologyAppend((solid && dist>=range.farBand.y ? 2u : 6u)*kinds+item.kind,record);
+    if (visible) {
+        ecologyEmitVisible(kinds, item.kind, d2, dist, life, solid, tree, range, record);
+
+        // GPU Compute Shader sub-clump amplification into the shared fixed GPU compaction buffer:
+        // zero extra CPU cost or tile streaming memory, and reused across every draw pass!
+        if (ecologySelection.y == 0) {
+            uint extraClumps = 0;
+            if (carpet) {
+                extraClumps = dist < 26.0 ? 2u : (dist < 56.0 ? 1u : 0u);
+            } else if (plume) {
+                extraClumps = dist < 58.0 ? 3u : (dist < 170.0 ? 1u : 0u);
+            }
+            const float2 baseWind = record.wind.xy;
+            const float2 basePrevWind = record.previousWind.xy;
+            const uint seedBase = ecologyHash(asuint(item.hi.x) ^ asuint(item.lo.z * 2048.0) ^ asuint(item.yaw * 4096.0));
+            [unroll] for (uint s = 0; s < 3u; ++s) {
+                if (s >= extraClumps) break;
+                const float4 sub = ecologySubClump(seedBase, s, carpet, plume, dist);
+                if (sub.w <= 0.0) continue;
+                VisiblePlant child = record;
+                child.sub = sub;
+                child.wind = float3(rotateWind2(baseWind, sub.z), 0);
+                child.previousWind = float3(rotateWind2(basePrevWind, sub.z), 0);
+                ecologyEmitVisible(kinds, item.kind, d2, dist, life, solid, tree, range, child);
             }
         }
     }
@@ -182,20 +146,6 @@ struct EcoSurface {
     float farClip : SV_ClipDistance0;
 };
 
-float3 ecologyTransform(float3 v, float3 x, float3 y, float3 z) {
-    return v.x*x + v.y*y + v.z*z;
-}
-float3 rotateEcology(float3 v, float3 axis, float s, float c) {
-    return v*c+cross(axis,v)*s+axis*dot(axis,v)*(1-c);
-}
-
-void bendGrass(EcologyJoint blade, float2 bend, inout float3 p, inout float3 normal) {
-    const float h=max(0,p.z-blade.center.z);
-    const float2 slope=bend*(h*blade.response);
-    p.xy+=slope*h;
-    normal.z-=2*dot(slope,normal.xy);
-}
-
 void bendPlant(uint pivot, float3 wind, float time, inout float3 p, inout float3 normal) {
     const float force=length(wind.xy);
     if(!pivot || force<.00001)return;
@@ -213,20 +163,19 @@ void bendPlant(uint pivot, float3 wind, float time, inout float3 p, inout float3
     }
 }
 
-float ecologyNoise(float3 p,float seed) {
-    const uint3 cell=asuint(int3(floor(p*18.7)));
-    uint h=(cell.x*0x8da6b343u)^(cell.y*0xd8163841u)^(cell.z*0xcb1ab31fu)^asuint(seed);
-    h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
-    return float(h&65535u)/65536.0;
-}
-
 EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const VisiblePlant record=ecologyVisible[primitiveBase+instanceId];
     const EcologyInstance item=ecologyInput[record.index];
-    const float3 anchor=ecologyRelative(item);
+    float3 baseRight,baseForward;
+    ecologyFrame(item,baseRight,baseForward);
+    const float3 subOffset=baseRight*record.sub.x+baseForward*record.sub.y;
+    const float3 anchor=ecologyRelative(item)+subOffset;
     const float distance=length(anchor);
-    float3 right,forward;
-    ecologyFrame(item,right,forward);
+    float sy,cy;
+    sincos(record.sub.z,sy,cy);
+    const float3 right=baseRight*cy+baseForward*sy;
+    const float3 forward=baseForward*cy-baseRight*sy;
+    const float instScale=item.scale*(record.sub.w>0 ? record.sub.w : 1.0);
     float3 p=input.position, n=input.normal;
     const uint pivot=input.keys&65535;
     const bool grass=ecologyGrass(item.kind);
@@ -244,8 +193,8 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
         bendPlant(pivot,record.previousWind,ecologyWind.y,old,dummy);
     }
     EcoSurface result;
-    result.local=input.position*item.scale;
-    const float3 rel=anchor+ecologyTransform(p*item.scale,right,forward,item.up);
+    result.local=input.position*instScale;
+    const float3 rel=anchor+ecologyTransform(p*instScale,right,forward,item.up);
     const float depth=dot(rel,cameraForward.xyz);
     result.clip=float4(dot(rel,cameraRight.xyz)*projection.x,dot(rel,cameraUp.xyz)*projection.y,projection.z,depth);
     result.clip.xy+=temporalJitter.xy*depth;
@@ -263,15 +212,15 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float colony=item.kind<5 && item.shade>=65536?float((uint(item.shade)>>8)&255u)/255:0;
     const float3 undertone=lerp(float3(1,1,1),float3(1.26,.98,.74),colony);
     const float tone=grass?ecologyHerbTone(item.shade):item.shade;
-    const float rootTone=grass?lerp(.87,1,smoothstep(-.035,.34,input.position.z)):1;
+    const float rootTone=grass?lerp(.58,1,smoothstep(-.03,.42,input.position.z)):1;
     result.material=rock?float4(substrate,251.0/255):
         float4(input.color.rgb*undertone*(lerp(tone,.98,filter*.59)*sheen*rootTone),solidLeaf ? 252.0/255 : input.color.a);
-    const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*item.scale,right,forward,item.up);
+    const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*instScale,right,forward,item.up);
     result.previous=previousClip(oldRelative);
     const PlantRanges range=ecologyRanges(item.kind,item.shade);
     const float nearWeight=primitiveCount>=2?(ecologyTree(item.kind)?1-smoothstep(560,760,distance):1):1-smoothstep(range.nearBand.x,range.nearBand.y,distance);
     result.blend=float4(ecologyLife(item)*(1-smoothstep(range.cutoff*(grass?.78:.73),range.cutoff,distance)),
-                        nearWeight,1-smoothstep(range.farBand.x,range.farBand.y,distance),item.yaw);
+                        nearWeight,1-smoothstep(range.farBand.x,range.farBand.y,distance),item.yaw+record.sub.z);
     if (ecologySelection.y!=0) {
         result.blend.x=ecologyLife(item);
         result.blend.y=ecologySelection.y==2?0:1;
@@ -281,7 +230,7 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     result.surface=input.keys>>16;
     result.tier=primitiveCount;
     float rockHeight=item.kind==14?.95:item.kind==12?.29:.19;
-    result.leafFilter=float4(item.up,rock?rockHeight*item.scale:grass?-1-filter:filter);
+    result.leafFilter=float4(item.up,rock?rockHeight*instScale:grass?-1-filter:filter);
     return result;
 }
 

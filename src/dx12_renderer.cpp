@@ -84,7 +84,7 @@ static_assert(sizeof(EcologyDrawCommand) == 28);
 constexpr UINT ecologyMeshTiers = ecologyTiers + 1;
 constexpr UINT ecologyCommandCount = (2 * ecologyMeshTiers + 4) * plantKinds;
 constexpr UINT ecologyArgsBytes = ecologyCommandCount * (sizeof(EcologyDrawCommand) + sizeof(UINT));
-constexpr UINT ecologyVisibleStride = 8 * sizeof(float);
+constexpr UINT ecologyVisibleStride = 12 * sizeof(float);
 
 struct RelativeBounds {
     Vec center, extent;
@@ -1151,6 +1151,8 @@ struct Dx12Renderer::Impl {
                 const UINT count = snapshot->counts[kind];
                 const bool tree = ecologyTree(PlantKind(kind));
                 const bool grass = kind < 5 || (kind >= 15 && kind < 20) || kind == 22;
+                const bool carpetKind = kind == unsigned(PlantKind::Carpet);
+                const bool plumeKind = kind == unsigned(PlantKind::Silvergrass);
                 UINT cap = 0;
                 if (range.count > 0 && count > 0) {
                     if (shadowGroup) {
@@ -1164,13 +1166,29 @@ struct Dx12Renderer::Impl {
                     } else if (tier == 3) {
                         if (tree) cap = capFor(count, 2, 5, 256);
                     } else if (!ditherGroup) {
-                        if (tier == 0) cap = capFor(count, 1, 5, 256);
-                        else if (tier == 1) cap = capFor(count, 1, 4, 256);
-                        else cap = capFor(count, grass ? 1 : 1, grass ? 5 : 3, 256);
+                        // Reserve room in the fixed GPU compaction buffer for GPU CS sub-clump amplification
+                        // on Carpet (3x near / 2x mid) and Silvergrass plumes (4x near-mid / 2x far hillside).
+                        if (tier == 0) {
+                            const UINT amp = plumeKind ? 4u : carpetKind ? 3u : 1u;
+                            cap = capFor(count * amp, 1, 5, 256 * amp);
+                        } else if (tier == 1) {
+                            const UINT amp = plumeKind ? 4u : carpetKind ? 2u : 1u;
+                            cap = capFor(count * amp, 1, 4, 256 * amp);
+                        } else {
+                            const UINT amp = plumeKind ? 2u : 1u;
+                            cap = capFor(count * amp, grass ? 1 : 1, plumeKind ? 3 : grass ? 5 : 3, 256 * amp);
+                        }
                     } else {
-                        if (tier == 0) cap = capFor(count, 1, 8, 128);
-                        else if (tier == 1) cap = capFor(count, 1, 6, 128);
-                        else cap = capFor(count, grass ? 1 : 1, grass ? 8 : 3, 256);
+                        if (tier == 0) {
+                            const UINT amp = plumeKind ? 4u : carpetKind ? 3u : 1u;
+                            cap = capFor(count * amp, 1, 8, 128 * amp);
+                        } else if (tier == 1) {
+                            const UINT amp = plumeKind ? 4u : carpetKind ? 2u : 1u;
+                            cap = capFor(count * amp, 1, 6, 128 * amp);
+                        } else {
+                            const UINT amp = plumeKind ? 2u : 1u;
+                            cap = capFor(count * amp, grass ? 1 : 1, plumeKind ? 5 : grass ? 8 : 3, 256 * amp);
+                        }
                     }
                 }
                 payload.commands[cmd] = {visibleSlots, tier, {range.count, 0, range.first, 0, 0}};

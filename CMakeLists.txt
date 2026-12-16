@@ -1,5 +1,20 @@
 cmake_minimum_required(VERSION 3.16)
-project(VoxelWorld LANGUAGES CXX)
+project(VoxelWorld VERSION 0.4.0 LANGUAGES CXX)
+
+set(VOXEL_GIT_SHA "dev")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _voxel_git_sha
+        RESULT_VARIABLE _voxel_git_rc
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET)
+    if(_voxel_git_rc EQUAL 0 AND NOT _voxel_git_sha STREQUAL "")
+        set(VOXEL_GIT_SHA "${_voxel_git_sha}")
+    endif()
+endif()
 
 # Bullet's ABI and every translation unit must agree on btScalar precision.
 add_compile_definitions(BT_USE_DOUBLE_PRECISION)
@@ -202,7 +217,8 @@ if(WIN32)
     target_link_libraries(voxel_dx12 PUBLIC voxel_core PRIVATE TBB::tbb d3d12 dxgi d3dcompiler windowscodecs ole32)
     voxel_warnings(voxel_dx12)
     add_executable(VoxelWorldViewer WIN32 src/viewer.cpp src/lod_range_dialog.cpp src/render_settings_dialog.cpp src/invoker_settings_dialog.cpp src/gpu_profiler_window.cpp src/cpu_profiler_window.cpp)
-    target_compile_definitions(VoxelWorldViewer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_definitions(VoxelWorldViewer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+        VOXEL_APP_VERSION="${PROJECT_VERSION}" VOXEL_GIT_SHA="${VOXEL_GIT_SHA}")
     target_link_libraries(VoxelWorldViewer PRIVATE voxel_dx12 voxel_animation TBB::tbb gdi32 user32 shell32 psapi comctl32 comdlg32 imm32)
     add_executable(VoxelModelViewer WIN32 src/model_viewer.cpp)
     target_compile_definitions(VoxelModelViewer PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

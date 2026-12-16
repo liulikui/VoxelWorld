@@ -58,3 +58,129 @@ float3 meadowFlow(float3 radial, float3 relative, float time) {
     return tangent*(.25+1.45*meadowGust(relative,time)+.11*ripple) +
            cross(radial,tangent)*(.095*ripple);
 }
+
+struct PlantRanges { float2 nearBand, farBand; float cutoff; };
+bool ecologyGrass(uint kind) { return kind<5 || (kind>=15 && kind<20) || kind==22; }
+bool ecologyTree(uint kind) { return (kind>=9 && kind<12) || kind==20 || kind==21; }
+float ecologyHerbTone(float shade) { return shade>=65536?.78+.38*float(uint(shade)&255u)/255:shade; }
+PlantRanges ecologyRanges(uint kind,float shade) {
+    PlantRanges range;
+    if (kind == 4) {
+        range.nearBand=float2(12,20); range.farBand=float2(40,64); range.cutoff=134+48*(ecologyHerbTone(shade)-.97);
+    } else if (kind < 5) {
+        range.nearBand=float2(16,26); range.farBand=float2(72,118); range.cutoff=610;
+    } else if (kind < 9) {
+        range.nearBand=float2(10,20); range.farBand=float2(150,270); range.cutoff=680;
+    } else if (ecologyTree(kind)) {
+        range.nearBand=float2(48,88); range.farBand=float2(280,460); range.cutoff=2000;
+    } else if (kind == 15) {
+        range.nearBand=float2(22,34); range.farBand=float2(82,136); range.cutoff=580;
+    } else if (kind == 22) {
+        range.nearBand=float2(16,26); range.farBand=float2(78,128); range.cutoff=590;
+    } else if (kind >= 15) {
+        range.nearBand=float2(18,28); range.farBand=float2(72,118); range.cutoff=530;
+    } else {
+        range.nearBand=float2(41,81); range.farBand=float2(135,228); range.cutoff=493;
+    }
+    return range;
+}
+
+uint ecologyHash(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+float2 rotateWind2(float2 w, float dYaw) {
+    float s, c;
+    sincos(dYaw, s, c);
+    return float2(w.x * c + w.y * s, w.y * c - w.x * s);
+}
+
+// Compute Shader sub-clump generator: returns (dx, dy, dYaw, scaleMul) for satellite s of a visible grass clump.
+float4 ecologySubClump(uint seedBase, uint s, bool carpet, bool plume, float dist) {
+    float ampFade = 1.0;
+    if (carpet) ampFade = (s == 0u) ? (1.0 - smoothstep(46.0, 56.0, dist)) : (1.0 - smoothstep(19.0, 26.0, dist));
+    else if (plume) ampFade = (s == 0u) ? (1.0 - smoothstep(140.0, 170.0, dist)) : (1.0 - smoothstep(44.0, 58.0, dist));
+    if (ampFade <= 0.04) return float4(0, 0, 0, 0);
+    const uint h0 = ecologyHash(seedBase ^ (s * 0x9e3779b9u + 0x517cc1b7u));
+    const uint h1 = ecologyHash(h0 ^ 0x27d4eb2du);
+    const float u0 = float(h0 & 65535u) / 65536.0;
+    const float u1 = float(h0 >> 16) / 65536.0;
+    const float u2 = float(h1 & 65535u) / 65536.0;
+    const float u3 = float(h1 >> 16) / 65536.0;
+    const float angle = (float(s) * 2.0943951) + (u0 - 0.5) * 1.45;
+    const float radiusM = plume ? lerp(0.42, 0.96, u1) : lerp(0.18, 0.34, u1);
+    float sa, ca;
+    sincos(angle, sa, ca);
+    const float dYaw = plume ? (u2 - 0.5) * 0.85 : (u2 * 6.2831853);
+    const float scaleMul = (plume ? lerp(0.78, 1.24, u3) : lerp(0.88, 1.22, u3)) * lerp(0.35, 1.0, ampFade);
+    return float4(ca * radiusM, sa * radiusM, dYaw, scaleMul);
+}
+
+struct EcologyInstance {
+    float3 hi; float scale;
+    float3 lo; float yaw;
+    float3 up; float shade;
+    float transition, fromVisibility, toVisibility; uint kind;
+};
+struct EcologyJoint {
+    float3 center; float response;
+    uint parent; float phase, flutter; uint level;
+};
+struct VisiblePlant {
+    float3 wind; uint index;
+    float3 previousWind; uint pad;
+    float4 sub; // xy = local tangent offset (m), z = yaw offset (rad), w = scale multiplier (0 => 1)
+};
+
+float3 ecologyRelative(EcologyInstance instance) {
+    DF3 d = df3Sub(df3(instance.hi, instance.lo), df3(cameraEyeHi.xyz, cameraEyeLo.xyz));
+    return d.hi + d.lo;
+}
+
+float ecologyLife(EcologyInstance instance) {
+    return lerp(instance.fromVisibility, instance.toVisibility,
+                smoothstep(0, ecologyParams.y, ecologyParams.x - instance.transition));
+}
+
+void ecologyFrame(EcologyInstance item, out float3 right, out float3 forward) {
+    const float3 tangent = normalize(cross(abs(item.up.z) < .9 ? float3(0,0,1) : float3(0,1,0), item.up));
+    const float3 across = cross(item.up, tangent);
+    float s,c;
+    sincos(item.yaw, s, c);
+    right = tangent * c + across * s;
+    forward = across * c - tangent * s;
+}
+
+float3 planetaryWind(EcologyInstance item, float3 radial, float time, float3 right, float3 forward) {
+    const float3 east = cross(float3(0,0,1),radial);
+    const float3 prevailing=float3(.78,.23,.56);
+    const float3 crosswind=prevailing-radial*dot(prevailing,radial);
+    const float latitude=abs(radial.z);
+    const float3 drift=east*(.42 + .46*sin(6.4*latitude-.82))+crosswind*.44;
+    const float terrainPhase=dot(item.hi,float3(.017,.011,.023))+dot(item.lo,float3(.017,.011,.023));
+    const float gust=.72+.32*sin(time*1.35+terrainPhase)+.22*sin(time*2.31+terrainPhase*1.39);
+    const float3 flow=drift*gust+crosswind*(.13*sin(time*3.81-terrainPhase*.73));
+    return float3(dot(flow,right),dot(flow,forward),0) * ecologyWind.z;
+}
+
+float3 ecologyTransform(float3 v, float3 x, float3 y, float3 z) {
+    return v.x*x + v.y*y + v.z*z;
+}
+float3 rotateEcology(float3 v, float3 axis, float s, float c) {
+    return v*c+cross(axis,v)*s+axis*dot(axis,v)*(1-c);
+}
+
+void bendGrass(EcologyJoint blade, float2 bend, inout float3 p, inout float3 normal) {
+    const float h=max(0,p.z-blade.center.z);
+    const float2 slope=bend*(h*blade.response);
+    p.xy+=slope*h;
+    normal.z-=2*dot(slope,normal.xy);
+}
+
+float ecologyNoise(float3 p,float seed) {
+    const uint3 cell=asuint(int3(floor(p*18.7)));
+    uint h=(cell.x*0x8da6b343u)^(cell.y*0xd8163841u)^(cell.z*0xcb1ab31fu)^asuint(seed);
+    h^=h>>16; h*=0x7feb352du; h^=h>>15; h*=0x846ca68bu; h^=h>>16;
+    return float(h&65535u)/65536.0;
+}
