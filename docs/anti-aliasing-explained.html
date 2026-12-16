@@ -1,0 +1,2447 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>抗锯齿原理图解：MSAA / MFAA / FXAA / SMAA / TAA / TSR</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700&family=Noto+Serif+SC:wght@600;700&display=swap">
+<style>
+*{box-sizing:border-box}
+:root{
+  --bg:#0a0c12;--panel:#111725;--panel2:#0d1320;--line:#222c3e;
+  --txt:#dfe6f2;--dim:#8b97ab;--cy:#5ad1e0;--am:#ffb454;--pk:#ff7a9c;--gr:#7ee787;--vi:#a78bfa;
+}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:#0a0c12;color:var(--txt);font-size:16px;line-height:1.85;
+  font-family:"Noto Sans SC",system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background:radial-gradient(1100px 620px at 50% -8%,rgba(90,209,224,.10),transparent 60%),
+             radial-gradient(900px 500px at 90% 20%,rgba(167,139,250,.07),transparent 60%);
+}
+.wrap{position:relative;z-index:1;max-width:940px;margin:0 auto;padding:0 22px 110px}
+
+header{padding:66px 0 30px;border-bottom:1px solid var(--line);margin-bottom:44px}
+.eyebrow{font-size:12.5px;letter-spacing:3px;color:var(--cy);text-transform:uppercase;margin-bottom:16px}
+h1{font-family:"Noto Serif SC",Georgia,serif;font-size:36px;line-height:1.35;margin:0 0 16px;font-weight:700;letter-spacing:.3px}
+h1 em{font-style:normal;color:var(--cy)}
+.sub{color:var(--dim);font-size:15.5px;margin:0;max-width:640px}
+
+.tldr{margin:26px 0 0;padding:20px 22px;border:1px solid rgba(90,209,224,.25);border-radius:14px;background:rgba(90,209,224,.055)}
+.tldr h3{margin:0 0 10px;font-size:14px;letter-spacing:1.5px;color:var(--cy);font-weight:700}
+.tldr ol{margin:0;padding-left:20px;font-size:15px}
+.tldr li{margin:7px 0}
+.tldr b{color:#fff}
+
+nav.toc{margin:34px 0 0;display:flex;flex-wrap:wrap;gap:8px}
+nav.toc a{
+  font-size:13px;color:var(--dim);text-decoration:none;border:1px solid var(--line);
+  padding:5px 12px;border-radius:20px;transition:.2s;background:var(--panel2)
+}
+nav.toc a:hover{color:var(--cy);border-color:rgba(90,209,224,.5);transform:translateY(-1px)}
+
+section{margin:0 0 58px;scroll-margin-top:20px}
+.snum{display:inline-block;font-family:"Noto Serif SC",serif;font-size:13px;color:var(--cy);
+  border:1px solid rgba(90,209,224,.35);border-radius:6px;padding:1px 9px;margin-bottom:12px;letter-spacing:2px}
+h2{font-family:"Noto Serif SC",Georgia,serif;font-size:25px;line-height:1.45;margin:0 0 16px;font-weight:700}
+h3{font-size:17px;margin:26px 0 10px;color:#fff;font-weight:700}
+h3::before{content:"";display:inline-block;width:3px;height:14px;background:var(--cy);margin-right:9px;border-radius:2px;vertical-align:-1px}
+p{margin:0 0 14px}
+strong{color:#fff;font-weight:700}
+.hl{color:var(--cy);font-weight:500}
+.tag-am{color:var(--am);font-weight:500}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;background:#161d2c;padding:1px 6px;border-radius:4px;color:#cfd8e8}
+
+.note{border-left:3px solid var(--am);background:rgba(255,180,84,.07);padding:14px 18px;border-radius:0 10px 10px 0;margin:22px 0;font-size:15px}
+.note b{color:var(--am)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:18px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card h4{margin:0 0 8px;font-size:14.5px;color:var(--cy);font-weight:700;letter-spacing:.5px}
+.card.bad h4{color:var(--pk)}
+.card p{margin:0;font-size:14.5px;color:#c3ccdb;line-height:1.75}
+ul.tight{margin:10px 0 16px;padding-left:22px}
+ul.tight li{margin:6px 0}
+
+figure.demo{margin:24px 0 30px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 14px 0;overflow:hidden}
+figure.demo canvas{display:block;width:100%;border-radius:10px;background:#080b12}
+figcaption{font-size:13.5px;color:var(--dim);padding:12px 4px 13px;line-height:1.75}
+figcaption b{color:var(--cy);font-weight:500}
+
+.btns{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:0 4px}
+.btns button{
+  font-family:inherit;font-size:13px;color:var(--dim);background:#0e1522;border:1px solid var(--line);
+  padding:6px 14px;border-radius:20px;cursor:pointer;transition:.18s
+}
+.btns button:hover{color:#fff;border-color:rgba(90,209,224,.4)}
+.btns button.on{color:#04222a;background:var(--cy);border-color:var(--cy);font-weight:700}
+.btns .hint{font-size:12.5px;color:#5d6a80;align-self:center;margin-left:4px}
+
+.pipe{display:flex;gap:6px;align-items:stretch;flex-wrap:wrap;margin:22px 0 8px}
+.pipe .step{
+  flex:1;min-width:112px;background:var(--panel2);border:1px solid var(--line);border-radius:11px;
+  padding:12px 10px;text-align:center;position:relative
+}
+.pipe .step .t{font-size:13.5px;font-weight:700;color:#e6ecf7}
+.pipe .step .s{font-size:11.5px;color:#66748c;margin-top:4px;line-height:1.5}
+.pipe .step.hot{border-color:rgba(90,209,224,.45);background:rgba(90,209,224,.07)}
+
+
+table{width:100%;border-collapse:collapse;margin:20px 0 8px;font-size:14px}
+th,td{padding:11px 12px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--cy);font-weight:700;font-size:12.5px;letter-spacing:.8px;background:rgba(90,209,224,.05);white-space:nowrap}
+td:first-child{color:#fff;font-weight:500;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+.tbl-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+
+.swipe-hint{display:none;font-size:11.5px;color:#5d6a80;text-align:center;padding:0 0 8px;letter-spacing:.5px}
+.final{background:linear-gradient(180deg,rgba(126,231,135,.07),rgba(126,231,135,.02));border:1px solid rgba(126,231,135,.22);border-radius:14px;padding:20px 22px}
+.final h3::before{background:var(--gr)}
+.final ol{margin:6px 0 0;padding-left:20px}
+.final li{margin:8px 0;font-size:15px}
+
+footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#5d6a80;font-size:12.5px;line-height:1.8}
+
+@media(max-width:700px){
+  h1{font-size:25px;line-height:1.4}
+  h2{font-size:20px}
+  .grid2{grid-template-columns:1fr}
+  body{font-size:15px}
+  .wrap{padding:0 14px 80px}
+  header{padding:44px 0 24px}
+  figure.demo{padding:10px 0 0;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  figure.demo canvas{min-width:640px;border-radius:0}
+  figure.demo figcaption{padding:12px 14px 14px;min-width:0}
+  .btns{padding:0 12px;margin-bottom:10px;overflow-x:auto;flex-wrap:nowrap}
+  .btns button{white-space:nowrap;flex:0 0 auto}
+  .btns .hint{display:none}
+  .swipe-hint{display:block}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">Graphics / Anti-Aliasing</div>
+  <h1>为什么画面会有“狗牙”<br>以及 <em>TAA</em> 与 <em>TSR</em> 到底在做什么</h1>
+  <p class="sub">从 MSAA、MFAA、FXAA、SMAA 一路讲到 TAA 和 TSR —— 面向完全没接触过图形学的读者，每一节都配可动的图解。</p>
+
+  <div class="tldr">
+    <h3>先给结论</h3>
+    <ol>
+      <li>所有抗锯齿只做一件事：<b>让一个像素不要只取一个样本，而是多取几个再平均</b>。区别只在于"在哪一步取、取几个、怎么省算力"。</li>
+      <li>MSAA / MFAA 在<b>光栅化</b>阶段取，FXAA / SMAA 在<b>后处理</b>阶段取，TAA / TSR 把采样<b>摊到时间轴上</b>，靠历史帧累积。</li>
+      <li>TSR 不是新魔法，它是 <b>TAA 的重写版</b>：更聪明的历史权重、更好的重投影、加上空间重建，并且顺手把"低分辨率放大"一起做了。</li>
+    </ol>
+  </div>
+
+  <nav class="toc">
+    <a href="#s1">01 锯齿是什么</a>
+    <a href="#s2">02 超采样 SSAA</a>
+    <a href="#s3">03 MSAA</a>
+    <a href="#s4">04 MFAA</a>
+    <a href="#s5">05 FXAA / MLAA / SMAA</a>
+    <a href="#s6">06 TAA</a>
+    <a href="#s7">07 TSR</a>
+    <a href="#s8">08 对比表</a>
+  </nav>
+</header>
+
+<!-- ============ 00 总览 ============ -->
+<section id="s0">
+  <div class="snum">00</div>
+  <h2>一张图看懂：谁在第几步动手</h2>
+  <p>游戏画面从"模型"变成"屏幕上的像素"，大致要经过五步。不同抗锯齿方法<b>介入的位置不同</b>，这决定了它们能解决什么、解决不了什么。</p>
+
+  <div class="pipe">
+    <div class="step"><div class="t">几何 / 三角形</div><div class="s">模型、场景</div></div>
+    <div class="step hot"><div class="t">光栅化</div><div class="s">MSAA · MFAA<br>CSAA · EQAA</div></div>
+    <div class="step"><div class="t">着色</div><div class="s">光照、材质</div></div>
+    <div class="step hot"><div class="t">后处理</div><div class="s">FXAA · SMAA</div></div>
+    <div class="step hot"><div class="t">时域累积 / 输出</div><div class="s">TAA · TSR</div></div>
+  </div>
+  <p style="font-size:14px;color:var(--dim);margin-top:10px">越靠前介入，越"懂几何"，但越难实现、越受管线限制；越靠后介入，越便宜、越通用，但越"只能修表面"。</p>
+</section>
+
+<!-- ============ 01 锯齿 ============ -->
+<section id="s1">
+  <div class="snum">01</div>
+  <h2>锯齿到底是什么：一个像素只能有一种颜色</h2>
+
+  <p>屏幕是由一格一格的正方形像素拼起来的。渲染时，显卡对每个像素只问一个问题：<strong>"这个像素的中心点，落在三角形里面吗？"</strong></p>
+  <p>在 → 整个像素涂成物体颜色；不在 → 整个像素保持背景色。<span class="hl">非黑即白，没有中间状态。</span></p>
+  <p>但真实的物体边缘是连续的：一条斜线穿过某个像素时，可能只覆盖了这个像素的 30%。正确的画法应该是"30% 的物体色 + 70% 的背景色"，也就是一块浅灰。可光栅化只会给你纯黑或纯白，于是斜线变成了<b>一级一级的台阶</b>——这就是"狗牙"。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-alias"></canvas>
+    <figcaption><b>看这里：</b>左半边每个像素只取 1 个样本，三角的边缘全是阶梯，而且三角形一转，台阶的形状每帧都在跳（这叫"爬行" crawling）。右半边每个像素取 9 个样本再平均，边缘变成平滑的过渡带——注意它并没有变模糊，只是台阶中间多了灰阶。</figcaption>
+  </figure>
+
+  <h3>为什么它会"动"</h3>
+  <p>静态截图里狗牙只是难看；一旦镜头移动，问题就严重了：台阶的形状<b>每帧都在变</b>，细线会时断时续，远处的栏杆、铁丝网会像虫子一样蠕动。这种时间上的不稳定，比静态的锯齿更让人难受，也是后面 TAA 存在的根本理由。</p>
+
+  <div class="note">
+    <b>术语：</b>这个现象在信号处理里叫<b>走样（aliasing）</b>。原理是采样率不够——当画面里的细节（细线、高频条纹）比像素更密时，采样就会"误解"信号，产生原本不存在的花纹（摩尔纹）或台阶。抗锯齿（Anti-Aliasing，AA）本质就是<b>提高采样率</b>。
+  </div>
+</section>
+
+<!-- ============ 02 SSAA ============ -->
+<section id="s2">
+  <div class="snum">02</div>
+  <h2>最朴素也最贵的解法：超采样 SSAA</h2>
+
+  <p>既然一个样本不够，那就多取几个。SSAA（Super-Sampling Anti-Aliasing）的做法非常直白：<strong>把整幅画面按 2×2 或 4×4 的更高分辨率渲染，然后缩回原尺寸</strong>。缩小的时候，4 个或 16 个子像素的颜色一平均，边缘自然就有了过渡。</p>
+
+  <p>下面的图把<b>一个像素放大成了一个方块</b>，白线是物体边缘。你可以切换每边取几个样本，看看"落在物体内部的样本数 ÷ 总样本数"如何决定这个像素最终的颜色。</p>
+
+  <figure class="demo">
+    <div class="btns" id="ssaa-btns">
+      <button data-n="1">1×1（关 AA）</button>
+      <button data-n="2">2×2 = 4 样本</button>
+      <button data-n="4" class="on">4×4 = 16 样本</button>
+      <button data-n="8">8×8 = 64 样本</button>
+      <span class="hint">← 点一下切换</span>
+    </div>
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-ssaa"></canvas>
+    <figcaption><b>看这里：</b>青色点是落在物体内的样本，灰圈是落在物体外的。<b>覆盖率 = 落在物体内的样本数 ÷ 总样本数</b>，它直接决定这个像素被涂成多亮（右边色块）。样本越多，灰阶越细腻、边缘越平滑——但代价是着色次数跟着翻倍。</figcaption>
+  </figure>
+
+  <p>SSAA 的效果是所有方法里最"正确"的：几何边缘、纹理、高光、透明，<b>什么都能治</b>。问题是成本——4×4 就是 <strong>16 倍的着色开销和 16 倍的显存</strong>。这个价格没人付得起，所以它只出现在离线渲染和"老游戏开 8x 超采样"这种炫技场景里。</p>
+  <p>后面所有方法，本质上都是在回答同一个问题：<span class="hl">能不能少花点钱，拿到接近 SSAA 的结果？</span></p>
+</section>
+
+<!-- ============ 03 MSAA ============ -->
+<section id="s3">
+  <div class="snum">03</div>
+  <h2>MSAA：只在边缘多采样，颜色只算一次</h2>
+
+  <p>MSAA（Multi-Sample Anti-Aliasing）的关键洞察是：<strong>绝大多数像素根本没被边缘切到</strong>。一帧画面里，真正"半覆盖"的像素可能只占 5%~10%。既然只有它们需要混合，为什么所有像素都要付出 4 倍代价？</p>
+
+  <p>于是 MSAA 拆成了两件事：</p>
+  <ul class="tight">
+    <li><b>覆盖率</b>按子样本算：每个像素存 4 个（或 8 个）子样本的位置，光栅化时逐个判断"在不在三角形内"，得到 0/4、1/4、2/4… 的覆盖率。</li>
+    <li><b>颜色</b>仍然只算一次：光照、纹理、材质这些昂贵计算，还在像素中心做一次，然后把结果按覆盖率分给各个子样本。</li>
+  </ul>
+  <p>最后"Resolve"阶段把 4 个子样本平均，得到这个像素的最终颜色。<span class="hl">所以 MSAA 是"4 倍覆盖率测试 + 1 倍着色"</span>，比 SSAA 的 4 倍着色便宜得多。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-msaa"></canvas>
+    <figcaption><b>看这里：</b>每条白色斜线切过的像素里都画了 4 个子样本点。内部像素 4 个点全亮（纯色，不需要混合），外部像素全灭，<b>只有被边缘切到的像素（琥珀色边框）才需要按 2/4、1/4 的比例混合</b>。整张画面 25 个像素，着色只跑了 25 次——而不是 100 次。</figcaption>
+  </figure>
+
+  <h3>为什么现在几乎没人用了</h3>
+  <p>MSAA 在 2005–2015 年是绝对主流，但现代渲染管线把它逼到了死角：</p>
+  <div class="grid2">
+    <div class="card bad">
+      <h4>它治不了"像素内部"的锯齿</h4>
+      <p>因为颜色只算一次。如果锯齿来自<b>着色器内部</b>——比如金属表面的高光边缘、细密的法线贴图、树叶和铁丝网的镂空（alpha test）、半透明物体——MSAA 完全无能为力，因为它压根不知道那里有边缘。</p>
+    </div>
+    <div class="card bad">
+      <h4>它和现代管线冲突</h4>
+      <p>延迟渲染要把几何信息写进 G-Buffer，开了 MSAA 就得为每个子样本存一份，带宽爆炸；大量后处理（Bloom、SSAO、色调映射）是在"最终那张平面图"上做的，会把 AA 效果重新糊掉；Nanite 这类虚拟几何体更是让 MSAA 直接失效。</p>
+    </div>
+  </div>
+  <p>所以 2015 年之后，3A 游戏基本集体转向了另一种思路——<b>不在几何阶段花钱，而是在时间轴上花钱</b>。这就是 TAA，我们在第 6 节讲。</p>
+</section>
+
+<!-- ============ 04 MFAA ============ -->
+<section id="s4">
+  <div class="snum">04</div>
+  <h2>MFAA：MSAA 的"省一半"版本</h2>
+
+  <p>MFAA（Multi-Frame Anti-Aliasing）是 NVIDIA 在 Maxwell 架构（2014）推出的技术，思路很取巧：<strong>既然人眼看不出一帧里 2 个样本和 4 个样本的差别，那就让相邻两帧使用不同的子样本图案</strong>。</p>
+
+  <p>第 1 帧用图案 A（4 个点偏左上），第 2 帧用图案 B（4 个点偏右下），两帧在视觉上叠加，大脑感受到的等效样本数是 8 个——但你只为 4 个样本付了钱。官方说法是<b>用 2× MSAA 的开销拿到接近 4× MSAA 的观感</b>。</p>
+
+  <div class="note">
+    <b>注意：</b>MFAA 依然是 MSAA 家族，所以 MSAA 的两个死穴（治不了着色器内部锯齿、与现代管线冲突）它一个都跑不掉。它只是把 MSAA 变得更便宜，没有改变 MSAA 的命运。今天你在驱动面板里还能看到这个选项，但新游戏基本不再支持。
+  </div>
+
+  <p>顺带提两个同类：<b>CSAA</b>（NVIDIA，Coverage Sampling AA，8x CSAA 存 8 个覆盖率样本但只有 4 个颜色样本）和 <b>EQAA</b>（AMD 的对应技术，Enhanced Quality AA），都是"覆盖率样本多于颜色样本"的省带宽思路，和 MFAA 属于同一类优化。</p>
+</section>
+
+<!-- ============ 05 FXAA / SMAA ============ -->
+<section id="s5">
+  <div class="snum">05</div>
+  <h2>FXAA / MLAA / SMAA：图都画完了，再拿橡皮擦磨一磨</h2>
+
+  <p>FXAA（Fast Approximate Anti-Aliasing）换了个完全不同的思路：<strong>我不关心几何，我只关心最终这张图</strong>。</p>
+
+  <p>它的流程是：把画面转成亮度图 → 找出亮度突变的地方（那就是边缘）→ 判断这条边缘的走向 → <b>沿着边缘方向做一次加权模糊</b>。台阶的直角被抹成了斜坡，看起来就平滑了。</p>
+
+  <p>这带来两个巨大的好处：<b>几乎免费</b>（一次全屏后处理，比 MSAA 便宜一个数量级），而且<b>什么都能治</b>——包括 MSAA 无能为力的 alpha test 树叶、半透明、以及后处理自己产生的锯齿。所以它经常和 MSAA 搭配使用，或者干脆单独顶上。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-fxaa"></canvas>
+    <figcaption><b>看这里：</b>左边是"低分辨率渲染后直接放大"的原始画面，字和细线全是台阶。右边是同一张图跑过 FXAA 之后——台阶变圆了，但<b>笔画也变糊了、细线变淡了</b>。每隔几秒会闪一下红色，那是 FXAA 判定为"边缘"的像素，它就是朝这些地方下手的。</figcaption>
+  </figure>
+
+  <h3>拆开看：FXAA 内部只有四个动作</h3>
+
+  <p>很多人以为 FXAA 是一个"智能模糊"，其实它是固定的四步流水线，一步一步来：</p>
+
+  <ul class="tight">
+    <li><b>① 转亮度图。</b>把 RGB 压成一个亮度值，后面的所有判断都在亮度上做（因为人眼对亮度最敏感，也因此代价极低）。</li>
+    <li><b>② 找亮度突变。</b>看当前像素和上下左右邻居的亮度差，超过阈值就打上"我是边缘"的标记。</li>
+    <li><b>③ 定方向、沿边搜到两端。</b>比较"上下差"和"左右差"，哪个大就说明边上法线朝哪边，于是<b>沿着这条边的走势往两头走</b>，一直走到亮度差降下来为止——那段长度就是这条边的跨度 L。</li>
+    <li><b>④ 按走向加权模糊。</b>沿边的方向取邻居做加权，台阶的直角被抹成斜坡。</li>
+  </ul>
+
+  <p>注意第 ③ 步：FXAA <b>知道这条边有多长</b>，但它不知道这条边在像素内部到底怎么斜着穿过——后者正是 MLAA 要补的那一步。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-fxaa2"></canvas>
+    <figcaption><b>看这里：</b>三个画面是同一块像素的三个阶段。<b>①</b> 琥珀色边角标出的是"被判定为边缘"的像素——只因为它和邻居的亮度差超了阈值。<b>②</b> 青框是一个正在被处理的像素，青色长箭头是<b>沿着台阶走势搜出来的这一段边</b>，两端打点，长度 L 显示在下方；虚线是另一条（被判为"非主方向"）的轴。<b>③</b> 按边的走向做加权模糊之后，一级级台阶被抹成了斜坡——但整个画面也跟着软掉了，这就是它"糊细节"的来源。</figcaption>
+  </figure>
+
+  <h3>它的本质局限</h3>
+  <ul class="tight">
+    <li><b>信息是猜的，不是算的。</b>它不知道真实的覆盖率是多少，只是照着邻居的颜色猜一个中间值，所以台阶抹得再圆也不是真的。</li>
+    <li><b>会连细节一起磨。</b>文字、细纹理、高频图案首当其冲，UI 和字体尤其明显，很多游戏因此单独排除 UI 层。</li>
+    <li><b>时间上不稳定。</b>每帧独立处理，边缘的判定结果会在帧与帧之间跳变，运动时边缘会"沸腾"（shimmering）。</li>
+    <li><b>细线会消失。</b>比一个像素还细的线，模糊之后直接变淡甚至没了。</li>
+  </ul>
+
+  <h3>MLAA：不靠"混合"，靠"重建覆盖率"</h3>
+
+  <p>MLAA（Morphological Anti-Aliasing，形态学抗锯齿）是 AMD 在 2010 年提出的后处理方法，和 FXAA 是同一年的对手。它们的出发点完全不同：</p>
+
+  <div class="grid2">
+    <div class="card">
+      <h4>FXAA 的做法</h4>
+      <p>找到边缘 → 看邻居多亮 → <b>直接混一点邻居的颜色</b>。它不知道这个像素到底被盖住了多少，只是"猜一个中间值"，所以细节会一起被磨掉。</p>
+    </div>
+    <div class="card">
+      <h4>MLAA 的做法</h4>
+      <p>找到边缘 → 把边缘切成一段段"台阶" → 根据台阶的形状 <b>反推出这条边在像素内部是怎么斜着切过去的</b> → 按切出来的面积决定这个像素该有多亮。它在<b>重建覆盖率</b>，而不是在模糊。</p>
+    </div>
+  </div>
+
+  <p>具体四步：</p>
+  <ul class="tight">
+    <li><b>找边缘</b>：比较相邻像素的亮度差，超过阈值就标记一条"边缘线段"。</li>
+    <li><b>连线成段</b>：把相邻的边缘线段串起来，找到这段台阶的起点和终点，算出它的<b>长度 L</b>（这个台阶跨了几个像素）。</li>
+    <li><b>模式匹配（morphological 的由来）</b>：根据 L 和上下台阶的关系，判断这里是一个斜线、一个 L 形转角，还是一个孤立点，查表得到这个像素内部那条"斜切线"的位置。</li>
+    <li><b>按面积混合</b>：算出斜切线把这个像素切成了多大比例，用这个比例做 alpha 混合——<b>等价于补上了真实覆盖率</b>。</li>
+  </ul>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-mlaa"></canvas>
+    <figcaption><b>看这里：</b>左边是每个像素只取 1 个样本的原始结果——非黑即白，边缘是一级级台阶。右边是同一条边经过 MLAA 处理：<b>每个被边缘切到的像素，按"斜切线切出的面积"填成半透明</b>，台阶被换成了连续的斜坡。注意它和 FXAA 的本质差异：这些半透明像素不是"照着邻居调出来的颜色"，而是"这一格被盖住了 63%"的诚实回报——所以边缘两侧的颜色都还保得住，不会整体发糊。</figcaption>
+  </figure>
+
+  <h3>再放大一层：L 是怎么变成一条斜线的</h3>
+
+  <p>MLAA 最关键的一步是<b>模式匹配</b>：它把边缘切成一段段"台阶"，量出这段台阶的长度 L，然后<b>反推</b>——如果真实的那条边是直的，那么走 L 个像素、横移 1 个像素，斜率就是 1/L。有了斜率，就能算出每一格被斜线切走了多少面积。</p>
+
+  <p>所以 L 不只是"数一数"，它<b>直接决定了边缘的倾斜角度</b>：L 小 → 边很陡 → 中间那格几乎是对半切（0.5），斜坡很短；L 大 → 边很缓 → 相邻几格的覆盖率是 0.86、0.5、0.14 这样慢慢过渡，斜坡很长、很细腻。下面这个动画每 3 秒换一次 L，你能直接看到"同一套规则，换一个 L 就换一个倾斜角"。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-mlaa2"></canvas>
+    <figcaption><b>看这里：</b>左边是 1 样本的原始结果，琥珀框标出<b>这一段台阶</b>，它跨了几格就说明 L 是几。<b>右边</b>是按 L 查表重建出来的那条斜线（青色虚线），每一格的亮度就是它<b>被斜线切走的面积比</b>——数字直接标在格子上。留意当 L 从 2 变到 5 时，斜线越来越缓，需要"半透明"的格子也越来越多，这就是为什么长而缓的边缘看起来最细腻。</figcaption>
+  </figure>
+
+  <p><b>代价是什么：</b>MLAA 比 FXAA 贵（要多趟 pass：找边缘、连段、查表、混合），而且它<b>只认台阶</b>——遇到细线、点状高光、复杂纹理这些构不成"台阶"的东西就无能为力，文字和细小图案依旧会受损。它同样是逐帧独立的，运动时边缘会轻微跳动。</p>
+
+  <p><b>SMAA</b>（Subpixel Morphological AA）就是 MLAA 的全面改进版：用更精细的模式识别（能处理亚像素级的形状）、用更准的面积计算代替粗糙的混合权重，所以比 MLAA 更干净、更保细节，代价是再贵一点点。它还有个带时域的版本 SMAA T2x，那已经是 TAA 的思路了。</p>
+
+  <p style="font-size:14px;color:var(--dim)">一句话理清这条线：<b>FXAA → MLAA → SMAA</b>，是把"模糊混色"逐步换成"重建真实覆盖率"的过程，越往后越准、也越贵。</p>
+</section>
+
+<!-- ============ 06 TAA ============ -->
+<section id="s6">
+  <div class="snum">06</div>
+  <h2>TAA：把采样摊到时间上，一帧只采一个点</h2>
+
+  <p>TAA（Temporal Anti-Aliasing，时域抗锯齿）是过去十年最重要的图形技术之一，也是 TSR 的基础。它的想法非常漂亮：</p>
+
+  <p><strong>既然一帧里多取样本很贵，那为什么不在这一帧取 1 个、下一帧取 1 个、下下帧再取 1 个——每个样本的位置都稍微挪一点点，最后把 16 帧的结果累加起来？</strong></p>
+
+  <p>结果等价于"每个像素有 16 个样本"，但每帧你只渲染了一次。<span class="hl">用时间换了空间。</span></p>
+
+  <h3>三个必要零件</h3>
+  <ul class="tight">
+    <li><b>抖动（Jitter）</b>：每帧把投影矩阵平移不到一个像素的距离，让采样点在像素内部轮换位置（常用 Halton 序列保证分布均匀）。</li>
+    <li><b>运动向量（Motion Vector）</b>：物体和相机在动，上一帧那个样本现在跑到屏幕的哪个位置了？必须算出来，否则历史会对不上。</li>
+    <li><b>历史缓冲 + 混合</b>：把上一帧的结果按运动向量"搬"到当前帧，然后和当前帧的采样按权重混合（通常是 0.9 旧 + 0.1 新）。</li>
+  </ul>
+
+  <p>先看单个像素上发生了什么：</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-taa"></canvas>
+    <figcaption><b>看这里：</b>左边的方块就是一个被放大成一整块的像素，白线是物体边缘。每一帧只取一个样本（亮起的那个点），采到的要么是 1（在物体内）要么是 0（在外面）——<b>单看这一帧，这个像素在纯黑和纯白之间疯狂闪烁</b>。但把 16 帧的样本累积起来求平均（右边曲线），结果稳稳收敛到真实覆盖率 0.63，这就是 TAA 的全部魔法。</figcaption>
+  </figure>
+
+  <h3>代价：鬼影从哪里来</h3>
+  <p>TAA 最著名的问题就是<b>鬼影 / 拖影（ghosting）</b>。原因很直白：历史权重高达 0.9，意味着<b>旧信息很难被赶走</b>。当一块物体刚刚移开、露出后面的背景时，背景的新采样只占 10%，要花十几帧才能把残留的旧颜色冲淡——屏幕上就留下了一条淡淡的残影。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-ghost"></canvas>
+    <figcaption><b>看这里：</b>两边的方块以同样的速度左右移动。左边是"无脑累积"的历史缓冲，每一帧只掺入 10% 的新画面，于是拖出一条长长的尾巴。右边加了<b>邻域校验（neighborhood clamping）</b>：新采样必须落在当前帧周围 3×3 像素的颜色范围之内，超出就判定"这是旧东西"，直接把历史丢掉——拖影消失了，代价是边缘会有轻微闪烁。</figcaption>
+  </figure>
+
+  <p>这项校验叫 <b>neighborhood clamping</b>，是 TAA 里最关键的一行防线。它解决拖影的方式很粗暴：<span class="hl">宁可不信历史，也不留残影</span>。</p>
+
+  <h3>拆开看：neighborhood clamping 到底在做什么</h3>
+
+  <p>它的规则只有一句话：<strong>这一帧这个像素周围长什么样，历史颜色就必须长什么样；长成别的样子，就说明它是过期数据。</strong></p>
+
+  <p>落到代码上是三步：</p>
+
+  <p><b>① 取邻域。</b>把这个像素和它周围一圈邻居（3×3 共 9 个像素）在当前帧的颜色拿出来。</p>
+  <p><b>② 量出"允许范围"。</b>算这 9 个值的最小值和最大值，得到区间 <code>[min, max]</code>。如果考虑 R/G/B 三个通道，这个范围就是一个立方体盒子，所以叫 <b>box clipping（盒子裁剪）</b>。</p>
+  <p><b>③ 把历史塞进盒子里。</b>从上一帧搬过来的历史颜色 H，如果超出上界就压到 max，低于下界就抬到 min，然后才参与混合：</p>
+
+  <p style="text-align:center;font-size:15.5px;color:#cfd8e8;background:#0d1320;border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:16px 0">
+    H' = clamp(H, min, max)<br>
+    <span style="color:var(--dim);font-size:13.5px">最终输出 = 0.9 × H' + 0.1 × 本帧新采样</span>
+  </p>
+
+  <p>为什么这样就能杀掉鬼影？想象一块白色物体刚刚移开：此刻这个像素周围 9 个邻居全是背景的深色，<code>min = max = 深色</code>。历史里那个"白色"连盒子的边都够不着，直接被压成深色——<b>鬼影在半帧之内就没了</b>，而不是慢慢淡出十几帧。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-clamp"></canvas>
+    <figcaption><b>看这里：</b>左边是这一帧中心像素的 3×3 邻域（越亮表示越白），中间那条色带是 9 个邻居构成的允许范围 <code>[min,max]</code>，粉色点是历史颜色 H，青色点是本帧新采样 S。<b>当 H 落在色带外面时，它会被拽到色带边缘（H'）再参与混合</b>。右边两条曲线是无钳制 / 有钳制的输出对比——物体移开的瞬间，有钳制的那条几乎立刻掉下去，无钳制的那条要拖很久。<br><b>注意"边缘扫过"的那一段：</b>当边缘正好穿过这个 3×3，邻域里既亮又暗，<code>min=0、max=1</code>，盒子宽得能装下任何颜色，clamp 形同虚设——这就是 TAA 在运动边缘上特别容易糊的根本原因。</figcaption>
+  </figure>
+
+  <h3>进阶版：variance clipping（方差裁剪）</h3>
+
+  <p>min/max 有个明显缺陷：<b>只要邻域里混进一个噪点</b>（Lumen 的采样噪声、闪烁的高光、粒子），范围立刻被撑到最宽，clamp 当场失效。所以实际工程里几乎不用裸的 min/max，而是用它更稳的版本：</p>
+
+  <ul class="tight">
+    <li>算邻域 9 个值的<b>均值 μ 和标准差 σ</b>；</li>
+    <li>允许范围改成 <code>[μ − γσ, μ + γσ]</code>，γ 一般取 1~2；</li>
+    <li>再把历史夹进这个范围。</li>
+  </ul>
+
+  <p>它不理会孤立噪点，范围贴合"这片区域正常的颜色波动"，所以拖影和闪烁都更少。UE 的 TAA、TSR 以及绝大多数现代引擎，用的都是这一套（或它的变体）。</p>
+
+  <p>而 <b>γ 就是那个天平</b>：γ 调大 → 盒子变宽 → 更信历史 → 画面稳但拖影多；γ 调小 → 盒子变窄 → 更信当前帧 → 干净但会闪、细节被削掉。这就是为什么同一个 TAA 在不同游戏里观感能差那么多——很多差异只是这个参数和它的组合方式不同。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-variance"></canvas>
+    <figcaption><b>看这里：</b>左上那排圆点是这一帧 3×3 邻域的 9 个采样值，横轴是亮度。琥珀色的那个是"噪点"，它每隔两秒冲高一次。<br><b>粉色盒子是 [min, max]</b>：噪点一冲上来，盒子立刻被撑到 0.5 宽——历史里那个亮到 0.97 的鬼影就落在盒子里，<b>clamp 形同虚设，只能把它夹到 0.69</b>。<b>青色盒子是 [μ−γσ, μ+γσ]</b>：同一个噪点只把它推到 0.27 宽，鬼影被老老实实夹到 0.47 切掉。<br>右边的曲线是两种盒子的宽度随时间变化——粉色每冲一次就被顶到 0.5，青色只有 0.27。<b>这就是"方差裁剪"比 min/max 稳的全部原因：它衡量的不是"极值在哪"，而是"这片区域正常波动多大"。</b></figcaption>
+  </figure>
+
+  <h3>TAA 到底赢在哪、输在哪</h3>
+  <div class="grid2">
+    <div class="card">
+      <h4>它赢在哪</h4>
+      <p>唯一能同时干掉几何边缘、着色器内部、alpha test、透明、后处理所有锯齿的方案；每帧只渲染一次，成本可控；顺带还能把低分辨率画面"补"成高分辨率（TAAU）。</p>
+    </div>
+    <div class="card bad">
+      <h4>它输在哪</h4>
+      <p>快速运动时细节糊成一片（运动模糊感）；静止时高频细节会闪烁或丢失；遮挡变化处容易残留；透明物体、粒子、无运动向量的物体是重灾区；需要额外的历史缓冲带宽。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 07 TSR ============ -->
+<section id="s7">
+  <div class="snum">07</div>
+  <h2>TSR：把 TAA 整套重写了一遍</h2>
+
+  <p>TSR（Temporal Super Resolution，时域超分辨率）是虚幻引擎 5 引入的技术，在 UE5 里它<b>同时取代了 TAA 和 TAAU</b>，成为默认的抗锯齿与上采样方案。名字里的"Super Resolution"点明了它的野心：<strong>它不只是抗锯齿，它还要把低分辨率的画面重建成高分辨率</strong>。</p>
+
+  <p>为什么 UE5 必须重写 TAA？因为 Lumen（全动态全局光照）和 Nanite（虚拟几何体）让画面里充满了<b>极高频的细节</b>——每像素几十个三角形、噪点式的光照采样。老 TAA 那种"指数混合 8 帧"的粗暴平均，会把 Lumen 的噪点糊成一团，同时把 Nanite 的细节一起抹平。</p>
+
+  <h3>四个核心差异</h3>
+
+  <p><b>① 从"固定权重平均"改成"按样本数加权"</b><br>
+  TAA 是每帧固定混合 0.9/0.1，不管这个像素的历史可不可靠。TSR 会统计每个像素历史上积累了多少有效样本，<b>历史越可靠就越信任历史</b>。这带来一条很有用的性质：静止画面会快速收敛到非常干净的结果，而不是永远在 0.9 的噪声里晃。</p>
+
+  <p><b>② 更严格的重投影验证</b><br>
+  判断"上一帧这个样本还属不属于同一个表面"时，TSR 用了更多信息（深度、法线、速度、遮挡关系），能识别出"物体转过来了""这里被别的东西挡住了"这类情况，直接作废旧历史。鬼影比 TAA 少得多。</p>
+
+  <p><b>③ 空间重建，而不是时间模糊</b><br>
+  这是 TSR 和 TAA 观感差距最大的地方。TAA 累积完之后画面是"糊"的——因为它真的在做低通滤波。TSR 在累积的同时，会用当前帧邻域像素的信息<b>重建</b>高频细节，所以它在静止时能保住锐利的边缘和纹理，而不是越看越软。</p>
+
+  <p><b>④ 天生就是上采样器</b><br>
+  TSR 直接从 50%~67% 的内部分辨率（性能模式下甚至更低）渲染，再重建到输出分辨率。<b>抗锯齿和放大是同一次运算完成的</b>——这就是它能顶替 TAAU 的原因。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-tsr"></canvas>
+    <figcaption><b>看这里：</b>两边都是先在 50% 分辨率下渲染。左边是单帧直接放大——细线和圆圈的边缘全是台阶，而且因为每帧采样点位置在抖，边缘的台阶每分钟都在变。右边每帧把采样点抖一点点再累积 64 帧，细节被一帧一帧"补"回来，边缘变成平滑的连续过渡。<b>这就是 TAA/TSR 家族共用的核心机制</b>：一帧的信息不够，那就用 64 帧凑。</figcaption>
+  </figure>
+
+  <h3>空间重建：细节到底是怎么被"补"回来的</h3>
+
+  <p>先看清问题。TAA 这一套"抖动 + 累积"，本质是在做<b>平均</b>，而平均就是<b>低通滤波</b>——它把台阶抹平的同时，也会把真正的高频细节（细纹理、锐利边缘、小字）一起削掉。这就是为什么很多游戏的 TAA 看起来"糊、油、像贴了层膜"。</p>
+
+  <p>TSR 的解法不是"少平均一点"（那会回到闪烁），而是<b>在累积之外，再加一道"重建"</b>：既然当前帧的邻域里其实还残留着信息，那就用它们把被平均掉的高频估出来。</p>
+
+  <p>概念上分四步：</p>
+
+  <p><b>① 拆亮度与色度。</b>把颜色分成"亮度（luma）"和"色度（chroma）"两部分。人眼对色度分辨率极不敏感，所以色度可以放心大胆地模糊，算力省下来全砸在亮度上——亮度保住了，画面就保住了锐度。</p>
+
+  <p><b>② 估局部统计量。</b>在每个像素周围算均值和方差（也就是"这片区域颜色波动有多大"）。这一步决定了这个像素<b>该平滑还是该保锐</b>：平坦区域放开手滤波（消噪），高对比区域收着点（保边）。</p>
+
+  <p><b>③ 保边滤波。</b>真正做重建时，邻居的权重不只是看"离得多近"，还要看"像不像"：颜色差得远、深度不连续、法线不朝向同一个面的邻居，权重直接压到接近 0。<span class="hl">结果就是滤波绝不跨越物体边界</span>——这才是"重建"和"模糊"的分水岭。</p>
+
+  <p><b>④ 反振铃（anti-ringing）。</b>重建天生会过冲：边缘两侧冒出多余的亮边和暗边（叫 ringing，和图像压缩里的振铃同源）。修法很朴素——拿当前帧邻域的<b>最小/最大值当硬边界</b>，把过冲的部分夹回去。注意这一步和第 6 节的 clamp 是同一个思想，只不过这里夹的是"重建结果"，那里夹的是"历史"。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-spatial"></canvas>
+    <figcaption><b>看这里：</b>左边是一块被放大 7×7 的像素——左半是亮面、右半是暗面，中间一条斜边，而且每个像素都在<b>抖</b>（模拟时域还没攒够样本时的噪声）。青色方框是正在工作的 3×3 滤波窗口。右边是同一个窗口扫过之后的输出。<br><b>关键在窗口压到 edge 上时</b>：它会把 9 个邻居的"相似度权重"算出来，斜对面那几个（跨过边缘的）权重直接掉到 0.0x，所以边缘依然是硬切的；而落在同一侧的邻居权重接近 1，噪声被平均掉了。<b>噪点消失、边缘保住，这就是空间重建要的两个效果。</b></figcaption>
+  </figure>
+
+  <p>于是 TSR 的完整流程是<b>两条腿走路</b>：时域累积负责"把样本凑够、消掉随机噪声"，空间重建负责"把被平均掉的细节补回来、把边缘守住"，最后按<b>历史可靠度</b>（这个像素攒了多少有效样本、重投影验证过没过）决定这一帧更信哪一边。新出现的区域历史不可靠 → 多用空间重建；静止区域历史很稳 → 直接用累积结果，画面极干净。</p>
+
+  <div class="note">
+    <b>为什么要这么麻烦？</b>因为抗锯齿和信息量是天然对立的：想要平滑，就得多平均；想多平均，就会丢细节。TAA 偏向平滑（所以糊），MSAA 偏向信息（所以只治几何边缘），TSR 想两个都要——它用的办法是"平均的时候知道自己在平均什么"。这也是它比 TAA 贵将近一倍的原因。
+  </div>
+
+  <div class="note">
+    <b>和 DLSS / FSR 什么关系？</b>三者解决的是同一个问题（时域累积 + 上采样），路线不同：<b>DLSS</b> 用神经网络做重建，需要专用硬件（Tensor Core），质量最好；<b>FSR 2/3</b> 是跨平台的纯算法实现，什么显卡都能跑；<b>TSR</b> 是引擎内置的，不需要专用硬件，质量介于两者之间，胜在"零依赖、开箱即用"。
+  </div>
+
+  <h3>TSR 也不是免费的</h3>
+  <p>它的算力开销<b>明显高于 TAA</b>（多做了一遍空间重建），这也是为什么 UE5 里低端设备常常要降级回 TAA。另外它在两种情况下仍会露馅：画面刚加载/快速切换镜头时的<b>初始噪声</b>（历史还没攒够），以及极端快速运动或半透明叠加处的<b>轻微残影</b>。</p>
+</section>
+
+<!-- ============ 08 对比 ============ -->
+<section id="s8">
+  <div class="snum">08</div>
+  <h2>横向对比：八种方法放一起看</h2>
+
+  <div class="tbl-scroll">
+  <table>
+    <thead>
+      <tr><th>方法</th><th>介入阶段</th><th>成本</th><th>能治什么</th><th>留下的问题</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>SSAA</td><td>渲染全程</td><td>×4 ~ ×16</td>
+        <td>一切。最"正确"的参考标准</td>
+        <td>贵到没人用，只存在于离线渲染</td>
+      </tr>
+      <tr>
+        <td>MSAA</td><td>光栅化</td><td>低（着色仍 1 次）</td>
+        <td>几何边缘</td>
+        <td>着色器内部/透明/alpha test 无效；与延迟渲染、后处理、Nanite 冲突</td>
+      </tr>
+      <tr>
+        <td>MFAA</td><td>光栅化（驱动层）</td><td>≈ 2× MSAA</td>
+        <td>同 MSAA，观感接近 4×</td>
+        <td>同 MSAA 的全部局限，且需驱动/游戏支持</td>
+      </tr>
+      <tr>
+        <td>FXAA</td><td>后处理</td><td>极低（几乎免费）</td>
+        <td>几乎所有锯齿的"痕迹"，包括透明与后处理锯齿</td>
+        <td>糊细节和文字；细线消失；时间上闪烁；信息是猜的</td>
+      </tr>
+      <tr>
+        <td>MLAA</td><td>后处理</td><td>中低（要多跑几遍）</td>
+        <td>同 FXAA，但按"重建出的覆盖率"混合，边缘更接近真实几何</td>
+        <td>只能处理几何台阶；斜线锐利的细纹理会被误判；逐帧独立判定，运动时会跳</td>
+      </tr>
+      <tr>
+        <td>SMAA</td><td>后处理</td><td>低</td>
+        <td>同 FXAA，但更干净、更保细节</td>
+        <td>仍是空间方法，高频细节和细线依然有损</td>
+      </tr>
+      <tr>
+        <td>TAA</td><td>时域累积</td><td>中（+历史缓冲带宽）</td>
+        <td>全部锯齿，含透明、着色器内部、后处理</td>
+        <td>鬼影/拖影、运动时糊、静止时细节闪烁、遮挡处残留</td>
+      </tr>
+      <tr>
+        <td>TSR</td><td>时域累积 + 空间重建 + 上采样</td><td>中高（高于 TAA）</td>
+        <td>全部锯齿，同时完成低分辨率 → 高分辨率重建</td>
+        <td>初始收敛期有噪声；极端运动/半透明处仍有残影；必须跑在支持它的引擎里</td>
+      </tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<!-- ============ 09 收尾 ============ -->
+<section id="s9">
+  <div class="snum">09</div>
+  <div class="final">
+    <h3>一句话记住它们</h3>
+    <ol>
+      <li><b>SSAA</b>：每像素真的画 N 遍，最准也最贵。</li>
+      <li><b>MSAA</b>：只在边缘数一数"盖住了几个子样本"，颜色还是只算一次。</li>
+      <li><b>MFAA</b>：让相邻帧轮流用不同子样本图案，用 2× 的钱买 4× 的观感。</li>
+      <li><b>FXAA</b>：图都画完了，找边缘磨一磨。便宜、通用，但只是把台阶磨圆。</li>
+      <li><b>MLAA</b>：同样是后处理，但它反推出"边缘在像素里怎么斜着切过去"，按面积补覆盖率——比 FXAA 更接近真相，代价是多跑几遍。</li>
+      <li><b>SMAA</b>：MLAA 的工程改良版，用预计算的查找表，快得多、也稳得多。</li>
+      <li><b>TAA</b>：每帧只采一个点，靠抖动 + 运动向量 + 累积，用 16 帧凑出 16 个样本。</li>
+      <li><b>TSR</b>：TAA 的重写版——历史权重更聪明、重投影更严格、加了空间重建，顺便把上采样也做了。</li>
+    </ol>
+    <p style="margin:16px 0 0;font-size:14.5px;color:#c3ccdb">
+      <b style="color:#fff">选型上：</b>现代 3A 管线基本只有两个选项——画质优先用 TSR（或 DLSS/FSR 的质量档），设备吃不住就降级到 TAA。MSAA 已经属于历史；FXAA 现在主要用来兜底、或者给 UI 层单独用。
+    </p>
+  </div>
+</section>
+
+<footer>
+  页面内所有动画均由 canvas 实时计算绘制，未使用任何预渲染视频或图片。<br>
+  图中"低分辨率渲染 → 抖动 → 累积"的演示是 TAA/TSR 机制的简化实现，用于说明原理，不代表具体引擎的实现细节。
+</footer>
+
+</div>
+
+<script>
+(function(){
+'use strict';
+
+var DPR = Math.min(window.devicePixelRatio || 1, 2);
+var DEMOS = [];
+var TAU = Math.PI * 2;
+
+function clamp(v,a,b){ return v<a?a:(v>b?b:v); }
+function smoothstep(a,b,x){ var t=clamp((x-a)/(b-a),0,1); return t*t*(3-2*t); }
+function mk(w,h){
+  var c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(w)); c.height=Math.max(1,Math.round(h));
+  return c;
+}
+
+/* ---------- 通用挂载 ---------- */
+function mount(id, opts){
+  var cv=document.getElementById(id);
+  if(!cv) return null;
+  var ctx=cv.getContext('2d');
+  var d={cv:cv,ctx:ctx,w:0,h:0,vis:false,s:{},fps:opts.fps||0,acc:0};
+  d.frame=function(t,dt){ opts.frame(d,t,dt); };
+  function fit(){
+    var r=cv.getBoundingClientRect();
+    var w=Math.round(r.width), h=Math.round(r.height);
+    if(!w||!h) return;
+    if(w===d.w && h===d.h) return;
+    d.w=w; d.h=h;
+    cv.width=Math.round(w*DPR); cv.height=Math.round(h*DPR);
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    if(opts.resize) opts.resize(d,w,h);
+  }
+  if(window.ResizeObserver){ new ResizeObserver(fit).observe(cv); }
+  if(window.IntersectionObserver){
+    new IntersectionObserver(function(es){
+      es.forEach(function(e){ d.vis=e.isIntersecting; });
+    },{threshold:0.01}).observe(cv);
+  } else { d.vis=true; }
+  fit();
+  DEMOS.push(d);
+  return d;
+}
+
+var prevT=0;
+function loop(now){
+  var dt = prevT ? Math.min(0.06,(now-prevT)/1000) : 0.016;
+  prevT = now;
+  for(var i=0;i<DEMOS.length;i++){
+    var d=DEMOS[i];
+    if(!d.vis || !d.w) continue;
+    if(d.fps){
+      d.acc += dt;
+      if(d.acc < 1/d.fps) continue;
+      d.acc = 0;
+    }
+    try{ d.frame(now/1000, dt); }catch(e){}
+  }
+  requestAnimationFrame(loop);
+}
+
+/* ---------- 场景绘制（细线条 + 圆 + 放射线） ---------- */
+function paintScene(g,W,H,ang,lw){
+  g.save();
+  g.fillStyle='#080b12';
+  g.fillRect(-20,-20,W+40,H+40);
+  var cx=W/2, cy=H/2, R=Math.min(W,H)*0.40;
+  g.translate(cx,cy);
+  g.rotate(ang);
+  g.lineCap='round';
+  g.lineJoin='miter';
+
+  // 外三角
+  g.strokeStyle='#e9eefb';
+  g.lineWidth=lw;
+  g.beginPath();
+  for(var k=0;k<3;k++){
+    var a=-Math.PI/2 + k*TAU/3;
+    var x=Math.cos(a)*R, y=Math.sin(a)*R;
+    if(k===0) g.moveTo(x,y); else g.lineTo(x,y);
+  }
+  g.closePath();
+  g.stroke();
+
+  // 内圆
+  g.strokeStyle='#5ad1e0';
+  g.lineWidth=lw*0.9;
+  g.beginPath();
+  g.arc(0,0,R*0.44,0,TAU);
+  g.stroke();
+
+  // 放射细线
+  g.strokeStyle='#ff8fae';
+  g.lineWidth=lw*0.7;
+  for(var m=0;m<5;m++){
+    var b=m*TAU/5+0.35;
+    g.beginPath();
+    g.moveTo(Math.cos(b)*R*0.47, Math.sin(b)*R*0.47);
+    g.lineTo(Math.cos(b)*R*0.96, Math.sin(b)*R*0.96);
+    g.stroke();
+  }
+  g.restore();
+}
+
+/* =========================================================
+   DEMO 1 —— 锯齿 vs 超采样
+   ========================================================= */
+(function(){
+  var OV={};
+  mount('cv-alias',{
+    fps:24,
+    resize:function(d,w,h){
+      var gap=24, pw=Math.floor((w-24-gap)/2), ph=h-46;
+      if(pw<10||ph<10) return;
+      OV.pw=pw; OV.ph=ph; OV.gap=gap;
+      OV.left=mk(pw,ph); OV.right=mk(pw,ph); OV.geo=mk(pw,ph);
+    },
+    frame:function(d,t){
+      if(!OV.pw) return;
+      var pw=OV.pw, ph=OV.ph, ang=t*0.52, ctx=d.ctx, w=d.w, h=d.h;
+
+      // ---- 1 样本：画出几何后做"硬阈值"，模拟光栅化的非黑即白 ----
+      var gg=OV.geo.getContext('2d');
+      gg.setTransform(1,0,0,1,0,0);
+      gg.clearRect(0,0,pw,ph);
+      paintSceneNoBg(gg,pw,ph,ang,1.9);
+      var img=gg.getImageData(0,0,pw,ph);
+      var dd=img.data;
+      for(var q=3;q<dd.length;q+=4){ dd[q] = dd[q]>105 ? 255 : 0; }
+      gg.putImageData(img,0,0);
+
+      var g1=OV.left.getContext('2d');
+      g1.setTransform(1,0,0,1,0,0);
+      g1.fillStyle='#080b12';
+      g1.fillRect(0,0,pw,ph);
+      g1.drawImage(OV.geo,0,0);
+
+      // ---- 9 样本：9 次亚像素抖动后累加平均 ----
+      var g2=OV.right.getContext('2d');
+      g2.setTransform(1,0,0,1,0,0);
+      g2.globalCompositeOperation='source-over';
+      g2.fillStyle='#080b12';
+      g2.fillRect(0,0,pw,ph);
+      g2.globalCompositeOperation='lighter';
+      g2.globalAlpha=1/9;
+      for(var i=0;i<3;i++){
+        for(var j=0;j<3;j++){
+          g2.save();
+          g2.translate(i/3,j/3);
+          paintSceneNoBg(g2,pw,ph,ang,1.9);
+          g2.restore();
+        }
+      }
+      g2.globalAlpha=1;
+      g2.globalCompositeOperation='source-over';
+
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var total=pw*2+OV.gap;
+      var x0=Math.round((w-total)/2), y0=34;
+
+      ctx.imageSmoothingEnabled=false;
+      ctx.drawImage(OV.left, x0, y0, pw, ph);
+      ctx.imageSmoothingEnabled=true;
+      ctx.drawImage(OV.right, x0+pw+OV.gap, y0, pw, ph);
+
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('未开 AA · 每像素 1 个样本', x0+pw/2, y0-13);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('超采样 3×3 · 每像素 9 个样本', x0+pw+OV.gap+pw/2, y0-13);
+      ctx.textAlign='left';
+    }
+  });
+
+  // 只画几何，不画背景（背景由外部填一次）
+  function paintSceneNoBg(g,W,H,ang,lw){
+    var cx=W/2, cy=H/2, R=Math.min(W,H)*0.40;
+    g.translate(cx,cy);
+    g.rotate(ang);
+    g.lineCap='round';
+    g.strokeStyle='#e9eefb';
+    g.lineWidth=lw;
+    g.beginPath();
+    for(var k=0;k<3;k++){
+      var a=-Math.PI/2 + k*TAU/3;
+      var x=Math.cos(a)*R, y=Math.sin(a)*R;
+      if(k===0) g.moveTo(x,y); else g.lineTo(x,y);
+    }
+    g.closePath();
+    g.stroke();
+    g.strokeStyle='#5ad1e0';
+    g.lineWidth=lw*0.9;
+    g.beginPath();
+    g.arc(0,0,R*0.44,0,TAU);
+    g.stroke();
+    g.strokeStyle='#ff8fae';
+    g.lineWidth=lw*0.7;
+    for(var m=0;m<5;m++){
+      var b=m*TAU/5+0.35;
+      g.beginPath();
+      g.moveTo(Math.cos(b)*R*0.47, Math.sin(b)*R*0.47);
+      g.lineTo(Math.cos(b)*R*0.96, Math.sin(b)*R*0.96);
+      g.stroke();
+    }
+  }
+})();
+
+/* =========================================================
+   DEMO 2 —— SSAA 采样点
+   ========================================================= */
+(function(){
+  var n=4;
+  var d=mount('cv-ssaa',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var size=Math.min(h-72, w*0.40);
+      var x0=42, y0=40;
+      var k=0.72 + 0.40*Math.sin(t*0.85);
+
+      ctx.fillStyle='#0f1626';
+      ctx.fillRect(x0,y0,size,size);
+
+      // 边缘线 0.62u + 0.86v = k
+      function px(u){ return x0+u*size; }
+      function py(v){ return y0+v*size; }
+      var v1=k/0.86, v2=(k-0.62)/0.86;
+
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x0,y0,size,size); ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(px(0),py(v1));
+      ctx.lineTo(px(1),py(v2));
+      ctx.lineTo(px(1),py(2));
+      ctx.lineTo(px(0),py(2));
+      ctx.closePath();
+      ctx.fillStyle='rgba(90,209,224,.14)';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x0,y0,size,size); ctx.clip();
+      ctx.strokeStyle='rgba(255,255,255,.7)';
+      ctx.lineWidth=1.4;
+      ctx.beginPath();
+      ctx.moveTo(px(0),py(v1));
+      ctx.lineTo(px(1),py(v2));
+      ctx.stroke();
+      ctx.restore();
+
+      var cnt=0, r = n<=2?5.2 : (n<=4?4.0:2.2);
+      for(var i=0;i<n;i++){
+        for(var j=0;j<n;j++){
+          var u=(i+0.5)/n, v=(j+0.5)/n;
+          var on = (0.62*u + 0.86*v) < k;
+          if(on) cnt++;
+          ctx.beginPath();
+          ctx.arc(px(u),py(v),r,0,TAU);
+          if(on){
+            ctx.fillStyle = n<=2 ? 'rgba(90,209,224,.95)' : 'rgba(126,231,135,.95)';
+            ctx.fill();
+          } else {
+            ctx.fillStyle='rgba(120,134,158,.28)';
+            ctx.fill();
+          }
+        }
+      }
+
+      ctx.strokeStyle='rgba(255,255,255,.18)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(x0+0.5,y0+0.5,size,size);
+
+      // 右侧结果
+      var cov=cnt/(n*n);
+      var sx=x0+size+56;
+      var sw=Math.min(120, w-sx-190);
+      if(sw<50) sw=50;
+
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(sx,y0,sw,sw);
+      ctx.fillStyle='rgba(233,238,251,'+cov.toFixed(3)+')';
+      ctx.fillRect(sx,y0,sw,sw);
+      ctx.strokeStyle='rgba(255,255,255,.25)';
+      ctx.strokeRect(sx+0.5,y0+0.5,sw,sw);
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('这个像素的最终颜色', sx, y0+sw+22);
+
+      ctx.font='700 15px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText(cnt+' / '+(n*n)+' = '+cov.toFixed(2), sx, y0+sw+52);
+
+      ctx.font='400 12.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('覆盖率 → 亮度', sx, y0+sw+74);
+
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('采样数：'+(n*n)+' 个 / 像素', x0, y0-14);
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('着色成本：'+(n*n)+' 倍', x0+150, y0-14);
+    }
+  });
+
+  var box=document.getElementById('ssaa-btns');
+  if(box){
+    box.addEventListener('click',function(e){
+      var b=e.target.closest('button');
+      if(!b) return;
+      n = parseInt(b.dataset.n,10) || 4;
+      Array.prototype.forEach.call(box.querySelectorAll('button'),function(x){
+        x.classList.toggle('on', x===b);
+      });
+    });
+  }
+})();
+
+/* =========================================================
+   DEMO 3 —— MSAA
+   ========================================================= */
+(function(){
+  var SUB=[[0.375,0.125],[0.875,0.375],[0.625,0.875],[0.125,0.625]];
+  mount('cv-msaa',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var N=5;
+      var cell=Math.min((h-104)/N, (w*0.52)/N);
+      var gw=cell*N;
+      var x0=34, y0=48;
+
+      var k=0.55 + 0.55*Math.sin(t*0.7);
+
+      var edgeCount=0, shaded=0;
+      for(var i=0;i<N;i++){
+        for(var j=0;j<N;j++){
+          var X=x0+i*cell, Y=y0+j*cell;
+          var cover=0;
+          for(var s=0;s<4;s++){
+            var u=(i+SUB[s][0])/N, v=(j+SUB[s][1])/N;
+            if((0.62*u + 0.86*v) < k) cover++;
+          }
+          var c=cover/4;
+          if(c>0 && c<1) edgeCount++;
+          shaded++;
+
+          ctx.fillStyle='rgba(233,238,251,'+(c*0.96).toFixed(3)+')';
+          ctx.fillRect(X,Y,cell,cell);
+
+          for(var q=0;q<4;q++){
+            var ux=X+SUB[q][0]*cell, uy=Y+SUB[q][1]*cell;
+            var on = ((0.62*(i+SUB[q][0])/N + 0.86*(j+SUB[q][1])/N) < k);
+            ctx.beginPath();
+            ctx.arc(ux,uy,Math.max(1.6,cell*0.045),0,TAU);
+            ctx.fillStyle = on ? 'rgba(255,122,156,.95)' : 'rgba(150,164,190,.30)';
+            ctx.fill();
+          }
+
+          if(c>0 && c<1){
+            ctx.strokeStyle='rgba(255,180,84,.95)';
+            ctx.lineWidth=1.6;
+            ctx.strokeRect(X+0.8,Y+0.8,cell-1.6,cell-1.6);
+          }
+        }
+      }
+
+      ctx.strokeStyle='rgba(255,255,255,.10)';
+      ctx.lineWidth=1;
+      for(var g=0;g<=N;g++){
+        ctx.beginPath();
+        ctx.moveTo(x0+g*cell, y0);
+        ctx.lineTo(x0+g*cell, y0+gw);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x0, y0+g*cell);
+        ctx.lineTo(x0+gw, y0+g*cell);
+        ctx.stroke();
+      }
+
+      var tx=x0+gw+40;
+      if(tx > w-250) tx = x0+gw+22;
+
+      ctx.font='700 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('MSAA 4× 的实际开销', tx, y0+16);
+
+      ctx.font='400 13px "Noto Sans SC",sans-serif';
+      var lines=[
+        ['着色调用', shaded+' 次', '#dfe6f2'],
+        ['子样本测试', (shaded*4)+' 次', '#dfe6f2'],
+        ['需要混合的像素', edgeCount+' 个', '#ffb454'],
+        ['若换成 SSAA 4×', (shaded*4)+' 次着色', '#ff7a9c']
+      ];
+      for(var L=0;L<lines.length;L++){
+        ctx.fillStyle='#8b97ab';
+        ctx.fillText(lines[L][0], tx, y0+52+L*30);
+        ctx.fillStyle=lines[L][2];
+        ctx.font='700 13px "Noto Sans SC",sans-serif';
+        ctx.fillText(lines[L][1], tx+132, y0+52+L*30);
+        ctx.font='400 13px "Noto Sans SC",sans-serif';
+      }
+
+      ctx.fillStyle='#66748c';
+      ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('琥珀框 = 被边缘切到的像素', x0, y0+gw+24);
+
+      ctx.fillStyle='#66748c';
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillText('每格 = 1 个像素，格内 4 个点是子样本', x0, y0-14);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 4 —— FXAA
+   ========================================================= */
+(function(){
+  var OV={};
+  function buildFXAA(pw,ph){
+    var s=3;
+    var src=mk(Math.max(4,Math.round(pw/s)), Math.max(4,Math.round(ph/s)));
+    var g=src.getContext('2d');
+    g.fillStyle='#080b12';
+    g.fillRect(0,0,src.width,src.height);
+
+    // 底色块
+    g.fillStyle='#141c2c';
+    g.fillRect(src.width*0.08, src.height*0.10, src.width*0.84, src.height*0.80);
+
+    g.fillStyle='#e9eefb';
+    g.textAlign='center';
+    g.textBaseline='middle';
+    g.font='700 '+Math.round(src.height*0.30)+'px "Noto Sans SC",sans-serif';
+    g.fillText('抗锯齿', src.width*0.5, src.height*0.36);
+
+    g.font='500 '+Math.round(src.height*0.15)+'px "Noto Sans SC",sans-serif';
+    g.fillText('A A  1 2 3 4', src.width*0.5, src.height*0.58);
+
+    g.strokeStyle='#5ad1e0';
+    g.lineWidth=1;
+    g.beginPath();
+    g.moveTo(src.width*0.12, src.height*0.86);
+    g.lineTo(src.width*0.88, src.height*0.66);
+    g.stroke();
+
+    var al=mk(pw,ph);
+    var ac=al.getContext('2d');
+    ac.imageSmoothingEnabled=false;
+    ac.drawImage(src,0,0,pw,ph);
+    return al;
+  }
+
+  function fxaaPass(canvas){
+    var w=canvas.width, h=canvas.height;
+    var ctx=canvas.getContext('2d');
+    var img=ctx.getImageData(0,0,w,h);
+    var d=img.data;
+    var lum=new Float32Array(w*h);
+    for(var i=0,p=0;i<lum.length;i++,p+=4){
+      lum[i]=(d[p]*0.299 + d[p+1]*0.587 + d[p+2]*0.114)/255;
+    }
+    var out=new Uint8ClampedArray(d);
+    var mask=new Uint8Array(w*h);
+    var TH=0.055;
+    for(var y=1;y<h-1;y++){
+      for(var x=1;x<w-1;x++){
+        var i0=y*w+x;
+        var nw=lum[i0-w-1], nn=lum[i0-w], ne=lum[i0-w+1];
+        var ww=lum[i0-1], ee=lum[i0+1];
+        var sw=lum[i0+w-1], ss=lum[i0+w], se=lum[i0+w+1];
+        var gx=(-nw-2*ww-sw)+(ne+2*ee+se);
+        var gy=(-nw-2*nn-ne)+(sw+2*ss+se);
+        var mag=Math.abs(gx)+Math.abs(gy);
+        var lmax=Math.max(nw,nn,ne,ww,lum[i0],ee,sw,ss,se);
+        var lmin=Math.min(nw,nn,ne,ww,lum[i0],ee,sw,ss,se);
+        if(mag<TH || (lmax-lmin)<TH*1.6) continue;
+        mask[i0]=1;
+        var o1,o2;
+        if(Math.abs(gx)>Math.abs(gy)){ o1=i0-w; o2=i0+w; }
+        else { o1=i0-1; o2=i0+1; }
+        var p0=i0*4, p1=o1*4, p2=o2*4;
+        var wt=0.34;
+        for(var c=0;c<3;c++){
+          var avg=(d[p1+c]+d[p2+c])*0.5;
+          out[p0+c]=d[p0+c]*(1-wt)+avg*wt;
+        }
+      }
+    }
+    var res=mk(w,h);
+    var rc=res.getContext('2d');
+    var img2=rc.createImageData(w,h);
+    img2.data.set(out);
+    rc.putImageData(img2,0,0);
+    return {img:res, mask:{data:mask,w:w,h:h}};
+  }
+
+  var lastKey='';
+  var built=null;
+
+  mount('cv-fxaa',{
+    resize:function(d,w,h){
+      var pw=Math.round((w-40)/2), ph=h-42;
+      if(pw<20||ph<20) return;
+      OV.pw=pw; OV.ph=ph;
+      var al=buildFXAA(pw,ph);
+      var fx=fxaaPass(al);
+      built={aliased:al, smooth:fx.img, mask:fx.mask};
+    },
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+      if(!built) return;
+
+      var gap=32, pw=OV.pw, ph=OV.ph;
+      var x0=Math.round((w-(pw*2+gap))/2), y0=32;
+
+      ctx.imageSmoothingEnabled=false;
+      ctx.drawImage(built.aliased, x0, y0, pw, ph);
+      ctx.drawImage(built.smooth, x0+pw+gap, y0, pw, ph);
+
+      // 边缘掩膜脉冲
+      var phase=(t%6);
+      if(phase>4.4){
+        var a=Math.min(1,(phase-4.4)/0.4)*0.55;
+        var m=built.mask;
+        var sc=pw/m.w, sy=ph/m.h;
+        ctx.fillStyle='rgba(255,80,110,'+a.toFixed(2)+')';
+        for(var y=0;y<m.h;y+=1){
+          for(var x=0;x<m.w;x+=1){
+            if(m.data[y*m.w+x]) ctx.fillRect(x0+pw+gap+x*sc, y0+y*sy, sc+0.5, sy+0.5);
+          }
+        }
+      }
+
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('原始：低分辨率直接放大', x0+pw/2, y0-12);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('FXAA 后处理，约 1ms', x0+pw+gap+pw/2, y0-12);
+      ctx.textAlign='left';
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 5 —— TAA 单像素累积
+   ========================================================= */
+(function(){
+  var ORDER=[0,5,10,15,2,7,8,13,1,4,11,14,3,6,9,12];
+  var STEP=0.24;
+
+  mount('cv-taa',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var fi=Math.floor(t/STEP);
+      var cycle=Math.floor(fi/16);
+      var n=(fi%16)+1;              // 当前累积到第 n 个样本
+      var k=0.58 + 0.26*Math.sin(cycle*0.95);
+
+      function inside(u,v){ return (0.62*u + 0.86*v) < k; }
+
+      // 真值：64x64 细采样
+      var hit=0, tot=64*64;
+      for(var a=0;a<64;a++) for(var b=0;b<64;b++){
+        if(inside((a+0.5)/64,(b+0.5)/64)) hit++;
+      }
+      var truth=hit/tot;
+
+      // 计算前 n 个样本的累积平均
+      var sum=0;
+      for(var s=0;s<n;s++){
+        var idx=ORDER[s];
+        var u=((idx%4)+0.5)/4, v=(Math.floor(idx/4)+0.5)/4;
+        if(inside(u,v)) sum++;
+      }
+      var avgN=sum/n;
+      var curIdx=ORDER[n-1];
+      var curU=((curIdx%4)+0.5)/4, curV=(Math.floor(curIdx/4)+0.5)/4;
+      var curVal=inside(curU,curV)?1:0;
+
+      // ---- 左：放大像素 ----
+      var size=Math.min(h-108, w*0.30);
+      var bx=50, by=44;
+      if(bx+size+40 > w*0.45){ bx=24; }
+
+      ctx.fillStyle='#0f1626';
+      ctx.fillRect(bx,by,size,size);
+
+      ctx.save();
+      ctx.beginPath(); ctx.rect(bx,by,size,size); ctx.clip();
+      ctx.beginPath();
+      ctx.moveTo(bx, by + (k/0.86)*size);
+      ctx.lineTo(bx + (1)*size, by + ((k-0.62)/0.86)*size);
+      ctx.lineTo(bx+size, by+size*2);
+      ctx.lineTo(bx, by+size*2);
+      ctx.closePath();
+      ctx.fillStyle='rgba(90,209,224,.13)';
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.beginPath(); ctx.rect(bx,by,size,size); ctx.clip();
+      ctx.strokeStyle='rgba(255,255,255,.65)';
+      ctx.lineWidth=1.6;
+      ctx.beginPath();
+      ctx.moveTo(bx, by + (k/0.86)*size);
+      ctx.lineTo(bx + size, by + ((k-0.62)/0.86)*size);
+      ctx.stroke();
+      ctx.restore();
+
+      // 16 个抖动位置
+      for(var q=0;q<16;q++){
+        var qi=ORDER[q];
+        var qu=((qi%4)+0.5)/4, qv=(Math.floor(qi/4)+0.5)/4;
+        var px=bx+qu*size, py=by+qv*size;
+        var done=q<n, isCur=(q===n-1);
+        ctx.beginPath();
+        ctx.arc(px,py,isCur?6.2:3.6,0,TAU);
+        if(isCur){
+          ctx.fillStyle='#ffb454';
+          ctx.fill();
+          ctx.strokeStyle='rgba(255,180,84,.55)';
+          ctx.lineWidth=1;
+          ctx.beginPath();
+          ctx.arc(px,py,11,0,TAU);
+          ctx.stroke();
+        } else if(done){
+          ctx.fillStyle='rgba(255,180,84,.55)';
+          ctx.fill();
+        } else {
+          ctx.fillStyle='rgba(120,134,158,.22)';
+          ctx.fill();
+        }
+      }
+
+      ctx.strokeStyle='rgba(255,255,255,.16)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(bx+0.5,by+0.5,size,size);
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('1 个像素放大 '+Math.round(size)+' 倍', bx, by-14);
+
+      // 当前帧样本值
+      ctx.font='400 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('本帧样本', bx, by+size+26);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(bx+74,by+size+12,22,22);
+      ctx.fillStyle='rgba(233,238,251,'+(curVal?0.95:0)+')';
+      ctx.fillRect(bx+74,by+size+12,22,22);
+      ctx.strokeStyle='rgba(255,255,255,.25)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(bx+74.5,by+size+12.5,22,22);
+      ctx.fillStyle='#8b97ab';
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillText('= '+(curVal?'1（在内部）':'0（在外部）'), bx+104, by+size+28);
+
+      // ---- 右：累积曲线 ----
+      var cx0=bx+size+66, cw=w-cx0-46, ch=h-150;
+      var cy0=74, cy1=cy0+ch;
+
+      ctx.strokeStyle='rgba(255,255,255,.12)';
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.moveTo(cx0,cy0); ctx.lineTo(cx0,cy1); ctx.lineTo(cx0+cw,cy1);
+      ctx.stroke();
+
+      // 真值虚线
+      var ty=cy1 - truth*ch;
+      ctx.setLineDash([5,4]);
+      ctx.strokeStyle='rgba(126,231,135,.6)';
+      ctx.beginPath();
+      ctx.moveTo(cx0,ty); ctx.lineTo(cx0+cw,ty);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle='#7ee787';
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('真实覆盖率 '+truth.toFixed(2), cx0+cw-108, ty-8);
+
+      // 累积折线
+      ctx.strokeStyle='#5ad1e0';
+      ctx.lineWidth=2;
+      ctx.beginPath();
+      var tmpSum=0;
+      for(var m2=0;m2<n;m2++){
+        var id2=ORDER[m2];
+        var u2=((id2%4)+0.5)/4, v2=(Math.floor(id2/4)+0.5)/4;
+        if(inside(u2,v2)) tmpSum++;
+        var av=tmpSum/(m2+1);
+        var X2=cx0 + (cw)*(m2/15);
+        var Y2=cy1 - av*ch;
+        if(m2===0) ctx.moveTo(X2,Y2); else ctx.lineTo(X2,Y2);
+      }
+      ctx.stroke();
+
+      // 单帧值散点（0 或 1）
+      for(var m3=0;m3<n;m3++){
+        var id3=ORDER[m3];
+        var u3=((id3%4)+0.5)/4, v3=(Math.floor(id3/4)+0.5)/4;
+        var val=inside(u3,v3)?1:0;
+        var X3=cx0 + (cw)*(m3/15);
+        var Y3=cy1 - val*ch;
+        ctx.beginPath();
+        ctx.arc(X3,Y3,2.6,0,TAU);
+        ctx.fillStyle='rgba(255,122,156,.75)';
+        ctx.fill();
+      }
+
+      // 最新点
+      var lastX=cx0+cw*((n-1)/15);
+      var lastY=cy1-avgN*ch;
+      ctx.beginPath();
+      ctx.arc(lastX,lastY,5,0,TAU);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fill();
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('第 '+n+' / 16 帧  累积平均 = '+avgN.toFixed(3), cx0, cy0-34);
+      ctx.fillStyle='rgba(255,122,156,.85)';
+      ctx.fillText('● 每帧单样本', cx0+cw-190, cy0-34);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('● 累积平均', cx0+cw-92, cy0-34);
+
+      ctx.fillStyle='#66748c';
+      ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('横轴：帧号   纵轴：该像素亮度（0 = 全黑，1 = 全白）', cx0, cy1+26);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 6 —— 鬼影 / 邻域校验
+   ========================================================= */
+(function(){
+  var OV={ghost:null, clean:null, pw:0, ph:0};
+
+  mount('cv-ghost',{
+    resize:function(d,w,h){
+      var gap=30, pw=Math.round((w-40-gap)/2), ph=h-46;
+      if(pw<30||ph<30) return;
+      OV.pw=pw; OV.ph=ph;
+      OV.gap=gap;
+      OV.ghost=mk(pw*DPR,ph*DPR);
+      OV.clean=mk(pw*DPR,ph*DPR);
+      var g=OV.ghost.getContext('2d'); g.setTransform(DPR,0,0,DPR,0,0);
+      g.clearRect(0,0,pw,ph);
+      var c=OV.clean.getContext('2d'); c.setTransform(DPR,0,0,DPR,0,0);
+      c.clearRect(0,0,pw,ph);
+    },
+    frame:function(d,t){
+      if(!OV.pw) return;
+      var pw=OV.pw, ph=OV.ph, ctx=d.ctx, w=d.w, h=d.h;
+
+      var span=pw*0.34;
+      var cxp=pw/2 + Math.sin(t*2.6)*span;
+      var cyp=ph/2;
+      var bw=Math.max(26,pw*0.115), bh=ph*0.58;
+
+      // --- 无校验：透明缓冲累积，每帧只擦掉 5.5%（= 历史权重 0.945）---
+      var g=OV.ghost.getContext('2d');
+      g.globalCompositeOperation='destination-out';
+      g.fillStyle='rgba(0,0,0,0.085)';
+      g.fillRect(0,0,pw,ph);
+      g.globalCompositeOperation='source-over';
+
+      var xL=Math.round(cxp-bw/2), yT=Math.round(cyp-bh/2);
+      g.fillStyle='#e9eefb';
+      g.fillRect(xL, yT, Math.round(bw), Math.round(bh));
+      g.fillStyle='#5ad1e0';
+      g.fillRect(xL, yT, 5, Math.round(bh));
+
+      // --- 邻域校验：历史被判定为"旧东西"，直接丢弃 → 每帧重建 ---
+      var c=OV.clean.getContext('2d');
+      c.clearRect(0,0,pw,ph);
+      var jitter=(Math.random()-0.5)*1.6;
+      c.fillStyle='#e9eefb';
+      c.fillRect(cxp-bw/2+jitter, cyp-bh/2+jitter, bw, bh);
+      c.fillStyle='#5ad1e0';
+      c.fillRect(cxp-bw/2+jitter, cyp-bh/2+jitter, 5, bh);
+
+      // --- 输出 ---
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var x0=Math.round((w-(pw*2+OV.gap))/2), y0=32;
+
+      // 背景（两侧共用）
+      function bg(xx){
+        ctx.fillStyle='#0d1320';
+        ctx.fillRect(xx,y0,pw,ph);
+        ctx.fillStyle='rgba(255,255,255,.05)';
+        for(var i=0;i<6;i++) ctx.fillRect(xx, y0+ph*(0.12+i*0.15), pw, 1);
+      }
+      bg(x0);
+      bg(x0+pw+OV.gap);
+
+      ctx.drawImage(OV.ghost, x0, y0, pw, ph);
+      ctx.drawImage(OV.clean, x0+pw+OV.gap, y0, pw, ph);
+
+      ctx.strokeStyle='rgba(255,255,255,.08)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(x0+0.5,y0+0.5,pw-1,ph-1);
+      ctx.strokeRect(x0+pw+OV.gap+0.5,y0+0.5,pw-1,ph-1);
+
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('无校验 · 历史权重 0.9 → 拖尾', x0+pw/2, y0-12);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('加邻域校验 → 无拖尾', x0+pw+OV.gap+pw/2, y0-12);
+      ctx.textAlign='left';
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 7 —— TSR 风格：低分辨率 + 抖动 + 累积
+   ========================================================= */
+(function(){
+  var OV={};
+  var MAXF=96, HOLD=2.4;
+  // 低分辨率像素内的亚像素抖动序列（16 个采样点，近似均匀铺满一格）
+  var HAL=[[0.50,0.50],[0.25,0.75],[0.75,0.25],[0.125,0.375],
+           [0.625,0.125],[0.375,0.625],[0.875,0.875],[0.0625,0.1875],
+           [0.3125,0.0625],[0.8125,0.5625],[0.0625,0.8125],[0.5625,0.3125],
+           [0.4375,0.9375],[0.9375,0.4375],[0.1875,0.5625],[0.6875,0.1875]];
+
+  mount('cv-tsr',{
+    fps:20,
+    resize:function(d,w,h){
+      var gap=34, pw=Math.round((w-46-gap)/2), ph=h-58;
+      if(pw<60||ph<60) return;
+      OV.pw=pw; OV.ph=ph; OV.gap=gap;
+      OV.lw=Math.round(pw/2); OV.lh=Math.round(ph/2);   // 50% 内部分辨率
+      OV.low=mk(OV.lw, OV.lh);   // 内部分辨率固定 = 输出的一半，与 DPR 无关
+      OV.frame2=mk(pw*DPR, ph*DPR);
+      OV.accum=mk(pw*DPR, ph*DPR);
+      OV.n=0; OV.hold=0;
+      var a=OV.accum.getContext('2d');
+      a.setTransform(DPR,0,0,DPR,0,0);
+      a.fillStyle='#080b12'; a.fillRect(0,0,pw,ph);
+    },
+    frame:function(d,t){
+      if(!OV.pw) return;
+      var pw=OV.pw, ph=OV.ph, ctx=d.ctx, w=d.w, h=d.h;
+
+      var ang=0.55;
+      var n=Math.min(OV.n+1,MAXF);
+
+      // ① 半分辨率渲染这一帧，并把采样点抖到亚像素位置
+      var hh=HAL[OV.n % HAL.length];
+      var g=OV.low.getContext('2d');
+      g.setTransform(1,0,0,1,0,0);
+      g.translate((hh[0]-0.5), (hh[1]-0.5));      // 半个低分辨率像素以内
+      paintScene(g,OV.lw+2,OV.lh+2,ang,2.1);
+
+      // ② 最近邻放大回输出分辨率（这就是"只有一帧"的原始结果）
+      var fc=OV.frame2.getContext('2d');
+      fc.setTransform(DPR,0,0,DPR,0,0);
+      fc.clearRect(0,0,pw,ph);
+      fc.imageSmoothingEnabled=false;
+      fc.drawImage(OV.low,0,0,OV.lw,OV.lh,0,0,pw,ph);
+
+      // ③ 和之前的帧做累积平均
+      var ac=OV.accum.getContext('2d');
+      ac.setTransform(DPR,0,0,DPR,0,0);
+      if(OV.n<MAXF){
+        ac.globalAlpha=1/n;
+        ac.drawImage(OV.frame2,0,0,pw,ph);
+        ac.globalAlpha=1;
+      }
+
+      // ---------------- 绘制 ----------------
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12';
+      ctx.fillRect(0,0,w,h);
+
+      var x0=Math.round((w-(pw*2+OV.gap))/2), y0=36;
+      ctx.imageSmoothingEnabled=false;
+      ctx.drawImage(OV.frame2, x0, y0, pw, ph);
+      ctx.drawImage(OV.accum, x0+pw+OV.gap, y0, pw, ph);
+
+      ctx.strokeStyle='rgba(255,255,255,.10)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(x0+0.5,y0+0.5,pw-1,ph-1);
+      ctx.strokeRect(x0+pw+OV.gap+0.5,y0+0.5,pw-1,ph-1);
+
+      // ---- 局部放大镜：同一处边缘放大 3 倍对照 ----
+      var ZS=44, ZD=132;                 // 源区域 44px → 放大到 132px
+      var zcx=pw*0.72, zcy=ph*0.50;
+      function lens(src, dx, dy){
+        var sx=(zcx-ZS/2)*DPR, sy=(zcy-ZS/2)*DPR, sw=ZS*DPR;
+        ctx.save();
+        ctx.imageSmoothingEnabled=false;
+        ctx.drawImage(src, sx,sy,sw,sw, dx,dy,ZD,ZD);
+        ctx.strokeStyle='rgba(255,180,84,.85)';
+        ctx.lineWidth=1.5;
+        ctx.strokeRect(dx+0.5,dy+0.5,ZD-1,ZD-1);
+        ctx.strokeStyle='rgba(255,180,84,.35)';
+        ctx.lineWidth=1;
+        ctx.setLineDash([3,3]);
+        ctx.strokeRect(x0+(zcx-ZS/2)+ (dx<x0+pw? 0:0), 0, 0,0);
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+      var zy=y0+ph-ZD-14;
+      lens(OV.frame2, x0+14, zy);
+      lens(OV.accum,  x0+pw+OV.gap+14, zy);
+      // 源区域虚线框
+      ctx.save();
+      ctx.strokeStyle='rgba(255,180,84,.45)';
+      ctx.lineWidth=1;
+      ctx.setLineDash([3,3]);
+      ctx.strokeRect(x0+zcx-ZS/2, y0+zcy-ZS/2, ZS, ZS);
+      ctx.strokeRect(x0+pw+OV.gap+zcx-ZS/2, y0+zcy-ZS/2, ZS, ZS);
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('3× 放大', x0+16, zy-8);
+      ctx.fillText('3× 放大', x0+pw+OV.gap+16, zy-8);
+
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('只有这一帧 · 半分辨率直接放大', x0+pw/2, y0-13);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('累积 '+n+' / '+MAXF+' 帧（每帧抖动位置不同）', x0+pw+OV.gap+pw/2, y0-13);
+      ctx.textAlign='left';
+
+
+      // 进度条
+      var bx=x0+pw+OV.gap, bwid=pw, byy=y0+ph+9;
+      ctx.fillStyle='rgba(255,255,255,.08)';
+      ctx.fillRect(bx,byy,bwid,3);
+      ctx.fillStyle='#7ee787';
+      ctx.fillRect(bx,byy,bwid*(n/MAXF),3);
+
+      // 循环：收敛后停一会儿再重来
+      OV.n++;
+      if(OV.n>=MAXF){
+        OV.hold++;
+        if(OV.hold>HOLD*20){
+          OV.hold=0; OV.n=0;
+          var r=OV.accum.getContext('2d');
+          r.setTransform(DPR,0,0,DPR,0,0);
+          r.fillStyle='#080b12'; r.fillRect(0,0,pw,ph);
+        }
+      }
+    }
+  });
+})();
+
+
+/* =========================================================
+   DEMO 8 —— neighborhood clamping
+   ========================================================= */
+(function(){
+  var BUF=150;                                  // 约 2.5 秒历史
+  var S={init:false,hN:0.95,hC:0.95,bN:[],bC:[],bS:[]};
+
+  mount('cv-clamp',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      // 物体边缘横向扫过这个 3×3 邻域：停住 → 快速掠过 → 停住
+      var T=6.0, p=t%T;
+      var bx;
+      if(p<1.0)           bx=-0.34;                       // 全白，静止
+      else if(p<1.55)     bx=-0.34 + smoothstep(1.0,1.55,p)*1.70;  // 快速掠过
+      else if(p<2.85)     bx= 1.36;                       // 全黑，静止
+      else if(p<3.85)     bx= 1.36 - smoothstep(2.85,3.40,p)*1.70;
+      else                bx=-0.34;
+
+      var vals=[],i,j;
+      for(j=0;j<3;j++){
+        for(i=0;i<3;i++){
+          var u=(i+0.5)/3;
+          vals.push(1-smoothstep(bx-0.10,bx+0.10,u));
+        }
+      }
+      var mn=Math.min.apply(null,vals), mx=Math.max.apply(null,vals);
+      var Snew=vals[4];
+
+      if(!S.init){ S.init=true; S.hN=Snew; S.hC=Snew; }
+
+      var hClamp=clamp(S.hC,mn,mx);
+      var outN=S.hN*0.9+Snew*0.1;                 // 不做钳制：历史一路拖
+      var outC=hClamp*0.9+Snew*0.1;               // 先夹进邻域范围再混合
+      var hShow=S.hN, sShow=S.hC;
+      S.hN=outN; S.hC=outC;
+
+      S.bN.push(outN); S.bC.push(outC); S.bS.push(Snew);
+      while(S.bN.length>BUF){ S.bN.shift(); S.bC.shift(); S.bS.shift(); }
+
+      // ---------------- 布局 ----------------
+      var cell=Math.min((w*0.36-30)/3,(h-232)/3);
+      var gx=26, gy=34, gw=cell*3;
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('这一帧的 3×3 邻域（越亮 = 越白）', gx, gy-12);
+
+      for(j=0;j<3;j++){
+        for(i=0;i<3;i++){
+          var vv=vals[j*3+i];
+          var g=Math.round(16+vv*231);
+          ctx.fillStyle='rgb('+g+','+g+','+(g+3)+')';
+          ctx.fillRect(gx+i*cell,gy+j*cell,cell,cell);
+        }
+      }
+      ctx.strokeStyle='rgba(10,14,22,.6)'; ctx.lineWidth=1;
+      for(var k=0;k<=3;k++){
+        ctx.beginPath(); ctx.moveTo(gx+k*cell,gy); ctx.lineTo(gx+k*cell,gy+gw); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(gx,gy+k*cell); ctx.lineTo(gx+gw,gy+k*cell); ctx.stroke();
+      }
+      // 中心像素 = 我们要算的这个像素
+      ctx.strokeStyle='#ffb454'; ctx.lineWidth=2;
+      ctx.strokeRect(gx+cell+1,gy+cell+1,cell-2,cell-2);
+      ctx.fillStyle='#ffb454'; ctx.font='700 11px "Noto Sans SC",sans-serif';
+      ctx.fillText('中心像素', gx+cell+6, gy+cell+cell-6);
+
+      // 中心像素的 8 个邻居 → 围一圈虚线提示
+      ctx.strokeStyle='rgba(90,209,224,.55)'; ctx.lineWidth=1.2;
+      ctx.setLineDash([4,4]);
+      ctx.strokeRect(gx+1,gy+1,gw-2,gw-2);
+      ctx.setLineDash([]);
+
+      // ---------------- 颜色轴：[min,max] 盒子 ----------------
+      var ay=gy+gw+58, aw=gw, ah=22;
+      var grd=ctx.createLinearGradient(gx,0,gx+aw,0);
+      grd.addColorStop(0,'#0e141f'); grd.addColorStop(1,'#e9eefb');
+      ctx.fillStyle=grd;
+      ctx.fillRect(gx,ay,aw,ah);
+      ctx.strokeStyle='rgba(255,255,255,.14)'; ctx.lineWidth=1;
+      ctx.strokeRect(gx+.5,ay+.5,aw-1,ah-1);
+
+      // 允许范围 [min,max]
+      var xmn=gx+mn*aw, xmx=gx+mx*aw;
+      ctx.fillStyle='rgba(90,209,224,.16)';
+      ctx.fillRect(xmn,ay-8,Math.max(2,xmx-xmn),ah+16);
+      ctx.strokeStyle='rgba(90,209,224,.95)'; ctx.lineWidth=1.6;
+      ctx.strokeRect(xmn,ay-8,Math.max(2,xmx-xmn),ah+16);
+      ctx.font='700 11px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('允许范围 [min, max]', gx, ay-14);
+
+      // S（本帧新采样）
+      var sx=gx+Snew*aw;
+      ctx.beginPath(); ctx.arc(sx,ay+ah/2,5,0,TAU);
+      ctx.fillStyle='#5ad1e0'; ctx.fill();
+      ctx.strokeStyle='#0a0c12'; ctx.lineWidth=1.5; ctx.stroke();
+
+      // H（历史）→ H'
+      var hx=gx+Math.min(1,Math.max(0,hShow))*aw;
+      var tx=gx+clamp(hShow,mn,mx)*aw;
+      ctx.beginPath(); ctx.arc(hx,ay+ah+3,5,0,TAU);
+      ctx.fillStyle='#ff7a9c'; ctx.fill();
+      ctx.strokeStyle='#0a0c12'; ctx.lineWidth=1.5; ctx.stroke();
+
+      if(Math.abs(hx-tx)>5){
+        var ly=ay+ah+30;
+        ctx.strokeStyle='rgba(255,122,156,.85)'; ctx.lineWidth=1.4;
+        ctx.setLineDash([3,3]);
+        ctx.beginPath(); ctx.moveTo(hx,ay+ah+9); ctx.lineTo(hx,ly); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(hx,ly); ctx.lineTo(tx,ly); ctx.stroke();
+        ctx.setLineDash([]);
+        var dir = tx>hx?1:-1;
+        ctx.beginPath();
+        ctx.moveTo(tx,ly); ctx.lineTo(tx-7*dir,ly-4); ctx.lineTo(tx-7*dir,ly+4);
+        ctx.closePath(); ctx.fillStyle='#ff7a9c'; ctx.fill();
+        ctx.beginPath(); ctx.moveTo(hx,ay+ah+9); ctx.lineTo(hx,ly); ctx.stroke();
+        ctx.font='700 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#ff7a9c';
+        ctx.textAlign = dir>0?'right':'left';
+        ctx.fillText("H′ 被夹到盒子边", tx + (dir>0?-8:8), ly-8);
+        ctx.textAlign='left';
+      }else{
+        ctx.font='500 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#7ee787';
+        ctx.fillText("H 在盒子里，不用夹", hx+10, ay+ah+8);
+      }
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('0', gx, ay-32);
+      ctx.textAlign='right'; ctx.fillText('1', gx+aw, ay-32); ctx.textAlign='left';
+
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('● 历史 H', gx-2, ay+ah+62);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('● 本帧采样 S', gx+74, ay+ah+62);
+
+      // ---------------- 右：曲线 ----------------
+      var cx0=w*0.45, cwid=w-cx0-24;
+      var cy0=72, cy1=h-64, chh=cy1-cy0;
+
+      // 网格与刻度
+      ctx.font='500 11px "Noto Sans SC",sans-serif';
+      for(var q=0;q<=4;q++){
+        var yy0=cy1-chh*q/4;
+        ctx.strokeStyle= q===0 ? 'rgba(255,255,255,.18)' : 'rgba(255,255,255,.10)';
+        ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(cx0,yy0); ctx.lineTo(cx0+cwid,yy0); ctx.stroke();
+        if(q%2===0){
+          ctx.fillStyle='#5b667c';
+          ctx.textAlign='right';
+          ctx.fillText((q/4).toFixed(2), cx0-8, yy0+4);
+          ctx.textAlign='left';
+        }
+      }
+
+      function poly(arr,color,lw){
+        if(arr.length<2) return;
+        ctx.beginPath();
+        for(var m=0;m<arr.length;m++){
+          var xx=cx0+cwid*(m/(BUF-1));
+          var yy=cy1-arr[m]*chh;
+          if(m===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy);
+        }
+        ctx.strokeStyle=color; ctx.lineWidth=lw;
+        ctx.lineJoin='round'; ctx.stroke();
+      }
+      poly(S.bS,'rgba(90,209,224,.55)',1.6);   // 本帧采样 S（阶梯）
+      poly(S.bN,'rgba(255,122,156,.9)',4);     // 无钳制
+      poly(S.bC,'rgba(126,231,135,.95)',2);    // 有钳制
+
+      // 当前时刻标记
+      ctx.strokeStyle='rgba(255,255,255,.25)';
+      ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.moveTo(cx0+cwid,cy0); ctx.lineTo(cx0+cwid,cy1); ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('这个像素最终显示的亮度（最近 2.5 秒）', cx0, cy0-34);
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='rgba(255,122,156,.95)'; ctx.fillText('● 无钳制（拖出鬼影）', cx0, cy0-12);
+      ctx.fillStyle='rgba(126,231,135,.95)'; ctx.fillText('● 有钳制（立刻跟上）', cx0+142, cy0-12);
+      ctx.fillStyle='rgba(90,209,224,.95)';  ctx.fillText('● 输入 S', cx0+290, cy0-12);
+    }
+  });
+})();
+/* =========================================================
+   DEMO 9 —— MLAA
+   ========================================================= */
+(function(){
+  mount('cv-mlaa',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      var N=8;
+      var cell=Math.min(34, (w*0.40)/N, (h-104)/N);
+      var gw=cell*N;
+      var gap=Math.max(26,w*0.055);
+      var x0=Math.round((w-gw*2-gap)/2);
+      var y0=Math.round((h-gw)/2)+10;
+
+      var ph=(t%8)/8;
+      var tri=ph<0.5 ? ph*2 : (1-ph)*2;   // 三角波，来回扫过整块网格
+      var c=0.8 + tri*7.4;
+
+      // 每个像素的真实覆盖率（6×6 子采样）
+      var cov=[];
+      for(var j=0;j<N;j++){
+        for(var i=0;i<N;i++){
+          var cnt=0;
+          for(var a=0;a<6;a++){
+            for(var b=0;b<6;b++){
+              var u=i+(a+0.5)/6, v=j+(b+0.5)/6;
+              if(0.86*u + 0.62*v < c) cnt++;
+            }
+          }
+          cov.push(cnt/36);
+        }
+      }
+
+      // ---- 左：原始 ----
+      for(j=0;j<N;j++){
+        for(i=0;i<N;i++){
+          var cv=cov[j*N+i];
+          var on=cv>0.5;
+          ctx.fillStyle = on ? '#e9eefb' : '#0e141f';
+          ctx.fillRect(x0+i*cell, y0+j*cell, cell, cell);
+        }
+      }
+      ctx.strokeStyle='rgba(255,255,255,.10)';
+      ctx.lineWidth=1;
+      for(var k=0;k<=N;k++){
+        ctx.beginPath(); ctx.moveTo(x0+k*cell,y0); ctx.lineTo(x0+k*cell,y0+gw); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x0,y0+k*cell); ctx.lineTo(x0+gw,y0+k*cell); ctx.stroke();
+      }
+
+      // ---- 右：MLAA 覆盖率 ----
+      var rx=x0+gw+gap;
+      for(j=0;j<N;j++){
+        for(i=0;i<N;i++){
+          var cv2=cov[j*N+i];
+          ctx.fillStyle='#0e141f';
+          ctx.fillRect(rx+i*cell, y0+j*cell, cell, cell);
+          if(cv2>0.004){
+            ctx.fillStyle='rgba(233,238,251,'+cv2.toFixed(3)+')';
+            ctx.fillRect(rx+i*cell, y0+j*cell, cell, cell);
+          }
+          if(cv2>0.02 && cv2<0.98){
+            ctx.strokeStyle='rgba(255,180,84,.55)';
+            ctx.lineWidth=1;
+            ctx.strokeRect(rx+i*cell+0.5, y0+j*cell+0.5, cell-1, cell-1);
+          }
+        }
+      }
+      ctx.strokeStyle='rgba(255,255,255,.10)';
+      for(var k2=0;k2<=N;k2++){
+        ctx.beginPath(); ctx.moveTo(rx+k2*cell,y0); ctx.lineTo(rx+k2*cell,y0+gw); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(rx,y0+k2*cell); ctx.lineTo(rx+gw,y0+k2*cell); ctx.stroke();
+      }
+
+      // 理想边缘线（两幅都画一条虚线做参照）
+      ctx.setLineDash([4,4]);
+      ctx.strokeStyle='rgba(90,209,224,.55)';
+      ctx.lineWidth=1.2;
+      [x0,rx].forEach(function(px0){
+        ctx.save();
+        ctx.beginPath(); ctx.rect(px0,y0,gw,gw); ctx.clip();
+        ctx.beginPath();
+        ctx.moveTo(px0 + 0,        y0 + (c-0)/0.62*cell);
+        ctx.lineTo(px0 + N*cell,   y0 + (c-0.86*N)/0.62*cell);
+        ctx.stroke();
+        ctx.restore();
+      });
+      ctx.setLineDash([]);
+
+      // 标签
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('原始渲染 · 每像素 1 个样本', x0+gw/2, y0-13);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('MLAA · 按重建的覆盖率混合', rx+gw/2, y0-13);
+      ctx.textAlign='left';
+
+      ctx.fillStyle='#66748c';
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('琥珀框 = 被边缘切到、需要混合的像素', rx, y0+gw+26);
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('虚线是真实边缘', x0, y0+gw+26);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 10 —— 空间重建（保边滤波）
+   ========================================================= */
+(function(){
+  mount('cv-spatial',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      var N=7;
+      var cell=Math.min(36, (h-128)/N, (w*0.34)/N);
+      var gw=cell*N;
+      var gap=Math.max(30,w*0.06);
+      var x0=Math.round((w-gw*2-gap)/2);
+      var y0=Math.round((h-gw)/2)+6;
+
+      // 底层真实值：一条斜边，左上亮、右下暗
+      var base=[];
+      for(var j=0;j<N;j++){
+        for(var i=0;i<N;i++){
+          base.push(((i*0.82 + j*0.58) < 3.6) ? 0.90 : 0.12);
+        }
+      }
+      // 加噪（模拟时域还没攒够样本）
+      var val=[];
+      for(var q=0;q<base.length;q++){
+        val.push(clamp(base[q] + (Math.random()-0.5)*0.26, 0, 1));
+      }
+
+      // 3×3 保边滤波
+      function bilat(px,py){
+        var sum=0, wsum=0;
+        var c0=val[py*N+px];
+        for(var dy=-1;dy<=1;dy++){
+          for(var dx=-1;dx<=1;dx++){
+            var x=px+dx, y=py+dy;
+            if(x<0||y<0||x>=N||y>=N) continue;
+            var v=val[y*N+x];
+            var ws=Math.exp(-(dx*dx+dy*dy)/2.2);
+            var d=v-c0;
+            var wr=Math.exp(-(d*d)/(2*0.26*0.26));
+            sum += v*ws*wr;
+            wsum += ws*wr;
+          }
+        }
+        return sum/wsum;
+      }
+
+      var out=[];
+      for(var j2=0;j2<N;j2++) for(var i2=0;i2<N;i2++) out.push(bilat(i2,j2));
+
+      // 滤波窗口位置
+      var kx=clamp(1+Math.round(2+2*Math.sin(t*0.75)),1,N-2);
+      var ky=clamp(1+Math.round(2+2*Math.cos(t*0.58)),1,N-2);
+
+      // 跨边权重
+      var cw=val[ky*N+kx], crossSum=0, crossAll=0;
+      for(var dy2=-1;dy2<=1;dy2++){
+        for(var dx2=-1;dx2<=1;dx2++){
+          var xx=kx+dx2, yy=ky+dy2;
+          if(xx<0||yy<0||xx>=N||yy>=N) continue;
+          var vv=val[yy*N+xx];
+          var ws2=Math.exp(-(dx2*dx2+dy2*dy2)/2.2);
+          var d2=vv-cw;
+          var wr2=Math.exp(-(d2*d2)/(2*0.26*0.26));
+          crossAll += ws2;
+          if(Math.abs(d2)>0.35) crossSum += ws2*wr2;
+        }
+      }
+      var crossRatio = crossAll>0 ? crossSum/crossAll : 0;
+
+      // 画网格
+      function drawGrid(px0, arr, alpha){
+        for(var jj=0;jj<N;jj++){
+          for(var ii=0;ii<N;ii++){
+            var v=arr[jj*N+ii];
+            var g=Math.round(12+v*233);
+            ctx.fillStyle = alpha===undefined
+              ? 'rgb('+g+','+g+','+(g+4)+')'
+              : 'rgba('+g+','+g+','+(g+4)+','+alpha+')';
+            ctx.fillRect(px0+ii*cell, y0+jj*cell, cell, cell);
+          }
+        }
+        ctx.strokeStyle='rgba(255,255,255,.08)';
+        ctx.lineWidth=1;
+        for(var kk=0;kk<=N;kk++){
+          ctx.beginPath(); ctx.moveTo(px0+kk*cell,y0); ctx.lineTo(px0+kk*cell,y0+gw); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(px0,y0+kk*cell); ctx.lineTo(px0+gw,y0+kk*cell); ctx.stroke();
+        }
+      }
+
+      drawGrid(x0, val);
+      var rx=x0+gw+gap;
+      drawGrid(rx, out);
+
+      // 输入侧窗口
+      ctx.strokeStyle='#5ad1e0';
+      ctx.lineWidth=2;
+      ctx.strokeRect(x0+(kx-1)*cell, y0+(ky-1)*cell, cell*3, cell*3);
+      // 输出侧同位置
+      ctx.strokeStyle='rgba(90,209,224,.45)';
+      ctx.lineWidth=1.5;
+      ctx.strokeRect(rx+(kx-1)*cell, y0+(ky-1)*cell, cell*3, cell*3);
+
+      // 标签
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('输入：时域还没攒够，每帧都在抖', x0+gw/2, y0-13);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('空间重建后：噪声被平均掉，边还在', rx+gw/2, y0-13);
+      ctx.textAlign='left';
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('青框 = 正在工作的 3×3 邻域', x0, y0+gw+26);
+
+      ctx.fillStyle = crossRatio<0.12 ? '#7ee787' : '#ffb454';
+      ctx.fillText('当前窗口跨边权重合计 ≈ '+crossRatio.toFixed(2), rx, y0+gw+26);
+      ctx.fillStyle='#66748c';
+      ctx.fillText('（越接近 0，说明滤波没有糊过物体边界）', rx, y0+gw+44);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO —— FXAA 内部四步
+   ========================================================= */
+(function(){
+  var N=13;
+  function mask(i,j){
+    if(i<0||j<0||i>=N||j>=N) return 0;
+    var u=(i+0.5)/N-0.5, v=(j+0.5)/N-0.5;
+    var a=0.40, c=Math.cos(a), s=Math.sin(a);
+    var x=u*c-v*s, y=u*s+v*c;
+    return (Math.abs(x)<0.40 && Math.abs(y)<0.155) ? 1 : 0;   // 一根斜放的细长条
+  }
+
+  mount('cv-fxaa2',{
+    fps:30,
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      var gap=Math.round(w*0.032);
+      var cell=Math.min((w-gap*2-20)/3/N,(h-116)/N);
+      var side=cell*N;
+      var x0=Math.round((w-side*3-gap*2)/2), y0=88;
+
+      var edges=[], probes=[];
+      for(var j=0;j<N;j++){
+        for(var i=0;i<N;i++){
+          if(mask(i,j)!==mask(i+1,j)||mask(i,j)!==mask(i-1,j)||
+             mask(i,j)!==mask(i,j+1)||mask(i,j)!==mask(i,j-1)){
+            edges.push([i,j]);
+          }
+        }
+      }
+
+      function tangent(i,j){
+        var dNS=Math.abs(mask(i,j-1)-mask(i,j+1));
+        var dEW=Math.abs(mask(i-1,j)-mask(i+1,j));
+        return dNS>dEW ? [1,0] : [0,1];
+      }
+      // 沿切线走，直到"垂直方向上的亮度差"消失 = 这条边到头了
+      function contrastAt(i,j,dx,dy){
+        var nx=-dy, ny=dx;
+        return Math.abs(mask(i+nx,j+ny)-mask(i-nx,j-ny));
+      }
+      function runEnd(i,j,dx,dy,dir){
+        var n=0, x=i, y=j;
+        while(n<N+3 && contrastAt(x,y,dx,dy)===1){ x+=dir*dx; y+=dir*dy; n++; }
+        return n;
+      }
+
+      function grid(gx,alpha){
+        ctx.strokeStyle='rgba(255,255,255,'+alpha+')';
+        ctx.lineWidth=1;
+        for(var k=0;k<=N;k++){
+          ctx.beginPath(); ctx.moveTo(gx+k*cell,y0); ctx.lineTo(gx+k*cell,y0+side); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(gx,y0+k*cell); ctx.lineTo(gx+side,y0+k*cell); ctx.stroke();
+        }
+      }
+      function cells(gx,alpha,fn){
+        for(var j=0;j<N;j++) for(var i=0;i<N;i++){
+          var g=Math.round(12+fn(i,j)*232);
+          ctx.fillStyle='rgba('+g+','+g+','+(g+4)+','+alpha+')';
+          ctx.fillRect(gx+i*cell,y0+j*cell,cell,cell);
+        }
+      }
+
+      // ---------------- ① 亮度 → 找边 ----------------
+      var gx1=x0;
+      cells(gx1,1,mask);
+      grid(gx1,0.05);
+      for(var e=0;e<edges.length;e++){
+        var ei=edges[e];
+        ctx.fillStyle='rgba(255,180,84,.22)';
+        ctx.fillRect(gx1+ei[0]*cell,y0+ei[1]*cell,cell,cell);
+        ctx.strokeStyle='#ffb454'; ctx.lineWidth=2;
+        ctx.strokeRect(gx1+ei[0]*cell+1,y0+ei[1]*cell+1,cell-2,cell-2);
+      }
+      ctx.fillStyle='#ffb454';
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('琥珀 = 和邻居亮度差超阈值', gx1, y0+side+24);
+
+      // ---------------- ② 定方向 + 沿边搜 ----------------
+      var gx2=x0+side+gap;
+      if(!probes.length){
+        for(var q=0;q<edges.length;q++){
+          var ei2=edges[q];
+          var tt=tangent(ei2[0],ei2[1]);
+          var l1=runEnd(ei2[0],ei2[1],tt[0],tt[1],1);
+          var l2=runEnd(ei2[0],ei2[1],tt[0],tt[1],-1);
+          if(tt[0]===1 && l1+l2>=4) probes.push(ei2);   // 只挑又长又横的台阶段
+        }
+        if(!probes.length) probes=edges.slice();
+      }
+      var probe=probes[(Math.floor(t*1.6))%probes.length];
+      cells(gx2,0.55,mask);
+      grid(gx2,0.07);
+
+      var tx=tangent(probe[0],probe[1]);
+      var nA=runEnd(probe[0],probe[1],tx[0],tx[1],1);
+      var nB=runEnd(probe[0],probe[1],tx[0],tx[1],-1);
+      // 太短的段（转角的拐点）看着没说服力，换一个更"直"的位置
+      if(nA+nB<3){
+        probe=probes[(Math.floor(t*1.6)+1)%probes.length];
+        tx=tangent(probe[0],probe[1]);
+        nA=runEnd(probe[0],probe[1],tx[0],tx[1],1);
+        nB=runEnd(probe[0],probe[1],tx[0],tx[1],-1);
+        px=gx2+(probe[0]+0.5)*cell; py=y0+(probe[1]+0.5)*cell;
+      }
+      var px=gx2+(probe[0]+0.5)*cell, py=y0+(probe[1]+0.5)*cell;
+
+      ctx.strokeStyle='rgba(90,209,224,.35)'; ctx.lineWidth=10;
+      ctx.beginPath();
+      ctx.moveTo(px-tx[0]*nB*cell, py-tx[1]*nB*cell);
+      ctx.lineTo(px+tx[0]*nA*cell, py+tx[1]*nA*cell);
+      ctx.stroke();
+      ctx.strokeStyle='#5ad1e0'; ctx.lineWidth=2;
+      ctx.beginPath();
+      ctx.moveTo(px-tx[0]*nB*cell, py-tx[1]*nB*cell);
+      ctx.lineTo(px+tx[0]*nA*cell, py+tx[1]*nA*cell);
+      ctx.stroke();
+      ctx.fillStyle='#5ad1e0';
+      [[-tx[0]*nB,-tx[1]*nB],[tx[0]*nA,tx[1]*nA]].forEach(function(o){
+        ctx.beginPath(); ctx.arc(px+o[0]*cell, py+o[1]*cell, 4.5, 0, TAU); ctx.fill();
+      });
+      ctx.strokeStyle='#ffb454'; ctx.lineWidth=2.4;
+      ctx.strokeRect(gx2+probe[0]*cell+1,y0+probe[1]*cell+1,cell-2,cell-2);
+      ctx.fillStyle='#ffb454';
+      ctx.font='700 12px "Noto Sans SC",sans-serif';
+      ctx.fillText('这一段边跨 L = '+(nA+nB)+' 像素', gx2, y0+side+24);
+      ctx.fillStyle='#5b667c';
+      ctx.font='500 11px "Noto Sans SC",sans-serif';
+      ctx.fillText(tx[0] ? '走势：横向（上下差 > 左右差）' : '走势：纵向（左右差 > 上下差）', gx2, y0+side+42);
+
+      // ---------------- ③ 按走向混合 ----------------
+      var gx3=x0+(side+gap)*2;
+      var out=[];
+      for(var j=0;j<N;j++) for(var i=0;i<N;i++) out[j*N+i]=mask(i,j);
+      for(var e=0;e<edges.length;e++){
+        var i=edges[e][0], j=edges[e][1];
+        var tg=tangent(i,j);
+        out[j*N+i]=0.25*mask(i-tg[0],j-tg[1])+0.5*mask(i,j)+0.25*mask(i+tg[0],j+tg[1]);
+      }
+      cells(gx3,1,function(i,j){ return out[j*N+i]; });
+      grid(gx3,0.05);
+      ctx.fillStyle='#7ee787';
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillText('台阶被抹成斜坡——代价：细节一起变软', gx3, y0+side+24);
+
+      // ---------------- 标题 ----------------
+      ctx.textAlign='center';
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('① 转亮度，找亮度突变', gx1+side/2, y0-14);
+      ctx.fillText('② 沿边的走势搜到两端', gx2+side/2, y0-14);
+      ctx.fillText('③ 按走向加权模糊', gx3+side/2, y0-14);
+      ctx.textAlign='left';
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO —— MLAA 模式匹配：把台阶读成斜线
+   ========================================================= */
+(function(){
+  var N=8;
+  mount('cv-mlaa2',{
+    fps:24,
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      var L=2+Math.floor((t%12)/3);        // 2 → 3 → 4 → 5
+
+      var gap=Math.round(w*0.10);
+      var cell=Math.min((w-gap-30)/2/N,(h-140)/N);
+      var side=cell*N;
+      var x0=Math.round((w-side*2-gap)/2), y0=70;
+
+      var col0=5;                           // 第一行的边界列
+      function col(j){ return col0-Math.floor(j/L); }
+      function lineX(y){ return col0-y/L; }  // 重建出的斜线
+
+      function covX(i,j){
+        var n=0;
+        for(var a=0;a<8;a++) for(var b=0;b<8;b++){
+          var x=i+(a+0.5)/8, y=j+(b+0.5)/8;
+          if(x < lineX(y)) n++;
+        }
+        return n/64;
+      }
+      // ---------- 左：1 样本 ----------
+      for(var j=0;j<N;j++) for(var i=0;i<N;i++){
+        var gL=Math.round(12+((covX(i,j)>0.5)?232:0));
+        ctx.fillStyle='rgb('+gL+','+gL+','+(gL+4)+')';
+        ctx.fillRect(x0+i*cell,y0+j*cell,cell,cell);
+      }
+      ctx.strokeStyle='rgba(255,255,255,.05)'; ctx.lineWidth=1;
+      for(var k=0;k<=N;k++){
+        ctx.beginPath(); ctx.moveTo(x0+k*cell,y0); ctx.lineTo(x0+k*cell,y0+side); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x0,y0+k*cell); ctx.lineTo(x0+side,y0+k*cell); ctx.stroke();
+      }
+      // 高亮这一段台阶（第一段，行 0..L-1）
+      ctx.strokeStyle='#ffb454'; ctx.lineWidth=2;
+      for(var j=0;j<L && j<N;j++){
+        for(var i=0;i<N;i++){
+          var c0=covX(i,j);
+          if(c0>0.02 && c0<0.98){
+            ctx.strokeRect(x0+i*cell+1,y0+j*cell+1,cell-2,cell-2);
+          }
+        }
+      }
+
+      // ---------- 右：按覆盖率重建 ----------
+      var rx=x0+side+gap;
+      for(var j=0;j<N;j++) for(var i=0;i<N;i++){
+        var g=Math.round(12+covX(i,j)*232);
+        ctx.fillStyle='rgb('+g+','+g+','+(g+4)+')';
+        ctx.fillRect(rx+i*cell,y0+j*cell,cell,cell);
+      }
+      ctx.strokeStyle='rgba(255,255,255,.05)'; ctx.lineWidth=1;
+      for(var k=0;k<=N;k++){
+        ctx.beginPath(); ctx.moveTo(rx+k*cell,y0); ctx.lineTo(rx+k*cell,y0+side); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(rx,y0+k*cell); ctx.lineTo(rx+side,y0+k*cell); ctx.stroke();
+      }
+      // 斜线
+      ctx.strokeStyle='#5ad1e0'; ctx.lineWidth=2;
+      ctx.setLineDash([6,4]);
+      ctx.beginPath();
+      ctx.moveTo(rx+lineX(0)*cell, y0);
+      ctx.lineTo(rx+lineX(N)*cell, y0+side);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 部分覆盖的格子标数字
+      ctx.font='700 11px "Noto Sans SC",sans-serif';
+      ctx.textAlign='center';
+      for(var j=0;j<N;j++){
+        for(var i=0;i<N;i++){
+          var c1=covX(i,j);
+          if(c1>0.02 && c1<0.98){
+            ctx.fillStyle = c1>0.55?'#0a0c12':'#ffb454';
+            ctx.fillText(c1.toFixed(2), rx+(i+0.5)*cell, y0+(j+0.62)*cell);
+          }
+        }
+      }
+      ctx.textAlign='left';
+
+      // ---------- 标签 ----------
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('L 越大 → 斜线越缓 → 半透明格子越多', x0, y0-46);
+
+      ctx.textAlign='center';
+      ctx.font='500 12.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('① 原始：一级级台阶（每 L 行收一格）', x0+side/2, y0-14);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('② 查表重建斜线，按面积填覆盖率', rx+side/2, y0-14);
+      ctx.textAlign='left';
+
+      ctx.font='700 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('L = '+L+' 像素', x0, y0+side+26);
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('斜率 = 1/L = 1/'+L+' ≈ '+(1/L).toFixed(2), x0, y0+side+46);
+      ctx.fillStyle='#7ee787';
+      ctx.fillText('每格亮度 = 被斜线切走的面积比', rx, y0+side+26);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO —— variance clipping
+   ========================================================= */
+(function(){
+  var BUF=170, GAMMA=1.0, H=0.97;
+  var base=[0.26,0.305,0.28,0.335,0.29,0.315,0.27,0.30,0.285];
+  var S={bmm:[],bva:[]};
+
+  mount('cv-variance',{
+    fps:40,
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+
+      var cyc=t%4.6, sp;                 // 冲上去 → 停住 → 落回来
+      if(cyc<0.35) sp=cyc/0.35;
+      else if(cyc<2.5) sp=1;
+      else if(cyc<3.2) sp=1-(cyc-2.5)/0.7;
+      else sp=0;
+      var v=base.slice();
+      v[4]=0.29+sp*0.47;                      // 噪点冲到 ~0.76
+
+      var mn=Math.min.apply(null,v), mx=Math.max.apply(null,v);
+      var mu=0,sigma=0,i;
+      for(i=0;i<9;i++) mu+=v[i];
+      mu/=9;
+      for(i=0;i<9;i++) sigma+=(v[i]-mu)*(v[i]-mu);
+      sigma=Math.sqrt(sigma/9);
+      var lo=Math.max(0,mu-GAMMA*sigma), hi=Math.min(1,mu+GAMMA*sigma);
+
+      S.bmm.push(mx-mn); S.bva.push(hi-lo);
+      while(S.bmm.length>BUF){ S.bmm.shift(); S.bva.shift(); }
+
+      // ---------------- 左 ----------------
+      var mx0=44, mw=w*0.50-44;
+      function X(val){ return mx0+val*mw; }
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('这一帧 3×3 邻域的 9 个采样值（横轴 = 亮度）', mx0, 26);
+
+      // [min, max] 盒
+      var yA=76;
+      ctx.fillStyle='rgba(255,122,156,.16)';
+      ctx.fillRect(X(mn),yA,Math.max(3,X(mx)-X(mn)),18);
+      ctx.strokeStyle='#ff7a9c'; ctx.lineWidth=1.6;
+      ctx.strokeRect(X(mn),yA,Math.max(3,X(mx)-X(mn)),18);
+      ctx.font='700 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ff7a9c';
+      ctx.fillText('[min, max]   宽 '+(mx-mn).toFixed(2), mx0, yA-10);
+
+      // [μ−γσ, μ+γσ] 盒
+      var yB=134;
+      ctx.fillStyle='rgba(90,209,224,.16)';
+      ctx.fillRect(X(lo),yB,Math.max(3,X(hi)-X(lo)),18);
+      ctx.strokeStyle='#5ad1e0'; ctx.lineWidth=1.6;
+      ctx.strokeRect(X(lo),yB,Math.max(3,X(hi)-X(lo)),18);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('[μ−γσ, μ+γσ]   宽 '+(hi-lo).toFixed(2)+'   （γ='+GAMMA+'）', mx0, yB-10);
+
+      // 历史 H
+      var hy=196;
+      ctx.strokeStyle='rgba(233,238,251,.55)'; ctx.lineWidth=1.4;
+      ctx.beginPath(); ctx.moveTo(mx0,hy); ctx.lineTo(mx0+mw,hy); ctx.stroke();
+      var hx=X(H);
+      ctx.beginPath(); ctx.arc(hx,hy,5,0,TAU); ctx.fillStyle='#e9eefb'; ctx.fill();
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#e9eefb';
+      ctx.textAlign='right'; ctx.fillText('历史 H', hx-9, hy-8); ctx.textAlign='left';
+
+      // 两条"夹到哪"的箭头（一上一下，避免文字打架）
+      function drop(fromY,x,color,label,above){
+        ctx.strokeStyle=color; ctx.lineWidth=1.4; ctx.setLineDash([3,3]);
+        ctx.beginPath();
+        ctx.moveTo(x,fromY);
+        ctx.lineTo(x,above?hy-9:hy+9);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        if(above){ ctx.moveTo(x,hy-2); ctx.lineTo(x-4,hy-9); ctx.lineTo(x+4,hy-9); }
+        else { ctx.moveTo(x,hy+2); ctx.lineTo(x-4,hy+9); ctx.lineTo(x+4,hy+9); }
+        ctx.closePath(); ctx.fillStyle=color; ctx.fill();
+        ctx.beginPath(); ctx.arc(x,hy,3.4,0,TAU); ctx.fill();
+        ctx.font='700 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle=color;
+        ctx.textAlign = x>mx0+mw*0.62 ? 'right':'left';
+        ctx.fillText(label, x+(x>mx0+mw*0.62?-6:6), above?hy-14:hy+24);
+        ctx.textAlign='left';
+      }
+      drop(yA+18, X(mx), '#ff7a9c', 'min/max 夹到 '+mx.toFixed(2)+' → 鬼影还在', true);
+      drop(yB+18, X(hi), '#7ee787', 'μ±γσ 夹到 '+hi.toFixed(2)+' → 鬼影被切', false);
+
+      // 轴 + 样本点
+      var yAxis=306;
+      ctx.strokeStyle='rgba(255,255,255,.16)'; ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(mx0,yAxis); ctx.lineTo(mx0+mw,yAxis); ctx.stroke();
+      ctx.font='500 11px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5b667c';
+      ctx.fillText('0', mx0, yAxis+18);
+      ctx.textAlign='right'; ctx.fillText('1', mx0+mw, yAxis+18); ctx.textAlign='left';
+
+      for(i=0;i<9;i++){
+        var xx=X(v[i]), yy=yAxis-12-((i%3)*10);
+        var isOut=(i===4 && v[4]>0.42);
+        ctx.beginPath(); ctx.arc(xx,yy,isOut?5.5:4,0,TAU);
+        ctx.fillStyle=isOut?'#ffb454':'rgba(201,214,236,.85)';
+        ctx.fill();
+        if(isOut){
+          ctx.strokeStyle='rgba(255,180,84,.45)'; ctx.lineWidth=1.4;
+          ctx.beginPath(); ctx.arc(xx,yy,10,0,TAU); ctx.stroke();
+          ctx.fillStyle='#ffb454'; ctx.font='500 11px "Noto Sans SC",sans-serif';
+          ctx.textAlign='right';
+          ctx.fillText('噪点', xx-12, yy+4);
+          ctx.textAlign='left';
+        }
+      }
+      // μ 竖线
+      ctx.strokeStyle='rgba(255,255,255,.26)'; ctx.setLineDash([3,3]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(X(mu),yB+22); ctx.lineTo(X(mu),yAxis-42); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle='#5b667c';
+      ctx.font='500 11px "Noto Sans SC",sans-serif';
+      ctx.fillText('μ = '+mu.toFixed(2)+'   σ = '+sigma.toFixed(2)+'     （σ 越大 = 这片区域颜色越不安静）', mx0, yAxis+38);
+
+      // ---------------- 右：宽度曲线 ----------------
+      var cx0=w*0.58, cwid=w-cx0-26;
+      var cy0=96, cy1=h-92, chh=cy1-cy0;
+
+      ctx.font='500 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('两种盒子的宽度（最近 3 秒）', cx0, 26);
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ff7a9c'; ctx.fillText('● min/max', cx0, 52);
+      ctx.fillStyle='#7ee787'; ctx.fillText('● μ±γσ', cx0+88, 52);
+
+      for(var q=0;q<=4;q++){
+        var yy2=cy1-chh*q/4;
+        ctx.strokeStyle= q===0?'rgba(255,255,255,.18)':'rgba(255,255,255,.07)';
+        ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(cx0,yy2); ctx.lineTo(cx0+cwid,yy2); ctx.stroke();
+        ctx.fillStyle='#5b667c';
+        ctx.font='500 11px "Noto Sans SC",sans-serif';
+        ctx.textAlign='right';
+        ctx.fillText((q/4).toFixed(2), cx0-6, yy2+4);
+        ctx.textAlign='left';
+      }
+      function poly(arr,color,lw){
+        if(arr.length<2) return;
+        ctx.beginPath();
+        for(var m=0;m<arr.length;m++){
+          var xx=cx0+cwid*(m/(BUF-1));
+          var yy=cy1-arr[m]*chh;
+          if(m===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy);
+        }
+        ctx.strokeStyle=color; ctx.lineWidth=lw; ctx.lineJoin='round'; ctx.stroke();
+      }
+      poly(S.bmm,'rgba(255,122,156,.9)',2.6);
+      poly(S.bva,'rgba(126,231,135,.95)',2.2);
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('噪点一冲上来，粉色盒子被撑满', cx0, cy1+30);
+      ctx.fillText('绿色盒子只跟着 σ 动一点点', cx0, cy1+50);
+    }
+  });
+})();
+
+/* ---------- 启动 ---------- */
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
