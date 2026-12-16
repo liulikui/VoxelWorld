@@ -8,7 +8,7 @@ namespace {
 constexpr double pi = 3.141592653589793;
 constexpr double tau = 2 * pi;
 constexpr Vec oakBark{.23,.154,.101}, birchBark{.59,.56,.49}, pineBark{.24,.162,.112};
-constexpr Vec grassGreen{.154,.285,.065}, oakGreen{.089,.174,.049}, birchGreen{.133,.224,.062};
+constexpr Vec grassGreen{.054,.130,.046}, oakGreen{.089,.174,.049}, birchGreen{.133,.224,.062};
 constexpr Vec pineGreen{.049,.102,.067}, shrubGreen{.102,.199,.058}, dryTint{.22,.257,.13};
 constexpr Vec rockGray{.377,.337,.281};
 
@@ -211,19 +211,22 @@ struct Builder {
         const bool carpet = kind == PlantKind::Carpet, flowers = kind == PlantKind::Meadow;
         const bool clover = kind == PlantKind::Clover, tussock = kind == PlantKind::Tussock;
         const int blades = tier == 0 ? (carpet ? 17 : tussock ? 19 : 13) : tier == 1 ? 5 : 3;
-        const auto baseTint = (tussock ? Vec{.25,.335,.078} : clover ? Vec{.15,.32,.083} : grassGreen);
+        const auto baseTint = (tussock ? Vec{.095,.162,.056} : clover ? Vec{.064,.145,.055} : grassGreen);
         surface = EcologySurface::Flat;
         for(int i=0;i<blades;++i) {
             const auto seed = unsigned(i + unsigned(kind)*97);
-            const double a = i*2.39996323, r = .04 + (carpet?.31:.67)*std::sqrt(noise(seed+17));
+            const double a = i*2.39996323, r = .04 + (carpet?.34:.67)*std::sqrt(noise(seed+17));
             const Vec along{std::cos(a),std::sin(a),0}, crosswise{-along.y,along.x,0};
             const Vec root = along*r - Vec{0,0,.06};
-            const double height = (carpet?.72:clover?.30:tussock?.84:.70) * (.56+.77*noise(seed+117));
-            const double width = (tussock?.024:carpet?.023:.027) * (.74+.47*noise(seed+311)) * (1+.76*tier);
+            const double height = (carpet?.90:clover?.38:tussock?1.06:.96) * (.60+.68*noise(seed+117));
+            const double width = (tussock?.026:carpet?.026:.029) * (.76+.45*noise(seed+311)) * (1+.76*tier);
             const Vec rise{0,0,height};
-            const Vec lean = along*(height*(.18+.59*noise(seed+151))) + crosswise*(height*(noise(seed+213)-.5)*.22);
+            // Cohesive sweeping arc on lush grass blades so wind crests & shadow troughs read clearly
+            const Vec sweepBias = unit(Vec{.86, .51, 0});
+            const Vec leanDir = (carpet || kind == PlantKind::Grass) ? unit(along * .62 + sweepBias * .55) : along;
+            const Vec lean = leanDir*(height*(.26+.52*noise(seed+151))) + crosswise*(height*(noise(seed+213)-.5)*.20);
             const Vec tip = root+rise+lean;
-            const Vec tint = baseTint * (.72 + .51*noise(seed+181)) + Vec{.045,.022,0}*noise(seed+263);
+            const Vec tint = baseTint * (.70 + .54*noise(seed+181)) + Vec{.018,.020,.008}*noise(seed+263);
             pivot = joint(root, .78 + .35*noise(seed+15),0,0,0);
             blade(root,rise,lean,crosswise,width,width*.24,tint,tier);
             if (clover && i%2==0) {
@@ -295,33 +298,37 @@ struct Builder {
 
     void silvergrassPlume(Vec top, Vec stemDir, Vec windBias, Vec across, double plumeLen,
                           unsigned seed, unsigned tier) {
-        // Luminous pearl-silver / warm-ivory arching pampas plume (芒草羽状花穗):
-        // crafted to contrast vividly against deep emerald meadow carpet when amplified 4x in ecologyCullCS.
-        const Vec coreTint = Vec{.44, .42, .35} * (.90 + .16 * noise(seed + 31));
-        const Vec frondMid = Vec{.70, .68, .61} * (.92 + .14 * noise(seed + 37));
-        const Vec frondTip = Vec{.93, .92, .86} * (.94 + .10 * noise(seed + 41));
-        const Vec dir = unit(stemDir * .86 + windBias * .28);
-        const Vec feather = dir * plumeLen;
-        const Vec base = top - feather * .26;
-        seedHead(base, feather, across, tier == 2 ? .060 : tier == 1 ? .048 : .036, coreTint, tier);
+        // Graceful weeping pearl-silver pampas fountain: slender rachis wrapped in curved arching
+        // feathery strands that rise gently and droop over with windBias above the dark emerald waves.
+        const Vec coreTint = Vec{.46, .47, .44} * (.90 + .16 * noise(seed + 31));
+        const Vec frondShadow = Vec{.60, .61, .59} * (.92 + .14 * noise(seed + 37));
+        const Vec frondTip = Vec{.97, .97, .94} * (.95 + .06 * noise(seed + 41));
+        const Vec dir = unit(stemDir * .86 + windBias * .22);
+        const Vec feather = dir * (plumeLen * .76);
+        const Vec base = top - feather * .22;
+        const double coreRad = tier == 2 ? .038 : tier == 1 ? .021 : .010;
+        seedHead(base, feather, across, coreRad, coreTint, tier == 0 ? 1 : tier);
 
-        const int fronds = tier == 0 ? 12 : tier == 1 ? 5 : 3;
+        const int fronds = tier == 0 ? 10 : tier == 1 ? 5 : 3;
+        const unsigned frondTier = tier == 0 ? 0 : tier == 1 ? 1 : 2;
         for (int j = 0; j < fronds; ++j) {
             const double t = (j + .5) / fronds;
             const double phase = j * 2.39996323 + noise(seed + 43) * tau;
             const Vec radial{std::cos(phase), std::sin(phase), 0};
-            // Fan airy feathery spikelets around the upright-arching rachis with cohesive wind comb.
-            const Vec outward = unit(radial * .74 + windBias * .46);
-            const Vec origin = base + feather * (.08 + .86 * t);
-            const double fanScale = (.98 - .40 * t) * (.86 + .28 * noise(seed + 71 * j + 11));
-            const Vec rise = dir * (plumeLen * (.36 * fanScale)) + Vec{0, 0, plumeLen * (.14 * (1 - .55 * t))};
-            const Vec lean = outward * (plumeLen * (.28 * fanScale)) - Vec{0, 0, plumeLen * (.08 * fanScale)};
+            // Fan into a lush weeping spray arching up then cascading forward/downward in the wind.
+            const Vec outward = unit(radial * .48 + windBias * .86);
+            const Vec origin = base + feather * (.06 + .76 * t);
+            const double fanScale = (1.06 - .36 * t) * (.86 + .28 * noise(seed + 71 * j + 11));
+            const Vec rise = dir * (plumeLen * (.44 * fanScale)) + Vec{0, 0, plumeLen * (.22 * (1 - .45 * t))};
+            const Vec lean = outward * (plumeLen * (.46 * fanScale)) - Vec{0, 0, plumeLen * (.34 * fanScale)};
             const Vec horiz = unit(Vec{rise.x + lean.x, rise.y + lean.y, 0.0}, outward);
             const Vec side = unit(cross(Vec{0, 0, 1}, horiz), across);
-            const double w = (tier == 0 ? .022 : tier == 1 ? .034 : .050) * (.76 + .48 * (1 - t));
-            const double thick = tier == 2 ? .010 : .006;
-            const Vec tint = (frondMid * (1 - .52 * t) + frondTip * (.52 * t)) * (.92 + .14 * noise(seed + j * 19 + 41));
-            blade(origin, rise, lean, side, w, thick, tint, 2);
+            const double w = (tier == 0 ? .025 : tier == 1 ? .036 : .052) * (.80 + .42 * (1 - t));
+            const double thick = tier == 2 ? .009 : .0045;
+            // Deeper cool-silver underside strands, brighter creamy pearl-white upper cascading strands.
+            const double lightFrac = .28 + .72 * t;
+            const Vec tint = (frondShadow * (1 - lightFrac) + frondTip * lightFrac) * (.92 + .14 * noise(seed + j * 19 + 41));
+            blade(origin, rise, lean, side, w, thick, tint, frondTier);
         }
     }
 
@@ -329,9 +336,11 @@ struct Builder {
         const bool plume=kind==PlantKind::Silvergrass, rush=kind==PlantKind::Rush;
         const bool lupine=kind==PlantKind::Lupine, iris=kind==PlantKind::Iris;
         const bool foxtail=kind==PlantKind::Foxtail;
-        const double height=plume?1.82:rush?1.43:lupine?1.04:iris?.90:foxtail?1.47:1.26;
-        const Vec leaf=plume?Vec{.135,.225,.072}:rush?Vec{.162,.266,.100}:
-                       foxtail?Vec{.235,.350,.083}:Vec{.118,.234,.089};
+        // Balanced height hierarchy: tall ~0.95 m emerald grass sea with 1.34 m silvergrass plumes
+        // cresting softly 25-45 cm above the rolling grass waves (not towering on bare sticks).
+        const double height=plume?1.34:rush?1.36:lupine?1.08:iris?.98:foxtail?1.30:1.22;
+        const Vec leaf=plume?Vec{.052,.118,.043}:rush?Vec{.072,.138,.052}:
+                       foxtail?Vec{.080,.148,.048}:Vec{.062,.132,.049};
         // Balanced per-clump stem count (8/5/3) paired with 4x GPU CS sub-clump amplification -> ~32 organic stems!
         const int stems=tier==0?(plume?8:7):tier==1?(plume?5:4):(plume?3:2);
         const int leaves=tier==0?(plume?3:3):tier==1?2:1;
@@ -342,23 +351,23 @@ struct Builder {
             const unsigned seed=53*unsigned(i+1)+unsigned(kind)*137;
             const double angle=i*2.39996323;
             const Vec ray{std::cos(angle),std::sin(angle),0}, across{-ray.y,ray.x,0};
-            const double spreadRadius = plume ? (.08 + .36 * std::sqrt(noise(seed + 1))) : (.06 + .22 * noise(seed + 1));
+            const double spreadRadius = plume ? (.09 + .40 * std::sqrt(noise(seed + 1))) : (.06 + .22 * noise(seed + 1));
             const Vec root=ray*spreadRadius-Vec{0,0,.07};
-            const double h=height*(.66+.42*noise(seed+3));
+            const double h=height*(.74+.34*noise(seed+3));
             const Vec rise{0,0,h};
-            const Vec leanDir = plume ? unit(ray * .48 + plumeSweep * .72) : ray;
-            const Vec lean=leanDir*h*(plume?.21:rush?.12:.21);
+            const Vec leanDir = plume ? unit(ray * .38 + plumeSweep * .82) : ray;
+            const Vec lean=leanDir*h*(plume?.27:rush?.14:.21);
             const auto axis=[&](double t) { return root+rise*t+lean*t*t; };
-            pivot=joint(root,plume?.32:rush?.19:foxtail?.43:.37,0,0,0);
-            blade(root,rise,lean,across,foxtail?.012:plume?.014:.019,.009,leaf,tier);
+            pivot=joint(root,plume?.36:rush?.19:foxtail?.43:.37,0,0,0);
+            blade(root,rise,lean,across,foxtail?.012:plume?.015:.019,.009,leaf,tier);
             for (int j=0;j<leaves;++j) {
                 const double spin=angle+2.39996323*j;
                 const Vec leafRay{std::cos(spin),std::sin(spin),0};
                 const auto side=cross(Vec{0,0,1},leafRay);
                 const auto base=axis(.06+.14*j);
-                const auto spread=leafRay*(iris?.22:plume?.40:.258);
-                blade(base,Vec{0,0,h*(iris?.68:plume?.42:.38)},spread,side,
-                      iris?.049:plume?.025:.039,.007,leaf*(.82+.32*noise(seed+j)),tier);
+                const auto spread=leafRay*(iris?.22:plume?.42:.258);
+                blade(base,Vec{0,0,h*(iris?.68:plume?.52:.38)},spread,side,
+                      iris?.049:plume?.026:.039,.007,leaf*(.82+.32*noise(seed+j)),tier);
             }
             const Vec top=axis(1);
             if (foxtail) {
@@ -366,11 +375,11 @@ struct Builder {
                 const double length=.172+.107*noise(seed+31);
                 const Vec center=top-direction*(length*.31);
                 const double ripe=noise(seed+61);
-                const Vec color=(Vec{.44,.43,.137}+Vec{.19,.062,.018}*ripe)*(.83+.31*noise(seed+51));
+                const Vec color=(Vec{.39,.38,.18}+Vec{.14,.06,.025}*ripe)*(.83+.31*noise(seed+51));
                 foxtailSpike(center,direction,across,length,.022+.009*noise(seed+27),color,seed,tier);
             } else if (plume) {
                 const Vec stemDir = unit(rise + lean * 2.0);
-                const double plumeLen = .38 + .14 * noise(seed + 32);
+                const double plumeLen = .36 + .12 * noise(seed + 32);
                 silvergrassPlume(top, stemDir, plumeSweep, across, plumeLen, seed, tier);
             } else if (rush) {
                 const Vec color{.246,.146,.069};

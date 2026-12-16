@@ -3,6 +3,8 @@
 #include "render_settings.hpp"
 #include "render_coordinates.hpp"
 
+#include <algorithm>
+
 namespace voxel {
 
 inline double radicalInverse(unsigned index, unsigned base) {
@@ -13,7 +15,13 @@ inline double radicalInverse(unsigned index, unsigned base) {
 
 inline std::array<double, 2> temporalJitter(unsigned frame, const RenderSettings& settings) {
     if (!settings.taaEnabled) return {};
-    const unsigned sample = frame % unsigned(settings.taaSamples) + 1;
+    unsigned count = unsigned(settings.taaSamples);
+    if (settings.tsrEnabled && settings.tsrScreenPercentage < 99.9) {
+        const double scale = std::clamp(settings.tsrScreenPercentage / 100.0, 0.5, 1.0);
+        const unsigned scaled = unsigned(std::ceil(double(count) / (scale * scale)));
+        count = std::min(64u, std::max(count, scaled));
+    }
+    const unsigned sample = frame % std::max(1u, count) + 1;
     return {(radicalInverse(sample, 2) - 0.5) * settings.taaJitter,
             (radicalInverse(sample, 3) - 0.5) * settings.taaJitter};
 }

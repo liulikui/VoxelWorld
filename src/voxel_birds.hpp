@@ -1,8 +1,10 @@
 #pragma once
 
 #include "render_coordinates.hpp"
+#include "voxel_animation.hpp"
 #include "world.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -12,20 +14,44 @@ struct BirdFlockStats {
     std::size_t activeBirds{};
     std::size_t dormantBirds{};
     std::size_t activeFlocks{};
+    std::array<std::size_t, 3> lodCounts{};
 };
 
+// High-precision 3-LOD watertight anatomical soaring raptor / Black Kite asset
+// (seamless continuous wingtip-to-wingtip airfoil + sculpted torso/neck/head/beak/eyes +
+// overlapping 3D slotted primaries + layered forked tail + 14-bone articulated wing rig).
+struct BirdAsset {
+    static constexpr std::size_t kJointCount = 14;
+    Skeleton skeleton;
+    std::array<SkinnedMesh, 3> meshLods;
+};
+
+BirdAsset makeBirdAsset();
+
 // Ecological 3D soaring & flapping bird flocks (boids + thermal circling + flap/glide cycles)
-// distributed across Grassland and Forest skies on the spherical planet.
+// distributed across Grassland and Forest skies on the spherical planet, rendered via
+// 3-LOD DX12 GPU Hardware Skinning (species slot 1).
 class BirdFlockManager {
 public:
+    static constexpr std::uint32_t kSkinnedSpeciesId = 1u;
+
     BirdFlockManager(const Planet& planet, std::uint64_t seed);
 
     void reset();
 
-    // Updates sky flocks near active observers (Invokers + Free camera) and appends
-    // double-precision articulated bird triangles into `outVertices` with unique per-bird
-    // `motionId` values for crisp TAA motion vectors and CSM ground shadows.
+    // Static bind-pose 3-LOD meshes uploaded once to VRAM via renderer->setSkinnedMeshes(..., 1).
+    std::array<std::vector<GpuSkinnedVertex>, 3> gpuLodMeshes() const;
+
+    // Appends GPU-skinned bird instances (species = 1) and 14-bone current/previous palettes
+    // onto `outInstances` and `outBones` (preserving any existing entries such as wolves).
+    BirdFlockStats updateGpu(const std::vector<Vec>& spawnSources, Vec focusPos, double dt,
+                             std::vector<GpuSkinnedInstance>& outInstances,
+                             std::vector<GpuSkinMatrix>& outBones);
+
+    // CPU-skinned compatibility path (for headless verification tests).
     BirdFlockStats update(const std::vector<Vec>& spawnSources, double dt, std::vector<Vertex>& outVertices);
+
+    const BirdAsset& asset() const { return asset_; }
 
 private:
     struct SkyTileKey {
@@ -68,16 +94,27 @@ private:
         double slotRadius{};
         double cachedGroundR{};
         double cachedSlotGroundR{};
+        int lod{};
+        bool hasPrevFrame{};
+        Vec prevOrigin{};
+        Vec prevRight{1, 0, 0};
+        Vec prevForward{0, 1, 0};
+        Vec prevUp{0, 0, 1};
+        double prevScale{1.0};
+        std::array<GpuSkinMatrix, BirdAsset::kJointCount> curBones{};
+        std::array<GpuSkinMatrix, BirdAsset::kJointCount> prevBones{};
     };
 
     bool isBirdHabitat(Vec dir, double& outElevation) const;
     void despawnFar(const std::vector<Vec>& sources);
     void spawnFlocksNear(const std::vector<Vec>& sources);
     void stepFlocks(const std::vector<Vec>& sources, double dt);
-    void emitBirdMesh(const Bird& bird, bool detailed, std::vector<Vertex>& outVertices) const;
+    void evaluateBirdBones(const Bird& bird, std::array<GpuSkinMatrix, BirdAsset::kJointCount>& outBones) const;
+    void computeBirdFrame(const Bird& bird, Vec& outRight, Vec& outFwd, Vec& outUp) const;
 
     const Planet& planet_;
     std::uint64_t baseSeed_{};
+    BirdAsset asset_;
     std::uint64_t nextFlockId_{1};
     std::uint64_t nextBirdId_{1};
     std::uint64_t stepTick_{};

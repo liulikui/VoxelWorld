@@ -107,8 +107,8 @@ public:
     void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
     void setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices);
     void setEcology(const EcologySnapshot* ecology);
-    // Hardware GPU skinning: upload static bind-pose LOD meshes once, then update only bone palettes per frame.
-    void setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes);
+    // Hardware GPU skinning: upload static bind-pose LOD meshes per species (0=Wolf, 1=Bird), then update only bone palettes per frame.
+    void setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes, std::uint32_t species = 0);
     void setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones);
     std::optional<std::uint32_t> pickEcology(int x, int y);
     EcologyDrawStats ecologyDrawStats() const;

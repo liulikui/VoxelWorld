@@ -112,14 +112,89 @@ CloudResolvedOutput cloudResolvePS(Sky input) {
 
 struct TemporalOutput { float4 color : SV_Target0; float2 depth : SV_Target1; };
 TemporalOutput temporalPS(Sky input) {
-    float2 uv = input.clip.xy / renderParams.xy;
-    // Store history and present on an UNJITTERED pixel grid. The raster and
-    // lighting buffers are jittered, so reconstruct their current sample at
-    // uv + current jitter. Resolving directly at uv makes the entire image
-    // follow the Halton offset even when reprojection itself is correct.
+    float2 dispSize = max(1.0, tsrDisplay.xy);
+    float2 renSize = max(1.0, renderParams.xy);
+    float2 uv = input.clip.xy / dispSize;
+    // Store history and present on an UNJITTERED native display pixel grid.
     float2 jitterUv = temporalJitter.xy * float2(0.5, -0.5);
     float2 previousJitterUv = temporalJitter.zw * float2(0.5, -0.5);
     float2 sourceUv = uv + jitterUv;
+
+    [branch] if (tsrDisplay.z > 0.5) {
+        float2 renderPos = sourceUv * renSize;
+        int2 renMax = int2(renSize) - 1;
+        int2 centerPx = clamp(int2(floor(renderPos)), int2(0, 0), renMax);
+        float centerSceneDepth = gDepth.Load(int3(centerPx, 0));
+        float centerDepth = centerSceneDepth > 0 ? projection.z / centerSceneDepth : 0;
+        float centerCode = centerSceneDepth > 0 ? gMotion.Load(int3(centerPx, 0)).w : -1;
+
+        float3 currentRgb, mean, sigma, loBox, hiBox;
+        float bestDepth, minDistSq; int2 bestPx; bool anyFoliage;
+        tsrGatherNeighborhood(hdrScene, gDepth, centerPx, renMax, renderPos,
+            currentRgb, mean, sigma, loBox, hiBox, bestDepth, bestPx, minDistSq, anyFoliage);
+        TemporalOutput result;
+        result.color = float4(currentRgb, 1);
+        result.depth = float2(centerDepth, centerCode);
+        if (taaParams.x < 0.5 || taaParams.y < 0.5) return result;
+
+        float4 dilMotion = gMotion.Load(int3(bestPx, 0));
+        float2 oldUv = dilMotion.xy - previousJitterUv + (sourceUv - (float2(bestPx) + 0.5) / renSize);
+        float expectedDepth = dilMotion.z;
+        float dilCode = bestDepth > 0 ? dilMotion.w : -1;
+        if (bestDepth <= 0) {
+            float4 sky = previousClip(normalize(cameraRay(sourceUv)));
+            oldUv = clipUv(sky) - previousJitterUv; expectedDepth = 0;
+            if (sky.w <= 0) return result;
+        } else if (expectedDepth <= 0) return result;
+        if (!validHistoryUv(oldUv, dispSize)) return result;
+
+        float4 oldBil = taaHistory.SampleLevel(historySampler, oldUv, 0);
+        if (!all(isfinite(oldBil)) || oldBil.a < 1) return result;
+        float3 oldRgb = max(0, lerp(oldBil.rgb, sampleCatmullRom5(taaHistory, historySampler, oldUv, dispSize), tsrDisplay.w));
+
+        float2 oldDepth = taaHistoryDepth.Load(int3(clamp(int2(oldUv * dispSize), int2(0, 0), int2(dispSize) - 1), 0));
+        float motionDisplayPx = length((oldUv - uv) * dispSize);
+        bool solidMatch = (bestDepth <= 0 && oldDepth.x == 0) ||
+            (bestDepth > 0 && oldDepth.x > 0 && abs(oldDepth.x - expectedDepth) <= max(0.05, expectedDepth * taaFilter.y) && abs(oldDepth.y - dilCode) < 0.5);
+        if (!solidMatch && motionDisplayPx < 2.5) {
+            [unroll] for (int ny = -1; ny <= 1; ++ny) [unroll] for (int nx = -1; nx <= 1; ++nx) {
+                int2 np = clamp(centerPx + int2(nx, ny), int2(0, 0), renMax);
+                float nd = gDepth.Load(int3(np, 0));
+                float4 nm = gMotion.Load(int3(np, 0));
+                solidMatch = solidMatch || (oldDepth.x == 0 && nd == 0) ||
+                    (oldDepth.x > 0 && nd > 0 && nm.z > 0 && abs(oldDepth.y - nm.w) < 0.5 &&
+                     abs(oldDepth.x - nm.z) <= max(0.05, nm.z * taaFilter.y));
+            }
+        }
+        float foliageConf = 0;
+        if (!solidMatch && anyFoliage && oldDepth.y >= 255.5 && expectedDepth > 0 && oldDepth.x > 0) {
+            float canopyAgree = 1.0 - smoothstep(max(0.35, expectedDepth * 0.08), max(2.4, expectedDepth * 0.35), abs(oldDepth.x - expectedDepth));
+            foliageConf = tsrParams.y * (0.30 + 0.70 * canopyAgree);
+        }
+        float histConf = solidMatch ? 1.0 : foliageConf;
+        if (histConf <= 0.001) return result;
+
+        float contrast = length(sigma) / max(0.02, mean.x);
+        float gamma = taaParams.w * (1.0 + tsrParams.x * 0.50 * saturate(contrast * 2.2) / (1.0 + motionDisplayPx * 0.55));
+        float3 lo = max(loBox, mean - gamma * sigma), hi = min(hiBox, mean + gamma * sigma);
+        float3 clippedRgb = max(0, karisDecompress(fromYCoCg(clipHistory(toYCoCg(karisCompress(oldRgb)), lo, hi))));
+        float feedback = tsrFeedback(oldBil.a, motionDisplayPx, minDistSq, currentRgb, clippedRgb, histConf, anyFoliage);
+        if (cloudRender.x > 0.5) {
+            float opacity = 1 - cloudLighting.SampleLevel(historySampler, sourceUv, 0).a;
+            feedback *= 1 - 0.9 * saturate(opacity * 2);
+            if (opacity > .001) {
+                const float travel = length(eyeDeltaHi.xyz + eyeDeltaLo.xyz);
+                const int2 cloudPixel = clamp(int2(sourceUv * cloudRender.zw), int2(0, 0), int2(cloudRender.zw) - 1);
+                const float distance = cloudDistances.Load(int3(cloudPixel, 0)).x;
+                if (distance > 0) feedback *= 1 - cloudFastMotion(distance, travel) * smoothstep(.006, .065, opacity);
+            }
+        }
+        feedback *= saturate(hdrScene.SampleLevel(historySampler, sourceUv, 0).a);
+        result.color = float4(blendHdr(currentRgb, clippedRgb, feedback), feedback > 0.001 ? min(64, oldBil.a + 1) : 1);
+        return result;
+    }
+
+    // Legacy TAA fallback when TSR is disabled in Render Settings.
     int2 pixel = clamp(int2(sourceUv * renderParams.xy), int2(0,0), int2(renderParams.xy) - 1);
     float2 sampleUv = (float2(pixel) + 0.5) / renderParams.xy;
     float4 current = hdrScene.SampleLevel(historySampler, sourceUv, 0);
@@ -132,9 +207,6 @@ TemporalOutput temporalPS(Sky input) {
     result.depth = float2(depth, code);
     if (taaParams.x < 0.5 || taaParams.y < 0.5) return result;
 
-    // Motion is evaluated at the selected raster sample. Remove the previous
-    // raster jitter and account for the subpixel reconstruction offset. Scene
-    // history no longer contains projection jitter; cloud history still does.
     float2 oldUv = motion.xy - previousJitterUv + sourceUv - sampleUv;
     float expectedDepth = motion.z;
     if (sceneDepth <= 0) {
@@ -148,8 +220,6 @@ TemporalOutput temporalPS(Sky input) {
         (depth > 0 && oldDepth.x > 0 && abs(oldDepth.x - expectedDepth) <= max(0.05, expectedDepth * taaFilter.y) && abs(oldDepth.y - code) < 0.5);
 
     float3 lower = 1e20, upper = -1e20, mean = 0, second = 0;
-    // A one-pixel neighborhood permits subpixel silhouette coverage, while
-    // disocclusions beyond it still reject unrelated foreground history.
     [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
         int2 p = clamp(pixel + int2(x,y), int2(0,0), int2(renderParams.xy) - 1);
         float3 c = toYCoCg(hdrScene.Load(int3(p, 0)).rgb);
@@ -171,8 +241,6 @@ TemporalOutput temporalPS(Sky input) {
     float motionPixels = length((oldUv - uv) * renderParams.xy);
     float feedback = min(taaParams.z, old.a / (old.a + 1));
     feedback /= 1 + taaFilter.x * motionPixels * 0.1;
-    // Clouds already have depth/wind-aware temporal filtering; avoid a second
-    // long trail from the underlying opaque surface's different motion.
     if (cloudRender.x > 0.5) {
         float opacity = 1 - cloudLighting.SampleLevel(historySampler, sourceUv, 0).a;
         feedback *= 1 - 0.9 * saturate(opacity * 2);

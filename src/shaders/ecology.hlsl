@@ -200,10 +200,11 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     result.clip.xy+=temporalJitter.xy*depth;
     result.farClip=projection.w-depth;
     result.normal=ecologyTransform(n,right,forward,item.up);
-    const float pixelMeters=distance/(.5*renderParams.y*projection.y);
-    const float filter=grass?lerp(.23,.94,smoothstep(.011,.076,pixelMeters)):smoothstep(.011,.13,pixelMeters)*.35;
+    const float effHeight=tsrDisplay.z>0.5 ? tsrDisplay.y : renderParams.y;
+    const float pixelMeters=distance/(.5*effHeight*projection.y);
+    const float filter=grass?lerp(.14,.72,smoothstep(.015,.11,pixelMeters)):smoothstep(.011,.13,pixelMeters)*.35;
     const float windMag=grass ? length(record.wind.xy) : 0;
-    const float sheen=grass ? lerp(.97, .93+.13*saturate(windMag), saturate(windMag*5)) : 1;
+    const float sheen=grass ? lerp(.74, 1.32, smoothstep(.08, 1.25, windMag)) : 1;
     const bool solidLeaf=grass || ((item.kind>=5 && item.kind<=8 || ecologyTree(item.kind)) && input.keys>>16==0);
     const bool rock=item.kind>=12 && item.kind<=14;
     result.identity = rock || ecologyTree(item.kind) ? ecologyPixelTag | record.index : 0;
@@ -212,7 +213,8 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float colony=item.kind<5 && item.shade>=65536?float((uint(item.shade)>>8)&255u)/255:0;
     const float3 undertone=lerp(float3(1,1,1),float3(1.26,.98,.74),colony);
     const float tone=grass?ecologyHerbTone(item.shade):item.shade;
-    const float rootTone=grass?lerp(.58,1,smoothstep(-.03,.42,input.position.z)):1;
+    // Deep shadowed canopy base -> sunlit blade crests & luminous silvergrass plumes
+    const float rootTone=grass?lerp(.13,1.14,pow(saturate((input.position.z+.05)/.94),1.6)):1;
     result.material=rock?float4(substrate,251.0/255):
         float4(input.color.rgb*undertone*(lerp(tone,.98,filter*.59)*sheen*rootTone),solidLeaf ? 252.0/255 : input.color.a);
     const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*instScale,right,forward,item.up);
@@ -258,7 +260,7 @@ GBuffer ecologyShade(EcoSurface input) {
     const float3 baseNormal=normalize(input.normal);
     const float3 normal=perturbEcologyNormal(baseNormal, input.local, input.uv, pbr.rg, bumpStrength);
     result.albedo=float4(input.material.rgb*tex*ao,foliage?252.0/255:input.material.a);
-    const float rough=foliage ? lerp(pbr.b, 0.88, filter * 0.55) : pbr.b;
+    const float rough=grass ? lerp(.54, .82, filter) : (foliage ? lerp(pbr.b, 0.88, filter * 0.55) : pbr.b);
     result.normal=float4(normalize(lerp(normal,input.leafFilter.xyz,filter)),rough);
     result.motion=float4(clipUv(input.previous),input.previous.z>.5?input.previous.w:-1,foliage?(grass?257:256):254);
     if (rock) {

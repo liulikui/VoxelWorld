@@ -140,7 +140,7 @@ struct GpuSkinnedInstance {
     std::uint32_t lod{};
     std::uint32_t boneOffset{};
     std::uint32_t prevBoneOffset{};
-    std::uint32_t pad{};
+    std::uint32_t species{};
 };
 static_assert(sizeof(GpuSkinnedInstance) == 176);
 

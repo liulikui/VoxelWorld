@@ -19,6 +19,47 @@ void check(bool condition, const char* error) {
 }
 
 void runBirdFlockTests() {
+    // 1. Verify high-precision 3-LOD watertight anatomical bird mesh & 14-bone articulated wing skeleton
+    const BirdAsset birdAsset = makeBirdAsset();
+    check(birdAsset.skeleton.finalized() && birdAsset.skeleton.jointCount() == BirdAsset::kJointCount,
+          "bird skeleton has 14 finalized anatomical joints");
+    const std::size_t bTri0 = birdAsset.meshLods[0].vertices.size() / 3;
+    const std::size_t bTri1 = birdAsset.meshLods[1].vertices.size() / 3;
+    const std::size_t bTri2 = birdAsset.meshLods[2].vertices.size() / 3;
+    check(birdAsset.meshLods[0].vertices.size() % 3 == 0 && bTri0 >= 3000, "bird LOD0 has >= 3000 detailed triangles");
+    check(birdAsset.meshLods[1].vertices.size() % 3 == 0 && bTri1 >= 800 && bTri1 < bTri0, "bird LOD1 mesh valid");
+    check(birdAsset.meshLods[2].vertices.size() % 3 == 0 && bTri2 >= 200 && bTri2 < bTri1, "bird LOD2 mesh valid");
+
+    for (int lod = 0; lod < 3; ++lod) {
+        const auto& verts = birdAsset.meshLods[std::size_t(lod)].vertices;
+        auto qkey = [](Vec p) {
+            return std::array<std::int64_t, 3>{std::llround(p.x * 100000.0), std::llround(p.y * 100000.0), std::llround(p.z * 100000.0)};
+        };
+        using Key = std::array<std::int64_t, 3>;
+        std::map<std::pair<Key, Key>, int> edgeCounts;
+        for (std::size_t i = 0; i < verts.size(); i += 3) {
+            const Key k[3]{qkey(verts[i].position), qkey(verts[i + 1].position), qkey(verts[i + 2].position)};
+            for (int e = 0; e < 3; ++e) {
+                Key a = k[e], b = k[(e + 1) % 3];
+                if (b < a) std::swap(a, b);
+                ++edgeCounts[{a, b}];
+            }
+        }
+        std::size_t openEdges = 0;
+        for (const auto& [edge, cnt] : edgeCounts) if (cnt < 2) ++openEdges;
+        check(openEdges == 0, "bird LOD mesh is 100% watertight with 0 open boundary edges (no cracks)");
+        for (const auto& v : verts) {
+            const float sumW = v.weights[0] + v.weights[1] + v.weights[2] + v.weights[3];
+            check(std::abs(sumW - 1.0f) < 1e-4f, "bird skinned vertex weights sum to 1");
+            check(std::isfinite(v.normal.x) && std::isfinite(v.normal.y) && std::isfinite(v.normal.z) &&
+                  length(v.normal) > 0.9, "bird vertex normals are finite unit smooth normals");
+            for (int b = 0; b < 4; ++b) {
+                check(v.joints[b] < BirdAsset::kJointCount, "bird joint index in bounds");
+            }
+        }
+    }
+
+    // 2. Verify ecological GPU-skinned flock distribution, flight animation, dormancy, and despawn
     Planet ecologyPlanet(42, TerrainPreset::Ecology);
     const Vec grassDir = ecologyPlanet.ecologySite(Biome::Grassland);
     const Vec grassSite = ecologyPlanet.surface(grassDir);
@@ -31,74 +72,86 @@ void runBirdFlockTests() {
     const Vec gorgeSite = ecologyPlanet.surface(gorgeDir);
 
     BirdFlockManager birds(ecologyPlanet, 42);
-    std::vector<Vertex> verts0, verts1;
+    std::vector<GpuSkinnedInstance> inst0, inst1;
+    std::vector<GpuSkinMatrix> bones0, bones1;
     BirdFlockStats st0{};
     for (int f = 0; f < 5; ++f) {
-        verts0.clear();
-        st0 = birds.update({grassSite}, 1.0 / 60.0, verts0);
+        inst0.clear(); bones0.clear();
+        st0 = birds.updateGpu({grassSite}, grassSite, 1.0 / 60.0, inst0, bones0);
     }
     check(st0.activeFlocks >= 1 && st0.activeBirds >= 10 && st0.dormantBirds == 0,
           "bird flocks spawn over Grassland");
-    check(!verts0.empty() && verts0.size() % 3 == 0, "bird meshes emit valid triangle list");
-    for (const auto& v : verts0) {
-        check(std::isfinite(v.position.x) && std::isfinite(v.position.y) && std::isfinite(v.position.z) &&
-              std::isfinite(v.normal.x) && std::isfinite(v.normal.y) && std::isfinite(v.normal.z),
-              "bird vertex positions and normals are finite");
-        check((v.motionId >> 62) == 2ull, "bird vertices carry dedicated bird motionId namespace");
+    check(inst0.size() == st0.activeBirds && !bones0.empty(), "bird GPU skinning emits valid instances and bones");
+    for (const auto& gi : inst0) {
+        check(gi.species == BirdFlockManager::kSkinnedSpeciesId, "bird instances carry bird species ID");
+        check(gi.lod <= 2u && gi.boneOffset + BirdAsset::kJointCount <= bones0.size(), "bird GPU bone offsets valid");
     }
 
-    // Advance 30 frames and verify birds actively fly & flap
+    // Advance 30 frames and verify birds actively fly & flap wings
     BirdFlockStats st1{};
     for (int f = 0; f < 30; ++f) {
-        verts1.clear();
-        st1 = birds.update({grassSite}, 1.0 / 60.0, verts1);
+        inst1.clear(); bones1.clear();
+        st1 = birds.updateGpu({grassSite}, grassSite, 1.0 / 60.0, inst1, bones1);
     }
-    check(st1.activeBirds == st0.activeBirds && verts1.size() == verts0.size(),
+    check(st1.activeBirds == st0.activeBirds && inst1.size() == inst0.size(),
           "bird flock count stays stable while orbiting");
     double maxDelta = 0.0;
-    for (std::size_t i = 0; i < verts0.size(); ++i) {
-        maxDelta = std::max(maxDelta, length(verts1[i].position - verts0[i].position));
+    for (std::size_t i = 0; i < inst0.size(); ++i) {
+        const Vec p0{double(inst0[i].originHi[0]) + double(inst0[i].originLo[0]),
+                     double(inst0[i].originHi[1]) + double(inst0[i].originLo[1]),
+                     double(inst0[i].originHi[2]) + double(inst0[i].originLo[2])};
+        const Vec p1{double(inst1[i].originHi[0]) + double(inst1[i].originLo[0]),
+                     double(inst1[i].originHi[1]) + double(inst1[i].originLo[1]),
+                     double(inst1[i].originHi[2]) + double(inst1[i].originLo[2])};
+        maxDelta = std::max(maxDelta, length(p1 - p0));
     }
     check(maxDelta > 0.5, "birds visibly fly and animate over 0.5 s");
 
     // Observer retreats into dormancy band (400 m above ground: > 340 m sleep, < 480 m despawn)
     const Vec hover400 = grassSite + unit(grassSite) * 400.0;
-    std::vector<Vertex> frozenA, frozenB;
-    BirdFlockStats stSleepA = birds.update({hover400}, 1.0 / 60.0, frozenA);
+    std::vector<GpuSkinnedInstance> frozenA, frozenB;
+    std::vector<GpuSkinMatrix> fBonesA, fBonesB;
+    BirdFlockStats stSleepA = birds.updateGpu({hover400}, hover400, 1.0 / 60.0, frozenA, fBonesA);
     check(stSleepA.activeBirds == st0.activeBirds && stSleepA.dormantBirds == stSleepA.activeBirds,
           "birds beyond 340 m automatically enter dormant state");
     BirdFlockStats stSleepB{};
     for (int f = 0; f < 30; ++f) {
-        frozenB.clear();
-        stSleepB = birds.update({hover400}, 1.0 / 60.0, frozenB);
+        frozenB.clear(); fBonesB.clear();
+        stSleepB = birds.updateGpu({hover400}, hover400, 1.0 / 60.0, frozenB, fBonesB);
     }
     check(stSleepB.dormantBirds == st0.activeBirds && frozenA.size() == frozenB.size(),
           "dormant birds stay resident within despawn range");
     for (std::size_t i = 0; i < frozenA.size(); ++i) {
-        check(length(frozenB[i].position - frozenA[i].position) == 0.0,
-              "dormant bird vertices remain completely frozen");
+        for (int c = 0; c < 3; ++c) {
+            check(frozenA[i].originHi[c] == frozenB[i].originHi[c] &&
+                  frozenA[i].originLo[c] == frozenB[i].originLo[c],
+                  "dormant bird positions remain completely frozen");
+        }
     }
 
     // Observer moves to Desert (> 480 m away & non-bird habitat): all flocks despawn
-    std::vector<Vertex> desertVerts;
+    std::vector<GpuSkinnedInstance> desertInsts;
+    std::vector<GpuSkinMatrix> desertBones;
     BirdFlockStats stDesert{};
     for (int f = 0; f < 50; ++f) {
-        desertVerts.clear();
-        stDesert = birds.update({desertSite}, 1.0 / 60.0, desertVerts);
+        desertInsts.clear(); desertBones.clear();
+        stDesert = birds.updateGpu({desertSite}, desertSite, 1.0 / 60.0, desertInsts, desertBones);
     }
-    check(stDesert.activeBirds == 0 && stDesert.activeFlocks == 0 && desertVerts.empty(),
+    check(stDesert.activeBirds == 0 && stDesert.activeFlocks == 0 && desertInsts.empty(),
           "birds despawn beyond 480 m and do not spawn in Desert");
 
     // Verify Biome::Forest (Ctrl+2) and Alpine Gorge (Ctrl+6) also spawn soaring flocks
     BirdFlockManager forestBirds(ecologyPlanet, 42);
-    std::vector<Vertex> tmpVerts;
-    const BirdFlockStats stForest = forestBirds.update({forestSite}, 1.0 / 60.0, tmpVerts);
+    std::vector<GpuSkinnedInstance> tmpInst;
+    std::vector<GpuSkinMatrix> tmpBones;
+    const BirdFlockStats stForest = forestBirds.updateGpu({forestSite}, forestSite, 1.0 / 60.0, tmpInst, tmpBones);
     BirdFlockManager gorgeBirds(ecologyPlanet, 42);
-    tmpVerts.clear();
-    const BirdFlockStats stGorge = gorgeBirds.update({gorgeSite}, 1.0 / 60.0, tmpVerts);
+    tmpInst.clear(); tmpBones.clear();
+    const BirdFlockStats stGorge = gorgeBirds.updateGpu({gorgeSite}, gorgeSite, 1.0 / 60.0, tmpInst, tmpBones);
     check(stForest.activeFlocks >= 1 && stForest.activeBirds >= 10, "bird flocks spawn in Biome::Forest");
     check(stGorge.activeFlocks >= 1 && stGorge.activeBirds >= 10, "bird flocks spawn in Ctrl+6 alpine gorge");
-    std::cout << "BirdFlockManager verified: Grassland=" << st0.activeBirds << " (" << st0.activeFlocks
+    std::cout << "BirdFlockManager verified: " << bTri0 << " LOD0 / " << bTri1 << " LOD1 / " << bTri2
+              << " LOD2 watertight tris, Grassland=" << st0.activeBirds << " (" << st0.activeFlocks
               << " flocks), Forest=" << stForest.activeBirds << " (" << stForest.activeFlocks
               << " flocks), Gorge=" << stGorge.activeBirds << " (" << stGorge.activeFlocks << " flocks).\n";
 }

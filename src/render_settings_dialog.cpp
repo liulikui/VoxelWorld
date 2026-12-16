@@ -13,7 +13,7 @@ enum Field {
     Tabs = 1210, ShadowFirst = 1220, AtmosphereFirst = 1230, HdrFirst = 1240,
     CloudEnabled = 1245, CloudQuality, CloudFirst = 1250,
     CloudTemporalEnabled = 1265, CloudPattern, CloudTemporalFirst = 1270,
-    TaaEnabled = 1280, TaaSamples, TaaFirst = 1290,
+    TaaEnabled = 1280, TaaSamples, TsrEnabled, TaaFirst = 1290, TsrFirst = 1300,
     TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320, VsyncEnabled=1330,
     SurfaceLayers=1340,SurfaceHeight,SurfaceMacro,SurfaceLod,SurfaceDetiling,SurfaceLimit,SurfacePaint,SurfaceFirst=1350,SurfaceEnabled=1360,
     CameraGroundGuard=1370,CameraSurfaceMode,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView
@@ -83,13 +83,16 @@ bool readFields(HWND dialog, const std::array<RenderParameter, N>& parameters, i
 }
 void dependencies(HWND dialog) {
     const bool taa = IsDlgButtonChecked(dialog, TaaEnabled) == BST_CHECKED;
+    const bool tsr = taa && IsDlgButtonChecked(dialog, TsrEnabled) == BST_CHECKED;
     const bool cloud = taa && IsDlgButtonChecked(dialog, CloudEnabled) == BST_CHECKED;
     const bool temporal = cloud && IsDlgButtonChecked(dialog, CloudTemporalEnabled) == BST_CHECKED;
     EnableWindow(GetDlgItem(dialog, CloudTemporalEnabled), cloud);
     EnableWindow(GetDlgItem(dialog, CloudPattern), temporal);
     for (int i = 0; i < int(cloudTemporalParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, CloudTemporalFirst + i), temporal);
     EnableWindow(GetDlgItem(dialog, TaaSamples), taa);
+    EnableWindow(GetDlgItem(dialog, TsrEnabled), taa);
     for (int i = 0; i < int(taaParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, TaaFirst + i), taa);
+    for (int i = 0; i < int(tsrParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, TsrFirst + i), tsr);
 }
 void updateMemory(HWND dialog) {
     const auto row = SendDlgItemMessageW(dialog, Resolution, CB_GETCURSEL, 0, 0);
@@ -110,6 +113,7 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
     CheckDlgButton(dialog,TallCloudsEnabled,settings.tallCloudsEnabled?BST_CHECKED:BST_UNCHECKED);
     SendDlgItemMessageW(dialog,DebugView,CB_SETCURSEL,WPARAM(settings.renderDebug),0);
     CheckDlgButton(dialog, TaaEnabled, settings.taaEnabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dialog, TsrEnabled, settings.tsrEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, CloudTemporalEnabled, settings.cloudTemporalEnabled ? BST_CHECKED : BST_UNCHECKED);
     for (std::size_t i = 0; i < cloudStepCounts.size(); ++i) if (settings.cloudSteps == cloudStepCounts[i])
         SendDlgItemMessageW(dialog, CloudQuality, CB_SETCURSEL, WPARAM(i), 0);
@@ -137,6 +141,7 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
     writeFields(dialog, cloudParameters, CloudFirst, settings);
     writeFields(dialog, hdrParameters, HdrFirst, settings);
     writeFields(dialog, taaParameters, TaaFirst, settings);
+    writeFields(dialog, tsrParameters, TsrFirst, settings);
     writeFields(dialog, cloudTemporalParameters, CloudTemporalFirst, settings);
     SetDlgItemTextW(dialog, Status, L"");
     updateMemory(dialog); dependencies(dialog);
@@ -148,7 +153,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetWindowTextW(dialog, L"Render settings");
         addControl(dialog, WC_TABCONTROLW, L"", WS_TABSTOP, Tabs, 8, 7, 428, 242);
         int index = 0;
-        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TAA", L"HDR", L"Terrain", L"Surface", L"Camera"}) {
+        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TSR / TAA", L"HDR", L"Terrain", L"Surface", L"Camera"}) {
             TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<wchar_t*>(label);
             TabCtrl_InsertItem(GetDlgItem(dialog, Tabs), index++, &item);
         }
@@ -189,14 +194,16 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
 
         state(dialog).buildingPage = TaaPage;
         addControl(dialog, L"BUTTON", L"Enable temporal anti-aliasing", WS_TABSTOP | BS_AUTOCHECKBOX, TaaEnabled, 18, 40, 190, 12);
-        addFields(dialog, taaParameters, TaaFirst, 18, 64);
-        addControl(dialog, L"STATIC", L"Jitter cycle", 0, -1, 220, 40, 190, 11);
-        addControl(dialog, L"COMBOBOX", L"", dropdown, TaaSamples, 220, 55, 190, 65);
+        addFields(dialog, taaParameters, TaaFirst, 18, 60);
+        addControl(dialog, L"STATIC", L"Jitter cycle", 0, -1, 220, 38, 190, 11);
+        addControl(dialog, L"COMBOBOX", L"", dropdown, TaaSamples, 220, 51, 190, 75);
         for (int samples : taaSampleCounts) {
             const auto label = std::to_wstring(samples) + L" frames";
             SendDlgItemMessageW(dialog, TaaSamples, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         }
-        addControl(dialog, L"STATIC", L"More history reduces flicker but may increase trails.\n\nLarger variance gamma preserves more history.\n\nMotion response reduces history during movement.\n\nSharpening affects the final output only. Apply also clears accumulated history.", 0, -1, 220, 88, 190, 130);
+        addControl(dialog, L"BUTTON", L"Enable UE-style TSR (Super Resolution)", WS_TABSTOP | BS_AUTOCHECKBOX, TsrEnabled, 220, 70, 200, 12);
+        addFields(dialog, tsrParameters, TsrFirst, 220, 86);
+        addControl(dialog, L"STATIC", L"TSR uses 5-tap Catmull-Rom history, dilated velocity, anti-flicker, foliage stability and RCAS.\n100% = Native TSR AA (sharpest grass); 67-75% = temporal upscaling.", 0, -1, 220, 198, 200, 42);
 
         state(dialog).buildingPage = HdrPage;
         addFields(dialog, hdrParameters, HdrFirst, 18, 46);
@@ -264,7 +271,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (id == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
     if (id == Defaults) { writeSettings(dialog, state(dialog).defaults); return TRUE; }
     if (id == Resolution && HIWORD(w) == CBN_SELCHANGE) { updateMemory(dialog); return TRUE; }
-    if ((id == TaaEnabled || id == CloudEnabled || id == CloudTemporalEnabled) && HIWORD(w) == BN_CLICKED) { dependencies(dialog); return TRUE; }
+    if ((id == TaaEnabled || id == TsrEnabled || id == CloudEnabled || id == CloudTemporalEnabled) && HIWORD(w) == BN_CLICKED) { dependencies(dialog); return TRUE; }
     if (id != IDOK) return FALSE;
     RenderSettings next = *state(dialog).settings;
     next.vsyncEnabled = IsDlgButtonChecked(dialog, VsyncEnabled) == BST_CHECKED;
@@ -295,6 +302,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     next.renderDebug=RenderDebug(debug);
     next.cloudsEnabled = IsDlgButtonChecked(dialog, CloudEnabled) == BST_CHECKED;
     next.taaEnabled = IsDlgButtonChecked(dialog, TaaEnabled) == BST_CHECKED;
+    next.tsrEnabled = IsDlgButtonChecked(dialog, TsrEnabled) == BST_CHECKED;
     next.cloudTemporalEnabled = IsDlgButtonChecked(dialog, CloudTemporalEnabled) == BST_CHECKED;
     const auto quality = SendDlgItemMessageW(dialog, CloudQuality, CB_GETCURSEL, 0, 0);
     const auto resolution = SendDlgItemMessageW(dialog, Resolution, CB_GETCURSEL, 0, 0);
@@ -312,7 +320,8 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         !readFields(dialog, atmosphereParameters, AtmosphereFirst, AtmospherePage, next) ||
         !readFields(dialog, cloudParameters, CloudFirst, CloudPage, next) ||
         !readFields(dialog, cloudTemporalParameters, CloudTemporalFirst, CloudPage, next) ||
-        !readFields(dialog, taaParameters, TaaFirst, TaaPage, next) || !readFields(dialog, hdrParameters, HdrFirst, HdrPage, next)) return TRUE;
+        !readFields(dialog, taaParameters, TaaFirst, TaaPage, next) ||
+        !readFields(dialog, tsrParameters, TsrFirst, TaaPage, next) || !readFields(dialog, hdrParameters, HdrFirst, HdrPage, next)) return TRUE;
     if(next.surfaceLodEnd<=next.surfaceLodStart){SetDlgItemTextW(dialog,Status,L"LOD fade end must be greater than start.");selectPage(dialog,SurfacePage);return TRUE;}
     *state(dialog).settings = next;
     EndDialog(dialog, IDOK); return TRUE;

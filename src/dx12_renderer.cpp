@@ -73,8 +73,9 @@ struct FrameConstants {
     UINT meadowSeed{};
     float meadowCommunityOrigin[4]{};
     float debugLighting[4]{};
+    float tsrDisplay[4]{}, tsrParams[4]{};
 };
-static_assert(sizeof(FrameConstants) == 344 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 352 * sizeof(float));
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -300,6 +301,8 @@ struct Dx12Renderer::Impl {
         GetClientRect(window, &rect);
         width = std::max<LONG>(1, rect.right);
         height = std::max<LONG>(1, rect.bottom);
+        renderWidth = width;
+        renderHeight = height;
         DXGI_SWAP_CHAIN_DESC1 swapDesc{};
         swapDesc.Width = width;
         swapDesc.Height = height;
@@ -411,7 +414,20 @@ struct Dx12Renderer::Impl {
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())), "Create render texture");
     }
 
+    std::array<UINT, 2> desiredRenderSize(const RenderSettings& settings) const {
+        if (settings.taaEnabled && settings.tsrEnabled && settings.renderDebug == RenderDebug::Off &&
+            settings.tsrScreenPercentage < 99.9) {
+            const double scale = std::clamp(settings.tsrScreenPercentage / 100.0, 0.5, 1.0);
+            const UINT rw = std::min(width, std::max<UINT>(64, UINT(std::lround(width * scale))));
+            const UINT rh = std::min(height, std::max<UINT>(64, UINT(std::lround(height * scale))));
+            return {rw, rh};
+        }
+        return {width, height};
+    }
+
     void createTargets() {
+        renderWidth = std::max<UINT>(1, renderWidth ? std::min(renderWidth, width) : width);
+        renderHeight = std::max<UINT>(1, renderHeight ? std::min(renderHeight, height) : height);
         fragmentCounts.Reset();
         textureView(nullptr,overdrawFormat,overdrawSrv);
         for (UINT i = 0; i < buffers; ++i) {
@@ -420,15 +436,15 @@ struct Dx12Renderer::Impl {
         }
         D3D12_CLEAR_VALUE clear{};
         clear.Format = pixelFormat;
-        texture(albedo, width, height, 1, pixelFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
+        texture(albedo, renderWidth, renderHeight, 1, pixelFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
         device->CreateRenderTargetView(albedo.Get(), nullptr, target(buffers));
         clear.Format = hdrFormat;
-        texture(normal, width, height, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
+        texture(normal, renderWidth, renderHeight, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
         device->CreateRenderTargetView(normal.Get(), nullptr, target(buffers + 1));
-        texture(hdr, width, height, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
+        texture(hdr, renderWidth, renderHeight, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, clear);
         device->CreateRenderTargetView(hdr.Get(), nullptr, target(buffers + 2));
         clear = {}; clear.Format = depthFormat; clear.DepthStencil.Depth = 0;
-        texture(depth, width, height, 1, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, clear);
+        texture(depth, renderWidth, renderHeight, 1, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, clear);
         D3D12_DEPTH_STENCIL_VIEW_DESC view{};
         view.Format = depthFormat; view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
         device->CreateDepthStencilView(depth.Get(), &view, depthTarget(0));
@@ -444,23 +460,24 @@ struct Dx12Renderer::Impl {
         shader.Format = DXGI_FORMAT_R32_FLOAT;
         device->CreateShaderResourceView(depth.Get(), &shader, shaderView(2));
         clear.Format=hdrFormat;
-        texture(materialColor,width,height,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
-        texture(materialNormal,width,height,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        texture(materialColor,renderWidth,renderHeight,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        texture(materialNormal,renderWidth,renderHeight,1,hdrFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
         device->CreateRenderTargetView(materialColor.Get(),nullptr,target(buffers+14));
         device->CreateRenderTargetView(materialNormal.Get(),nullptr,target(buffers+15));
         shader.Format=hdrFormat;
         device->CreateShaderResourceView(materialColor.Get(),&shader,shaderView(22));
         device->CreateShaderResourceView(materialNormal.Get(),&shader,shaderView(23));
         clear.Format=DXGI_FORMAT_R32_UINT;
-        texture(triangleIds,width,height,1,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+        texture(triangleIds,renderWidth,renderHeight,1,DXGI_FORMAT_R32_UINT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
         device->CreateRenderTargetView(triangleIds.Get(),nullptr,target(buffers+16));
         shader.Format=DXGI_FORMAT_R32_UINT;
         device->CreateShaderResourceView(triangleIds.Get(),&shader,shaderView(25));
-        texture(cloudLight, (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        const UINT cloudW = (renderWidth + 1) / 2, cloudH = (renderHeight + 1) / 2;
+        texture(cloudLight, cloudW, cloudH, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                 D3D12_CLEAR_VALUE{hdrFormat, {0, 0, 0, 1}});
         device->CreateRenderTargetView(cloudLight.Get(), nullptr, target(buffers + 3));
         D3D12_CLEAR_VALUE cloudClear{}; cloudClear.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        texture(cloudDepth, (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        texture(cloudDepth, cloudW, cloudH, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
         device->CreateRenderTargetView(cloudDepth.Get(), nullptr, target(buffers + 4));
         shader.Format = hdrFormat;
@@ -469,19 +486,20 @@ struct Dx12Renderer::Impl {
         device->CreateShaderResourceView(cloudDepth.Get(), &shader, shaderView(8));
         shader.Format = pixelFormat;
         device->CreateShaderResourceView(nullptr, &shader, shaderView(5)); // Reserved by D3D11 precision tests.
-        texture(motion, width, height, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
+        texture(motion, renderWidth, renderHeight, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
         device->CreateRenderTargetView(motion.Get(), nullptr, target(buffers + 5));
         textureView(motion.Get(), DXGI_FORMAT_R32G32B32A32_FLOAT, 9);
         for (UINT i = 0; i < 2; ++i) {
             D3D12_CLEAR_VALUE colorClear{}; colorClear.Format = hdrFormat;
+            // TSR / TAA history buffers always stay at native display resolution.
             texture(taaColor[i], width, height, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
             device->CreateRenderTargetView(taaColor[i].Get(), nullptr, target(buffers + 6 + 2 * i));
             D3D12_CLEAR_VALUE depthClear{}; depthClear.Format = DXGI_FORMAT_R32G32_FLOAT;
             texture(taaDepth[i], width, height, 1, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, depthClear);
             device->CreateRenderTargetView(taaDepth[i].Get(), nullptr, target(buffers + 7 + 2 * i));
-            texture(cloudColor[i], (width + 1) / 2, (height + 1) / 2, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
+            texture(cloudColor[i], cloudW, cloudH, 1, hdrFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, colorClear);
             device->CreateRenderTargetView(cloudColor[i].Get(), nullptr, target(buffers + 10 + 2 * i));
-            texture(cloudMetadata[i], (width + 1) / 2, (height + 1) / 2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
+            texture(cloudMetadata[i], cloudW, cloudH, 1, DXGI_FORMAT_R32G32B32A32_FLOAT,
                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, cloudClear);
             device->CreateRenderTargetView(cloudMetadata[i].Get(), nullptr, target(buffers + 11 + 2 * i));
         }
@@ -1220,10 +1238,12 @@ struct Dx12Renderer::Impl {
             terrainCopiesPending = false;
         }
         if (copySkinned) {
-            for (auto& lod : skinnedLods) {
-                if (!lod.dirty) continue;
-                copyList->CopyBufferRegion(lod.resource.Get(), 0, lod.staging.Get(), 0, lod.stagingBytes);
-                lod.dirty = false;
+            for (auto& speciesLods : skinnedLods) {
+                for (auto& lod : speciesLods) {
+                    if (!lod.dirty) continue;
+                    copyList->CopyBufferRegion(lod.resource.Get(), 0, lod.staging.Get(), 0, lod.stagingBytes);
+                    lod.dirty = false;
+                }
             }
             skinnedCopiesPending = false;
         }
@@ -1436,7 +1456,9 @@ struct Dx12Renderer::Impl {
         to.pResource = ecologyPickReadback.Get();
         to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         to.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_UINT, 1, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
-        const D3D12_BOX pixel{UINT(x), UINT(y), 0, UINT(x + 1), UINT(y + 1), 1};
+        const UINT rx = std::min(renderWidth - 1, UINT((std::uint64_t(x) * renderWidth) / std::max<UINT>(1, width)));
+        const UINT ry = std::min(renderHeight - 1, UINT((std::uint64_t(y) * renderHeight) / std::max<UINT>(1, height)));
+        const D3D12_BOX pixel{rx, ry, 0, rx + 1, ry + 1, 1};
         transition(*list.Get(), triangleIds.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyTextureRegion(&to, 0, 0, 0, &from, &pixel);
         transition(*list.Get(), triangleIds.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1474,7 +1496,7 @@ struct Dx12Renderer::Impl {
         lastDiagnostics.shadowResolution = maps.front().footprint.Footprint.Width;
         readRows(color, [&](UINT, const std::uint8_t* row) {
             const auto* values = reinterpret_cast<const std::uint16_t*>(row);
-            for (UINT x = 0; x < width; ++x) for (int c = 0; c < 3; ++c) {
+            for (UINT x = 0; x < color.footprint.Footprint.Width; ++x) for (int c = 0; c < 3; ++c) {
                 const double value = halfValue(values[x * 4 + c]);
                 if (!std::isfinite(value) || value < 0) ++lastDiagnostics.invalidValues;
                 else lastDiagnostics.maxHdrComponent = std::max(lastDiagnostics.maxHdrComponent, value);
@@ -1482,14 +1504,14 @@ struct Dx12Renderer::Impl {
         });
         readRows(sceneDepth, [&](UINT, const std::uint8_t* row) {
             const auto* values = reinterpret_cast<const float*>(row);
-            for (UINT x = 0; x < width; ++x) {
+            for (UINT x = 0; x < sceneDepth.footprint.Footprint.Width; ++x) {
                 if (!std::isfinite(values[x]) || values[x] < 0 || values[x] > 1) ++lastDiagnostics.invalidValues;
                 if (values[x] > 0) ++lastDiagnostics.geometryPixels;
             }
         });
         readRows(normals, [&](UINT, const std::uint8_t* row) {
             const auto* values = reinterpret_cast<const std::uint16_t*>(row);
-            for (UINT x = 0; x < width * 4; ++x)
+            for (UINT x = 0; x < normals.footprint.Footprint.Width * 4; ++x)
                 if (!std::isfinite(halfValue(values[x]))) ++lastDiagnostics.invalidValues;
         });
         for (int cascade = 0; cascade < shadowCascadeCount; ++cascade) {
@@ -1524,17 +1546,18 @@ struct Dx12Renderer::Impl {
         }
         if (temporal.resource) readRows(temporal, [&](UINT, const std::uint8_t* row) {
             const auto* values = reinterpret_cast<const std::uint16_t*>(row);
-            for (UINT x = 0; x < width; ++x) {
+            for (UINT x = 0; x < temporal.footprint.Footprint.Width; ++x) {
                 for (int c = 0; c < 4; ++c) if (!std::isfinite(halfValue(values[x * 4 + c]))) ++lastDiagnostics.invalidValues;
                 lastDiagnostics.taaHistoryPixels += halfValue(values[x * 4 + 3]) > 1;
             }
         });
         if (velocities.resource) readRows(velocities, [&](UINT y, const std::uint8_t* row) {
             const auto* values = reinterpret_cast<const float*>(row);
-            for (UINT x = 0; x < width; ++x) {
+            const UINT vw = velocities.footprint.Footprint.Width, vh = velocities.footprint.Footprint.Height;
+            for (UINT x = 0; x < vw; ++x) {
                 for (int c = 0; c < 4; ++c) if (!std::isfinite(values[x * 4 + c])) ++lastDiagnostics.invalidValues;
                 if (values[x * 4 + 3] < 253 || values[x * 4 + 2] <= 0) continue;
-                const double dx = values[x * 4] * width - (x + 0.5), dy = values[x * 4 + 1] * height - (y + 0.5);
+                const double dx = values[x * 4] * vw - (x + 0.5), dy = values[x * 4 + 1] * vh - (y + 0.5);
                 const double motion = std::hypot(dx, dy);
                 lastDiagnostics.maxObjectMotionPixels = std::max(lastDiagnostics.maxObjectMotionPixels, motion);
                 lastDiagnostics.movingObjectPixels += motion > 2;
@@ -1560,19 +1583,25 @@ struct Dx12Renderer::Impl {
         if (capture.filename().wstring().find(L"taa-") == 0) {
             auto path = capture; path.replace_extension(".linear.bin");
             std::ofstream linear(path, std::ios::binary);
-            const UINT w = std::min<UINT>(256, width), h = std::min<UINT>(256, height);
-            const UINT x = (width - w) / 2, y = (height - h) / 2;
+            const UINT minW = std::min(color.footprint.Footprint.Width, temporal.resource ? temporal.footprint.Footprint.Width : width);
+            const UINT minH = std::min(color.footprint.Footprint.Height, temporal.resource ? temporal.footprint.Footprint.Height : height);
+            const UINT w = std::min<UINT>(256, minW), h = std::min<UINT>(256, minH);
             const UINT header[]{w, h};
             linear.write(reinterpret_cast<const char*>(header), sizeof(header));
-            for (const auto* source : {&color, temporal.resource ? &temporal : &color})
+            for (const auto* source : {&color, temporal.resource ? &temporal : &color}) {
+                const UINT sx = (source->footprint.Footprint.Width - w) / 2;
+                const UINT sy = (source->footprint.Footprint.Height - h) / 2;
                 readRows(*source, [&](UINT row, const std::uint8_t* data) {
-                    if (row >= y && row < y + h) linear.write(reinterpret_cast<const char*>(data + x * 8), w * 8);
+                    if (row >= sy && row < sy + h) linear.write(reinterpret_cast<const char*>(data + sx * 8), w * 8);
                 });
+            }
         }
         auto path = capture; path.replace_extension(".pipeline.txt");
         std::ofstream report(path);
         const auto memory = ownerMemoryInfo();
         report << "gbuffer_geometry_pixels=" << lastDiagnostics.geometryPixels
+               << "\nrender_width=" << renderWidth << "\nrender_height=" << renderHeight
+               << "\ndisplay_width=" << width << "\ndisplay_height=" << height
                << "\ngpu_frame_ms=" << lastMaterialTiming.totalMs
                << "\ngpu_upload_ms=" << lastMaterialTiming.uploadMs
                << "\ngpu_csm_ms=" << lastMaterialTiming.shadowMs
@@ -1657,9 +1686,12 @@ struct Dx12Renderer::Impl {
             releaseUploads(modelPages);
         }
         if (frame.copiedSkinned) {
-            for (auto& lod : skinnedLods) {
-                lod.staging.Reset();
-                lod.stagingBytes = 0;
+            for (auto& speciesLods : skinnedLods) {
+                for (auto& lod : speciesLods) {
+                    if (lod.dirty) continue;
+                    lod.staging.Reset();
+                    lod.stagingBytes = 0;
+                }
             }
         }
         lastCloudTiming = {};
@@ -1734,19 +1766,24 @@ struct Dx12Renderer::Impl {
         RECT rect{}; GetClientRect(window, &rect);
         if (!captureResolution && (rect.right <= 0 || rect.bottom <= 0)) return;
         const auto size=captureResolution.value_or(std::array<UINT,2>{UINT(rect.right),UINT(rect.bottom)});
-        if (width != size[0] || height != size[1]) {
+        const auto& settings = camera.settings;
+        const bool windowResized = width != size[0] || height != size[1];
+        if (windowResized) {
             for (auto& resource : back) resource.Reset();
             width=size[0]; height=size[1];
             require(swap->ResizeBuffers(buffers, width, height, pixelFormat, swapFlags), "Resize swap chain");
+        }
+        const auto desiredRender = desiredRenderSize(settings);
+        if (windowResized || renderWidth != desiredRender[0] || renderHeight != desiredRender[1]) {
+            renderWidth = desiredRender[0]; renderHeight = desiredRender[1];
             createTargets();
         }
         if (infoQueue) infoQueue->ClearStoredMessages();
-        const auto& settings = camera.settings;
         const bool countFragments=settings.renderDebug==RenderDebug::Overdraw;
         if (countFragments && !fragmentCounts) {
             D3D12_CLEAR_VALUE clear{};
             clear.Format=overdrawFormat;
-            texture(fragmentCounts,width,height,1,overdrawFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
+            texture(fragmentCounts,renderWidth,renderHeight,1,overdrawFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,clear);
             device->CreateRenderTargetView(fragmentCounts.Get(),nullptr,target(overdrawRtv));
             textureView(fragmentCounts.Get(),overdrawFormat,overdrawSrv);
         }
@@ -1827,7 +1864,7 @@ struct Dx12Renderer::Impl {
         const float xScale = float(1.92 * double(height) / width), yScale = 1.92f;
         auto jitter = temporalJitter(temporalFrame, settings);
         if (settings.renderDebug!=RenderDebug::Off && settings.renderDebug!=RenderDebug::CloudSteps) jitter={};
-        const std::array<float, 2> jitterNdc{float(2 * jitter[0] / width), float(-2 * jitter[1] / height)};
+        const std::array<float, 2> jitterNdc{float(2 * jitter[0] / renderWidth), float(-2 * jitter[1] / renderHeight)};
         const float constants[] = {
             ex.hi,ey.hi,ez.hi,0,ex.lo,ey.lo,ez.lo,0,
             float(camera.right.x),float(camera.right.y),float(camera.right.z),settings.atmosphereEnabled ? 1.0f : 0.0f,
@@ -1883,9 +1920,20 @@ struct Dx12Renderer::Impl {
         frame.shadow[1] = 1.0f / shadowResolution;
         frame.shadow[2] = float(settings.shadowNormalBias);
         if (drawPlants) prepareEcologyShadow(camera, sun, frame);
-        frame.render[0] = float(width); frame.render[1] = float(height);
+        frame.render[0] = float(renderWidth); frame.render[1] = float(renderHeight);
         frame.render[2] = float(std::exp2(settings.exposureEV));
         frame.render[3] = float(settings.toneMapping);
+        const double renderScale = double(renderWidth) / std::max<UINT>(1, width);
+        const double autoMipBias = (settings.taaEnabled && settings.tsrEnabled && renderScale < 0.999)
+            ? std::log2(renderScale) * settings.tsrMipBias : 0.0;
+        frame.tsrDisplay[0] = float(width);
+        frame.tsrDisplay[1] = float(height);
+        frame.tsrDisplay[2] = (settings.taaEnabled && settings.tsrEnabled) ? 1.0f : 0.0f;
+        frame.tsrDisplay[3] = float(settings.tsrHistorySharpness);
+        frame.tsrParams[0] = float(settings.tsrAntiFlicker);
+        frame.tsrParams[1] = float(settings.tsrFoliageStability);
+        frame.tsrParams[2] = float(settings.tsrRcasStrength);
+        frame.tsrParams[3] = float(renderScale);
         frame.scattering[0] = float(settings.rayleighStrength);
         frame.scattering[1] = float(settings.mieStrength);
         frame.scattering[2] = float(settings.mieAnisotropy);
@@ -1896,7 +1944,7 @@ struct Dx12Renderer::Impl {
         frame.materialMode[0]=float(settings.terrainMaterial);frame.materialMode[1]=float(settings.materialAtlas);
         frame.materialMode[2]=float(settings.materialVariance);frame.materialMode[3]=float(settings.materialShadingRate);
         frame.materialDetail[0]=float(settings.materialPeriodM);frame.materialDetail[1]=float(settings.materialNormalStrength);
-        frame.materialDetail[2]=float(settings.materialContrast);frame.materialDetail[3]=float(settings.materialLodBias);
+        frame.materialDetail[2]=float(settings.materialContrast);frame.materialDetail[3]=float(settings.materialLodBias + autoMipBias);
         frame.materialAtlas[0]=frame.materialAtlas[1]=float(settings.materialAtlasResolution);
         frame.surfaceMode[0]=settings.surfaceEnabled?(settings.surfaceLayers?1.0f:0.0f):-1.0f;frame.surfaceMode[1]=settings.surfaceHeightBlend?1.0f:0.0f;
         frame.surfaceMode[2]=float(settings.surfaceDetiling);frame.surfaceMode[3]=float(settings.surfaceLayerLimit);
@@ -1921,7 +1969,7 @@ struct Dx12Renderer::Impl {
         frame.cloudShape[3] = float(settings.cloudSelfShadowStrength);
         frame.cloudRender[0] = settings.cloudsEnabled ? 1.0f : 0.0f;
         frame.cloudRender[1] = float(settings.cloudSteps);
-        frame.cloudRender[2] = float((width + 1) / 2); frame.cloudRender[3] = float((height + 1) / 2);
+        frame.cloudRender[2] = float((renderWidth + 1) / 2); frame.cloudRender[3] = float((renderHeight + 1) / 2);
         unsigned stormCacheDirty=0;
         unsigned stormCacheUpdates=0;
         if (settings.cloudsEnabled && settings.cloudStormStrength>0 && settings.cloudDensity>0 &&
@@ -2095,8 +2143,10 @@ struct Dx12Renderer::Impl {
             }
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-        const D3D12_VIEWPORT viewport{0,0,float(width),float(height),0,1};
-        const D3D12_RECT scissor{0,0,LONG(width),LONG(height)};
+        const D3D12_VIEWPORT viewport{0,0,float(renderWidth),float(renderHeight),0,1};
+        const D3D12_RECT scissor{0,0,LONG(renderWidth),LONG(renderHeight)};
+        const D3D12_VIEWPORT displayViewport{0,0,float(width),float(height),0,1};
+        const D3D12_RECT displayScissor{0,0,LONG(width),LONG(height)};
         list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
         // Geometry/material pass.
@@ -2207,6 +2257,7 @@ struct Dx12Renderer::Impl {
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
         transition(*list.Get(), hdr.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->RSSetViewports(1, &displayViewport); list->RSSetScissorRects(1, &displayScissor);
         if (settings.taaEnabled) {
             transition(*list.Get(), taaColor[historyWrite].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             transition(*list.Get(), taaDepth[historyWrite].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2348,7 +2399,7 @@ struct Dx12Renderer::Impl {
     UINT64 timestampFrequency{};
     ComPtr<ID3D12QueryHeap> cloudTimestamps;
     ComPtr<ID3D12Resource> cloudTimestampReadback;
-    UINT width{}, height{}, rtvSize{}, dsvSize{}, srvSize{}, shadowResolution{};
+    UINT width{}, height{}, renderWidth{}, renderHeight{}, rtvSize{}, dsvSize{}, srvSize{}, shadowResolution{};
     std::optional<std::array<UINT,2>> captureResolution;
     UINT64 lastFence{};
     HANDLE completed{};
@@ -2408,16 +2459,17 @@ struct Dx12Renderer::Impl {
     bool ecologyUploadPending{};
     EcologyDrawStats ecologyReadStats{};
     float lastEcologyTime{};
-    void uploadSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes) {
+    void uploadSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes, std::uint32_t species) {
+        if (species >= maxSkinnedSpecies) return;
         completeFrame();
         wait();
         skinnedDrawLods.clear();
         pendingSkinnedInstances.clear();
         pendingSkinnedBones.clear();
         skinnedInstancesDirty = false;
-        skinnedCopiesPending = false;
         for (std::size_t lod = 0; lod < 3; ++lod) {
-            skinnedLods[lod] = {};
+            auto& dst = skinnedLods[species][lod];
+            dst = {};
             const auto& verts = lodMeshes[lod];
             if (verts.empty()) continue;
             const UINT64 bytes = UINT64(verts.size() * sizeof(GpuSkinnedVertex));
@@ -2426,18 +2478,18 @@ struct Dx12Renderer::Impl {
             const auto desc = buffer(bytes);
             // Create in COMMON so CopyQueue copies without DirectQueue stalls and decays back to COMMON.
             require(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&skinnedLods[lod].resource)), "Create VRAM skinned LOD buffer");
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&dst.resource)), "Create VRAM skinned LOD buffer");
             require(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&skinnedLods[lod].staging)), "Create skinned LOD staging");
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&dst.staging)), "Create skinned LOD staging");
             void* ptr = nullptr; const D3D12_RANGE noRead{0, 0};
-            require(skinnedLods[lod].staging->Map(0, &noRead, &ptr), "Map skinned LOD staging");
+            require(dst.staging->Map(0, &noRead, &ptr), "Map skinned LOD staging");
             std::memcpy(ptr, verts.data(), std::size_t(bytes));
             const D3D12_RANGE written{0, SIZE_T(bytes)};
-            skinnedLods[lod].staging->Unmap(0, &written);
-            skinnedLods[lod].view = {skinnedLods[lod].resource->GetGPUVirtualAddress(), UINT(bytes), sizeof(GpuSkinnedVertex)};
-            skinnedLods[lod].count = UINT(verts.size());
-            skinnedLods[lod].stagingBytes = bytes;
-            skinnedLods[lod].dirty = true;
+            dst.staging->Unmap(0, &written);
+            dst.view = {dst.resource->GetGPUVirtualAddress(), UINT(bytes), sizeof(GpuSkinnedVertex)};
+            dst.count = UINT(verts.size());
+            dst.stagingBytes = bytes;
+            dst.dirty = true;
             skinnedCopiesPending = true;
         }
     }
@@ -2473,7 +2525,9 @@ struct Dx12Renderer::Impl {
         uploadRaw(skinnedInstanceUpload, pendingSkinnedInstances.data(),
                   UINT64(pendingSkinnedInstances.size() * sizeof(GpuSkinnedInstance)), "Upload skinned instances");
         skinnedDrawLods.reserve(pendingSkinnedInstances.size());
-        for (const auto& inst : pendingSkinnedInstances) skinnedDrawLods.push_back(std::min<UINT>(inst.lod, 2u));
+        for (const auto& inst : pendingSkinnedInstances) {
+            skinnedDrawLods.push_back({std::min<UINT>(inst.species, UINT(maxSkinnedSpecies - 1)), std::min<UINT>(inst.lod, 2u)});
+        }
     }
 
     void drawSkinned(bool shadowPass, bool wireframe) {
@@ -2481,11 +2535,17 @@ struct Dx12Renderer::Impl {
         list->SetPipelineState(shadowPass ? skinnedShadowPipeline.Get()
             : (wireframe ? skinnedWireframePipeline.Get() : skinnedPipeline.Get()));
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
+        UINT boundSpecies = UINT_MAX, boundLod = UINT_MAX;
         for (UINT idx = 0; idx < UINT(skinnedDrawLods.size()); ++idx) {
-            const auto& lodBuf = skinnedLods[skinnedDrawLods[idx]];
+            const auto [sp, lod] = skinnedDrawLods[idx];
+            const auto& lodBuf = skinnedLods[sp][lod];
             if (!lodBuf.count) continue;
+            if (sp != boundSpecies || lod != boundLod) {
+                list->IASetVertexBuffers(0, 1, &lodBuf.view);
+                boundSpecies = sp;
+                boundLod = lod;
+            }
             list->SetGraphicsRoot32BitConstant(1, idx, 2); // primitiveBase = instance index for t45
-            list->IASetVertexBuffers(0, 1, &lodBuf.view);
             list->DrawInstanced(lodBuf.count, 1, 0, 0);
         }
     }
@@ -2500,13 +2560,14 @@ struct Dx12Renderer::Impl {
         UINT64 stagingBytes{};
         bool dirty{};
     };
-    std::array<SkinnedLodBuffer, 3> skinnedLods{};
+    static constexpr std::size_t maxSkinnedSpecies = 4;
+    std::array<std::array<SkinnedLodBuffer, 3>, maxSkinnedSpecies> skinnedLods{};
     bool skinnedCopiesPending{};
     Upload skinnedBoneUpload, skinnedInstanceUpload;
     std::vector<GpuSkinnedInstance> pendingSkinnedInstances;
     std::vector<GpuSkinMatrix> pendingSkinnedBones;
     bool skinnedInstancesDirty{};
-    std::vector<UINT> skinnedDrawLods;
+    std::vector<std::pair<UINT, UINT>> skinnedDrawLods;
     ComPtr<ID3D12PipelineState> surfaceTransitionPipeline,depthTransitionPipeline,shadowTransitionPipeline;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
@@ -2538,8 +2599,8 @@ Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug, Mode mode)
     : impl_(std::make_unique<Impl>(target, forceWarp, debug, mode)) {}
 Dx12Renderer::~Dx12Renderer() = default;
 void Dx12Renderer::setEcology(const EcologySnapshot* ecology) { impl_->uploadEcology(ecology); }
-void Dx12Renderer::setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes) {
-    impl_->uploadSkinnedMeshes(lodMeshes);
+void Dx12Renderer::setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes, std::uint32_t species) {
+    impl_->uploadSkinnedMeshes(lodMeshes, species);
 }
 void Dx12Renderer::setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances,
                                        const std::vector<GpuSkinMatrix>& bones) {

@@ -110,6 +110,7 @@ struct Options {
     FlightExport flightExport;
     std::filesystem::path streamProfile;
     std::filesystem::path gorgeProfile;
+    std::filesystem::path birdCloseupCapture;
     std::filesystem::path modelScene;
     std::filesystem::path stressModel;
     bool stressModelBaseline{};
@@ -218,12 +219,14 @@ Options readOptions() {
         else if (option == L"--no-clouds") result.render.cloudsEnabled = false;
         else if (option == L"--taa") result.render.taaEnabled = true;
         else if (option == L"--no-taa") result.render.taaEnabled = false;
+        else if (option == L"--tsr") result.render.tsrEnabled = true;
+        else if (option == L"--no-tsr") result.render.tsrEnabled = false;
         else if (option == L"--cloud-temporal") result.render.cloudTemporalEnabled = true;
         else if (option == L"--no-cloud-temporal") result.render.cloudTemporalEnabled = false;
         else if (option == L"--taa-samples") {
             const auto samples = integer();
             if (std::find(taaSampleCounts.begin(), taaSampleCounts.end(), samples) == taaSampleCounts.end())
-                throw std::invalid_argument("--taa-samples requires 8, 16 or 32");
+                throw std::invalid_argument("--taa-samples requires 8, 16, 32 or 64");
             result.render.taaSamples = int(samples);
         } else if (option == L"--cloud-sampling") {
             const auto value = next();
@@ -361,6 +364,7 @@ Options readOptions() {
         else if (option == L"--show-ranges") result.showRanges = true;
         else if (option == L"--profile-stream") result.streamProfile = next();
         else if (option == L"--profile-gorge") result.gorgeProfile = next();
+        else if (option == L"--capture-bird-closeup") result.birdCloseupCapture = next();
         else if (option == L"--model-scene") result.modelScene = next();
         else if (option == L"--model-spacing") result.modelSpacing = parseVoxelDensity(next());
         else if (option == L"--model-coarsest-spacing") result.modelCoarsestSpacing = parseVoxelDensity(next());
@@ -415,7 +419,7 @@ Options readOptions() {
             if(value!=1024 && value!=2048 && value!=4096)throw std::invalid_argument("Atlas resolution must be 1024, 2048 or 4096");
             result.render.materialAtlasResolution=int(value);
         } else if (!renderOption(cameraParameters) && !renderOption(surfaceParameters) && !renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
-                   !renderOption(cloudParameters) && !renderOption(taaParameters) &&
+                   !renderOption(cloudParameters) && !renderOption(taaParameters) && !renderOption(tsrParameters) &&
                    !renderOption(cloudTemporalParameters) && !renderOption(hdrParameters))
             throw std::invalid_argument("Unknown viewer option");
     }
@@ -685,6 +689,49 @@ public:
             profile << "frame,frame_ms,physics_ms,publication_ms,terrain_ms,status_ms,draw_ms,built_chunks,"
                        "lod0_covered,lod_update_ms,plan_ms,sample_cpu_ms,lod0_headroom_m,rolled_invoker,rolled_lod\n";
             selectCameraTarget(1);
+        }
+        if (!opts_.birdCloseupCapture.empty() && opts_.terrain == TerrainPreset::Ecology && birds_) {
+            renderer_->setFramePipelining(false);
+            const Vec site = planet_.surface(planet_.ecologySite(Biome::Grassland));
+            const Vec up = unit(site);
+            const auto basis = frameAt(up);
+            const Vec birdPos = site + up * 12.0;
+            // Place a single LOD0 soaring bird right in front of the camera for close-up mesh & plumage inspection!
+            const auto lodMeshes = birds_->gpuLodMeshes();
+            renderer_->setSkinnedMeshes(lodMeshes, BirdFlockManager::kSkinnedSpeciesId);
+            std::vector<GpuSkinnedInstance> insts;
+            std::vector<GpuSkinMatrix> bones;
+            birds_->updateGpu({site}, birdPos, 1.0 / 60.0, insts, bones);
+            if (!insts.empty()) {
+                // Re-anchor the first bird cleanly at `birdPos` in full LOD0 with mid-flap soaring pose.
+                auto b = insts.front();
+                auto splitVec = [](Vec v, float hi[4], float lo[4], float wHi, float wLo) {
+                    hi[0] = float(v.x); lo[0] = float(v.x - double(hi[0]));
+                    hi[1] = float(v.y); lo[1] = float(v.y - double(hi[1]));
+                    hi[2] = float(v.z); lo[2] = float(v.z - double(hi[2]));
+                    hi[3] = wHi;        lo[3] = wLo;
+                };
+                splitVec(birdPos, b.originHi, b.originLo, 1.15f, 0.0f);
+                splitVec(birdPos, b.prevOriginHi, b.prevOriginLo, 1.15f, 0.0f);
+                const Vec r = basis[0], f = basis[1], u = up;
+                for (int c = 0; c < 3; ++c) {
+                    b.right[c] = b.prevRight[c] = float(r[c]);
+                    b.forward[c] = b.prevForward[c] = float(f[c]);
+                    b.up[c] = b.prevUp[c] = float(u[c]);
+                }
+                b.lod = 0;
+                renderer_->setSkinnedInstances({b}, bones);
+            }
+            Camera view = camera();
+            view.eye = birdPos + basis[0] * 1.15 + basis[1] * 0.95 + up * 1.10;
+            view.forward = unit(birdPos - view.eye);
+            view.right = unit(cross(view.forward, up));
+            view.up = unit(cross(view.right, view.forward));
+            view.nearPlane = 0.05;
+            updateTerrain(false);
+            for (int warm = 0; warm < 4; ++warm) drawTerrain(view, {});
+            drawTerrain(view, {}, opts_.birdCloseupCapture);
+            return 0;
         }
         if (!opts_.gorgeProfile.empty() && opts_.terrain == TerrainPreset::Ecology) {
             const auto [view, ground] = alpineView(0);
@@ -988,7 +1035,8 @@ private:
             ecology_ = std::make_unique<EcologyStream>(planet_, opts_.seed);
             wildlife_ = std::make_unique<WildlifeManager>(planet_, opts_.seed);
             birds_ = std::make_unique<BirdFlockManager>(planet_, opts_.seed);
-            renderer_->setSkinnedMeshes(wildlife_->gpuLodMeshes());
+            renderer_->setSkinnedMeshes(wildlife_->gpuLodMeshes(), 0);
+            renderer_->setSkinnedMeshes(birds_->gpuLodMeshes(), BirdFlockManager::kSkinnedSpeciesId);
         } else {
             renderer_->setSkinnedInstances({}, {});
         }
@@ -1495,24 +1543,28 @@ private:
             }
             std::vector<Vec> spawnSources = invokers_;
             if (freeView_) spawnSources.push_back(flight_.position());
+            skinnedInstances_.clear();
+            skinnedBones_.clear();
             if (wildlife_) {
                 const auto wStart = Clock::now();
-                // GPU Hardware Skinning: CPU computes only compact bone palettes (<0.15ms), GPU skins in VS!
+                // GPU Hardware Skinning (species 0 = Wolf): CPU computes only compact bone palettes!
                 wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, paused_ ? 0.0 : wildlifeDt,
                                                       skinnedInstances_, skinnedBones_);
-                renderer_->setSkinnedInstances(skinnedInstances_, skinnedBones_);
                 lastWildlifeMs_ = milliseconds(wStart);
             } else {
                 wildlifeStats_ = {};
-                renderer_->setSkinnedInstances({}, {});
             }
             if (birds_) {
                 const auto bStart = Clock::now();
-                birdStats_ = birds_->update(spawnSources, paused_ ? 0.0 : wildlifeDt, objects_);
+                // GPU Hardware Skinning (species 1 = 3-LOD feathered raptor): appends directly into shared skinned buffers!
+                const Vec camEye = freeView_ ? flight_.position() : camera().eye;
+                birdStats_ = birds_->updateGpu(spawnSources, camEye, paused_ ? 0.0 : wildlifeDt,
+                                               skinnedInstances_, skinnedBones_);
                 lastBirdsMs_ = milliseconds(bStart);
             } else {
                 birdStats_ = {};
             }
+            renderer_->setSkinnedInstances(skinnedInstances_, skinnedBones_);
         } else {
             wildlifeStats_ = {};
             birdStats_ = {};

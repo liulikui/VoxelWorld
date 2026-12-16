@@ -101,13 +101,13 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
         const float tufts=rockFaultNoise(relative,1);
         feather=1+(tufts-.5)*.38*(1-smoothstep(.19,4.4,footprint));
     }
-    const float3 meadow=lerp(float3(.082,.174,.041),float3(.213,.319,.067),
+    const float3 meadow=lerp(float3(.032,.072,.032),float3(.082,.140,.052),
                              saturate(.13+.33*province+.22*patch+.38*wind))*feather;
-    const float3 seeds=lerp(float3(.176,.255,.055),float3(.272,.298,.086),.39+.44*wind+.17*patch);
+    const float3 seeds=lerp(float3(.115,.162,.050),float3(.195,.215,.075),.39+.44*wind+.17*patch);
     const float3 meadowPlants=lerp(meadow,seeds,.67*fox);
     const float3 bloom=(warm<12?float3(.013,-.011,.033):float3(.037,.016,.004))*flowers;
-    const float3 growth=lerp(lerp(meadowPlants,float3(.29,.268,.127),.26*silver)+bloom,
-                             float3(.091,.181,.058)*(.73+.52*bench),trees);
+    const float3 growth=lerp(lerp(meadowPlants,float3(.32,.33,.31),.34*silver)+bloom,
+                             float3(.048,.105,.042)*(.73+.52*bench),trees);
     const float arid=1-smoothstep(.20,.46,wet);
     const float3 rubble=lerp(lerp(float3(.174,.162,.130),float3(.307,.280,.218),patch),
                              float3(.405,.274,.142)*(.89+.25*bench),arid*(1-mountain*.72));

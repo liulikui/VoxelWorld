@@ -51,6 +51,8 @@ cbuffer Camera : register(b0) {
     int3 meadowCommunityCell; uint meadowSeed;
     float4 meadowCommunityOrigin;
     float4 debugLighting; // Render debug view, enable sky lighting
+    float4 tsrDisplay; // display width/height, TSR enabled, history sharpness
+    float4 tsrParams; // anti-flicker, foliage stability, RCAS strength, render scale
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

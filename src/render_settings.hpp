@@ -11,7 +11,7 @@ namespace voxel {
 inline constexpr std::array<int, 3> shadowResolutions{1024, 2048, 4096};
 inline constexpr double referenceAtmosphereHeightKm = 100;
 inline constexpr std::array<int, 3> cloudStepCounts{32, 64, 96};
-inline constexpr std::array<int, 3> taaSampleCounts{8, 16, 32};
+inline constexpr std::array<int, 4> taaSampleCounts{8, 16, 32, 64};
 constexpr bool validShadowResolution(int resolution) {
     for (int supported : shadowResolutions) if (resolution == supported) return true;
     return false;
@@ -64,10 +64,12 @@ struct RenderSettings {
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1}, cloudStormStrength{};
     double cloudSeaStrength{};
     bool tallCloudsEnabled{true};
-    bool taaEnabled{true}, cloudTemporalEnabled{true};
+    bool taaEnabled{true}, tsrEnabled{true}, cloudTemporalEnabled{true};
     int taaSamples{16}, cloudSampling{1}; // Full / two-phase checkerboard / four-phase 2x2.
     double taaHistoryWeight{0.9}, taaJitter{1}, taaVarianceGamma{1.25}, taaDepthThreshold{0.01};
     double taaMotionResponse{0.2}, taaSharpen{0.15}, taaCutDistanceKm{200}, taaCutAngle{45};
+    double tsrScreenPercentage{100}, tsrHistorySharpness{0.85}, tsrAntiFlicker{0.70};
+    double tsrFoliageStability{0.85}, tsrRcasStrength{0.45}, tsrMipBias{1.0};
     double cloudHistoryWeight{0.92}, cloudDepthThreshold{0.2}, cloudRayJitter{0.85};
     double exposureEV{};
     ToneMapping toneMapping{ToneMapping::Aces};
@@ -150,6 +152,14 @@ inline constexpr std::array taaParameters{
     RenderParameter{L"--taa-cut-distance-km", L"Camera cut distance (km)", &RenderSettings::taaCutDistanceKm, 1, 2000},
     RenderParameter{L"--taa-cut-angle", L"Camera cut angle (deg)", &RenderSettings::taaCutAngle, 10, 120}
 };
+inline constexpr std::array tsrParameters{
+    RenderParameter{L"--tsr-screen-percentage", L"Screen percentage (%)", &RenderSettings::tsrScreenPercentage, 50, 100},
+    RenderParameter{L"--tsr-history-sharpness", L"History sharpness", &RenderSettings::tsrHistorySharpness, 0, 1},
+    RenderParameter{L"--tsr-anti-flicker", L"Anti-flicker strength", &RenderSettings::tsrAntiFlicker, 0, 1},
+    RenderParameter{L"--tsr-foliage-stability", L"Foliage stability", &RenderSettings::tsrFoliageStability, 0, 1},
+    RenderParameter{L"--tsr-rcas", L"RCAS sharpening", &RenderSettings::tsrRcasStrength, 0, 1},
+    RenderParameter{L"--tsr-mip-bias", L"Auto texture mip bias", &RenderSettings::tsrMipBias, 0, 1}
+};
 inline constexpr std::array cloudTemporalParameters{
     RenderParameter{L"--cloud-history", L"History weight", &RenderSettings::cloudHistoryWeight, 0, 0.98},
     RenderParameter{L"--cloud-depth-threshold", L"Depth rejection ratio", &RenderSettings::cloudDepthThreshold, 0.01, 0.75},
@@ -164,15 +174,16 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
         a.atmosphereEnabled != b.atmosphereEnabled || a.skyLightEnabled != b.skyLightEnabled ||
         a.renderDebug != b.renderDebug || a.cloudsEnabled != b.cloudsEnabled || a.tallCloudsEnabled != b.tallCloudsEnabled ||
-        a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.taaSamples != b.taaSamples ||
-        a.cloudTemporalEnabled != b.cloudTemporalEnabled || a.cloudSampling != b.cloudSampling) return false;
+        a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.tsrEnabled != b.tsrEnabled ||
+        a.taaSamples != b.taaSamples || a.cloudTemporalEnabled != b.cloudTemporalEnabled ||
+        a.cloudSampling != b.cloudSampling) return false;
     const auto equal = [&](const auto& parameters) {
         for (const auto& parameter : parameters) if (a.*parameter.value != b.*parameter.value) return false;
         return true;
     };
     // Histories store unexposed linear HDR; exposure and tone mapping are post effects.
     return equal(terrainMaterialParameters) && equal(surfaceParameters) && equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
-           equal(taaParameters) && equal(cloudTemporalParameters);
+           equal(taaParameters) && equal(tsrParameters) && equal(cloudTemporalParameters);
 }
 
 inline std::optional<double> readRenderParameter(const std::wstring& text, const RenderParameter& parameter) {

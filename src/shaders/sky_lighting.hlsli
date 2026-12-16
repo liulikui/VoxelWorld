@@ -15,7 +15,7 @@ float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float 
     const float Vis=0.5/max(gv+gl,1e-5);
     const float F=f0Val+(1.0-f0Val)*pow(1.0-VdotH,5.0);
     const float spec=D*Vis*F;
-    const float diffNdotL=thinGrass ? lerp(NdotL,saturate((rawNdotL+.47)/1.47),.78) : NdotL;
+    const float diffNdotL=thinGrass ? lerp(NdotL,saturate((rawNdotL+.24)/1.24),.48) : NdotL;
     const float sunIrradiance=5.65;
     float3 direct=((1.0-F)/3.14159265)*albedo*(diffNdotL*sunIrradiance)+spec*(NdotL*sunIrradiance);
     if (sss>0.0) {
@@ -107,6 +107,67 @@ float3 wildlifeFurSheen(float3 N,float3 V,float3 L,float3 albedo,float shadow) {
     const float backLight=pow(saturate(dot(V,-L)),2.2)*.55+.25;
     const float3 sheenTint=lerp(albedo,float3(.88,.84,.76),.45);
     return sheenTint*rim*(.30*wrapL+.42*backLight)*(.35+.65*shadow);
+}
+
+// Layered avian plumage micro-texture: directional barbule striations, overlapping feather scallops,
+// fine rachis normal relief, and satin-matte roughness variation (material code 249).
+float3 birdPlumageMaterial(float3 relative,float distance,float3 baseColor,inout float3 normal,out float roughness) {
+    const float fade=1.0-smoothstep(6.0,45.0,distance);
+    const float3 wp=planetEyeLo.xyz+relative;
+    const float3 n=normalize(normal);
+    const float3 t1=normalize(cross(abs(n.z)<0.9?float3(0,0,1):float3(1,0,0),n));
+    const float3 t2=cross(n,t1);
+    const float u=dot(wp,t1);
+    const float v=dot(wp,t2);
+    // Overlapping feather shingle cells + high-frequency parallel feather barbs.
+    const float3 qScallop=float3(u*28.0,v*16.0,dot(wp,n)*24.0);
+    const float scallop=furNoise3(qScallop);
+    const float barb=sin((u*185.0+v*52.0)+scallop*4.2)*0.5+0.5;
+    const float micro=furNoise3(qScallop*float3(3.1,2.4,3.1)+float3(11.3,7.7,19.1));
+    const float vane=scallop*.46+barb*.34+micro*.20;
+    const float eps=.22;
+    const float gx=(furNoise3(qScallop+float3(eps,0,0))-scallop)/eps;
+    const float gy=(furNoise3(qScallop+float3(0,eps,0))-scallop)/eps;
+    const float3 tangGrad=t1*(gx*.55+(barb-.5)*1.2)+t2*(gy*.85);
+    normal=normalize(n-tangGrad*(.28*fade));
+    const float edgeTip=smoothstep(.64,.96,scallop);
+    const float shade=lerp(1.0,.76+.46*vane,fade);
+    const float3 lacing=lerp(float3(.92,.90,.87),float3(1.18,1.10,.98),edgeTip);
+    roughness=lerp(.64,.44,smoothstep(.35,.85,vane)*fade);
+    return saturate(baseColor*shade*lerp(float3(1,1,1),lacing,fade*.65));
+}
+
+// Satin bronze/slate-blue iridescent feather sheen + sunlit wing-edge translucency scatter.
+float3 birdPlumageSheen(float3 N,float3 V,float3 L,float3 albedo,float shadow) {
+    const float NdotV=saturate(dot(N,V));
+    const float rim=pow(1.0-NdotV,3.2);
+    const float3 H=normalize(L+V);
+    const float spec=pow(saturate(dot(N,H)),28.0);
+    const float backLight=pow(saturate(dot(V,-L)),3.0)*.48;
+    const float3 irid=lerp(float3(.32,.36,.44),float3(.48,.38,.26),NdotV);
+    const float3 gloss=(albedo*.65+irid*.35)*spec*.28*shadow;
+    const float3 edgeScatter=lerp(albedo,float3(.85,.72,.52),.5)*rim*(.22+.55*backLight)*(.35+.65*shadow);
+    return gloss+edgeScatter;
+}
+
+// Atmospheric grass-wave cuticle sheen, sunlit backlit translucency, and velvety silvergrass plume rim glow.
+float3 grassMeadowSheen(float3 N,float3 V,float3 L,float3 albedo,float shadow) {
+    const float NdotV=saturate(dot(N,V));
+    const float rim=pow(1.0-NdotV,2.6);
+    const float3 H=normalize(L+V);
+    const float crestSpec=pow(saturate(dot(N,H)),18.0);
+    const float backSun=pow(saturate(dot(V,-L)),2.4);
+    const float luma=dot(albedo,float3(.299,.587,.114));
+    const float crestMask=smoothstep(.035,.13,luma);
+    const float plumeMask=smoothstep(.24,.52,luma);
+    const float sunMask=.14+.86*shadow;
+    // Crisp silvery-jade specular on sunlit wave crests; velvety luminous pearl halo on plumes;
+    // shadowed lower canopy roots stay deep pine-emerald without grey rim lift.
+    const float3 crestTint=lerp(float3(.56,.68,.58),float3(.98,.98,.95),plumeMask);
+    const float3 gloss=crestTint*crestSpec*(.34*crestMask+.26*plumeMask)*shadow;
+    const float3 rimGlow=crestTint*rim*(.10*crestMask*shadow+(.44+.65*backSun)*plumeMask*sunMask);
+    const float3 backGlow=lerp(albedo*float3(1.15,1.40,.95),float3(.98,.97,.92),plumeMask)*(backSun*(.42*crestMask+.58*plumeMask)*sunMask);
+    return gloss+rimGlow+backGlow;
 }
 
 float3 terrainAlbedo(int lod, float2 profile, float detail) {

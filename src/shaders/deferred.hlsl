@@ -27,6 +27,7 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
     result.color=source;result.normal=normalData;
     uint code=(uint)round(source.a*255);
     if(code==250){float3 fn=normalize(normalData.xyz);float fr=.82;result.color=float4(wildlifeFurMaterial(relative,length(relative),source.rgb,fn,fr),source.a);result.normal=float4(fn,fr);return result;}
+    if(code==249){float3 fn=normalize(normalData.xyz);float fr=.58;result.color=float4(birdPlumageMaterial(relative,length(relative),source.rgb,fn,fr),source.a);result.normal=float4(fn,fr);return result;}
     if(code>=252 || normalData.w<=0)return result;
     float distance=length(relative),metersPerPixel=distance/max(1,0.5*renderParams.y*projection.y);
     float detail=1-smoothstep(32,256,metersPerPixel);
@@ -157,7 +158,7 @@ float4 deferredPS(Sky input) : SV_Target {
     float3 shadowNormal = normal;
     float roughness = normalData.w;
     float3 albedo = material.rgb;
-    const bool terrain=code<252 && code!=250;
+    const bool terrain=code<252 && code!=250 && code!=249;
     [branch] if (terrain) {
         float metersPerPixel = distance / max(1, 0.5 * renderParams.y * projection.y);
         float detail = 1 - smoothstep(32, 256, metersPerPixel);
@@ -182,7 +183,7 @@ float4 deferredPS(Sky input) : SV_Target {
     albedo=resolved.rgb;
     const bool grass=code==252 && gMotion.Load(int3(pixel,0)).w>256.5;
     float shadow = visibility(relative, shadowNormal, viewDepth);
-    if (terrainParams.x > 2.5) {
+    if (terrainParams.x > 2.5 && code!=249) {
         shadow=min(shadow,ecologyDistanceVisibility(relative,distance));
         float canopy=0;
         if (terrain && sunlight.w<.5) canopy=resolved.a;
@@ -190,15 +191,17 @@ float4 deferredPS(Sky input) : SV_Target {
         shadow=min(shadow,ecologyGroundVisibility(relative,viewDepth,distance,canopy));
     }
     if (terrain) shadow *= cloudGroundShadow(planetEyeHi.xyz + (planetEyeLo.xyz + relative));
-    const float ambient=grass?.179:.12;
-    const float sss=grass?.26:code==252?.32:0;
+    const float ambient=grass?.068:.12;
+    const float sss=grass?.46:code==252?.32:code==249?.18:0;
     const bool glacialIce=terrainParams.x>2.5 && terrain && roughness<.61 && (albedo.b-albedo.r)>.024;
     const float f0=code==252?.032:glacialIce?.020:(terrainParams.x>1.5 && terrainParams.x<2.5)?.055:.04;
     float3 eyeDirection = -viewDirection;
     float3 radiance=albedo*ambient+pbrDirect(normal,eyeDirection,sunlight.xyz,albedo,roughness,f0,sss,grass)*shadow;
     if(code==250) radiance+=wildlifeFurSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
+    if(code==249) radiance+=birdPlumageSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
+    if(grass) radiance+=grassMeadowSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
     [branch] if (debugLighting.y>.5 && cameraRight.w>.5)
-        radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness,f0);
+        radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness,f0)*(grass?lerp(.35,.72,shadow):1);
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
         const float ice=(1-smoothstep(.39,.61,roughness))*smoothstep(.024,.085,albedo.b-albedo.r);
         const float grazing=1-saturate(dot(normal,eyeDirection));
@@ -231,37 +234,31 @@ float4 modelStudioPS(Sky input) : SV_Target {
     return float4(albedo*.34+pbrDirect(n,eye,sunlight.xyz,albedo,normal.w,foliage?.032:.04,foliage?.24:0,false)*.72,1);
 }
 
-// ACES filmic fit (Narkowicz), then linear -> sRGB. Applied exactly once.
-float toSrgb(float x) { return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055; }
-float3 acesToneMap(float3 radiance, float exposure) {
-    float3 x = max(radiance, 0) * exposure;
-    float3 mapped = saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
-    return float3(toSrgb(mapped.x), toSrgb(mapped.y), toSrgb(mapped.z));
-}
 float4 toneMapPS(Sky input) : SV_Target {
     int2 pixel = int2(input.clip.xy);
-    [branch] if (ecologySelection.x != 0 && triangleIds.Load(int3(pixel, 0)) == ecologySelection.x) {
+    int2 dispDims = max(int2(1, 1), int2(tsrDisplay.xy));
+    int2 renPixel = clamp(int2((float2(pixel) + 0.5) * renderParams.xy / float2(dispDims)), int2(0,0), int2(renderParams.xy) - 1);
+    [branch] if (ecologySelection.x != 0 && triangleIds.Load(int3(renPixel, 0)) == ecologySelection.x) {
         const int2 last = int2(renderParams.xy) - 1;
         const int2 edgeOffsets[4] = {int2(-2,0), int2(2,0), int2(0,-2), int2(0,2)};
         [unroll] for (int edge = 0; edge < 4; ++edge) {
-            const int2 p = clamp(pixel + edgeOffsets[edge], int2(0,0), last);
+            const int2 p = clamp(renPixel + edgeOffsets[edge], int2(0,0), last);
             if (triangleIds.Load(int3(p, 0)) != ecologySelection.x) return float4(1, .67, .2, 1);
         }
     }
     float3 radiance = taaResolved.Load(int3(pixel, 0)).rgb;
-    [branch] if (taaParams.x > 0.5 && taaFilter.z > 0) {
+    [branch] if (taaParams.x > 0.5 && tsrDisplay.z > 0.5 && tsrParams.z > 0) {
+        radiance = tsrRcas(taaResolved, pixel, dispDims, tsrParams.z);
+    } else if (taaParams.x > 0.5 && taaFilter.z > 0) {
         float3 mean = 0, lower = radiance, upper = radiance;
         const int2 offsets[4] = {int2(-1,0), int2(1,0), int2(0,-1), int2(0,1)};
         [unroll] for (int i = 0; i < 4; ++i) {
-            int2 p = clamp(pixel + offsets[i], int2(0,0), int2(renderParams.xy) - 1);
+            int2 p = clamp(pixel + offsets[i], int2(0,0), dispDims - 1);
             float3 c = taaResolved.Load(int3(p, 0)).rgb;
             mean += c * 0.25; lower = min(lower, c); upper = max(upper, c);
         }
-        const float sharpen=terrainParams.x>2.5 && gMotion.Load(int3(pixel,0)).w>255.5 ? .28*taaFilter.z : taaFilter.z;
+        const float sharpen=terrainParams.x>2.5 && gMotion.Load(int3(renPixel,0)).w>255.5 ? .28*taaFilter.z : taaFilter.z;
         radiance = clamp(radiance + (radiance - mean) * sharpen, lower, upper);
     }
-    if (renderParams.w < 0.5) return float4(acesToneMap(radiance, renderParams.z), 1);
-    float3 x = max(radiance, 0) * renderParams.z;
-    float3 mapped = renderParams.w < 1.5 ? x / (1 + x) : saturate(x);
-    return float4(toSrgb(mapped.x), toSrgb(mapped.y), toSrgb(mapped.z), 1);
+    return finalizeToneMap(radiance);
 }
