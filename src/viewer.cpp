@@ -4592,10 +4592,12 @@ private:
                      << weather.temperature << L" C | Elevation " << height << L" m | Moisture " << weather.moisture * 100
                      << L"% | Ecology " << (ec ? ec->activeTiles : 0) << L" tiles / "
                      << (ec ? ec->instances.size() : 0) << L" instances";
-            if (wildlifeStats_.activeWolves)
-                overview << L" | Wolves " << wildlifeStats_.activeWolves << L" (" << wildlifeStats_.activePacks
-                         << L" packs, anim " << wildlifeStats_.animation.updateMs << L" ms / "
+            if (wildlifeStats_.activeWolves) {
+                overview << L" | Wolves " << wildlifeStats_.activeWolves << L" (" << wildlifeStats_.activePacks << L" packs";
+                if (wildlifeStats_.dormantWolves) overview << L", " << wildlifeStats_.dormantWolves << L" idle-far";
+                overview << L", anim " << wildlifeStats_.animation.updateMs << L" ms / "
                          << wildlifeStats_.animation.workerThreads << L"T)";
+            }
         }
         footerPages_[FooterOverview] = overview.str();
 

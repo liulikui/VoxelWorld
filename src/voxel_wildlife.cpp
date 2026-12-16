@@ -1135,6 +1135,7 @@ WolfAsset makeWolfAsset() {
 
 WildlifeManager::WildlifeManager(const Planet& planet, std::uint64_t seed, int animationThreads)
     : planet_(planet),
+      baseSeed_(seed),
       rngState_(seed ^ 0x576f6c665061636bull),
       asset_(makeWolfAsset()),
       animation_(animationThreads) {}
@@ -1151,11 +1152,14 @@ double WildlifeManager::nextRand() { return randUnit(rngState_); }
 
 bool WildlifeManager::isGrasslandHabitat(Vec dir, double& outElevation) const {
     if (planet_.preset() != TerrainPreset::Ecology) return false;
-    const auto surface = planet_.sampleSurface(dir, 1.0, false);
+    const auto surface = planet_.sampleSurface(dir, 1.0, true);
     outElevation = surface.elevation;
-    if (surface.elevation < 18.0 || surface.elevation > 460.0) return false;
+    if (dot(surface.normal, dir) < 0.76) return false;
     const auto climate = planet_.climate(dir, surface.elevation);
-    return climate.biome() == Biome::Grassland;
+    const Biome biome = climate.biome();
+    if (biome != Biome::Grassland && biome != Biome::Forest) return false;
+    const auto bands = vegetationElevationBands(climate, surface.elevation);
+    return bands.grass > 0.35;
 }
 
 Vec WildlifeManager::randomGrasslandPoint(Vec origin, double minDist, double maxDist) {
@@ -1173,120 +1177,219 @@ Vec WildlifeManager::randomGrasslandPoint(Vec origin, double minDist, double max
 }
 
 void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
-    const std::size_t kMaxWolves = asset_.usingMann ? 8u : 16u;
-    constexpr std::size_t kMaxPacksPerInvoker = 2;
-    constexpr double kSpawnMinDist = 14.0;
-    constexpr double kSpawnMaxDist = 68.0;
-    constexpr double kPackSpacing = 48.0;
+    // Ecological cube-sphere grassland distribution (matching Invoker 1's sparse pack density
+    // across every grassland region on the planet, without a tiny global cap starving other areas).
+    constexpr double kHabitatTileSize = 110.0;
+    constexpr double kSpawnRadius = 96.0;
+    constexpr double kPackOccupancy = 0.42;
+    constexpr double kPackSpacing = 52.0;
+    constexpr std::size_t kMaxTotalWolves = 64u;
 
-    if (wolves_.size() >= kMaxWolves) return;
+    if (invokers.empty() || wolves_.size() >= kMaxTotalWolves) return;
 
-    for (const Vec& inv : invokers) {
-        if (wolves_.size() >= kMaxWolves) break;
-        double invElev = 0.0;
-        if (!isGrasslandHabitat(unit(inv), invElev)) continue;
-
-        std::unordered_set<std::uint64_t> nearbyPacks;
-        for (const auto& w : wolves_) {
-            if (length(w.position - inv) < kSpawnMaxDist * 1.45) nearbyPacks.insert(w.packId);
+    struct TileHash {
+        std::size_t operator()(const HabitatTileKey& k) const {
+            std::uint64_t h = (std::uint64_t(std::uint32_t(k.u)) << 32) | std::uint32_t(k.v);
+            h ^= std::uint64_t(k.face) * 0xabc98388fb8fac03ull;
+            return std::size_t(splitmix64(h));
         }
-        if (nearbyPacks.size() >= kMaxPacksPerInvoker) continue;
+    };
+    auto tileEdge = [kHabitatTileSize](int index) {
+        return std::clamp(double(index) * kHabitatTileSize, -planetRadius, planetRadius);
+    };
+    auto tileIndexAt = [kHabitatTileSize](double coord) {
+        return int(std::floor(std::clamp(coord, -planetRadius, std::nextafter(planetRadius, 0.0)) / kHabitatTileSize));
+    };
+    auto cubeFaceDir = [](int face, double uCoord, double vCoord) {
+        Vec d{};
+        const int axis = face / 2;
+        d[axis] = (face & 1) ? -planetRadius : planetRadius;
+        d[(axis + 1) % 3] = uCoord;
+        d[(axis + 2) % 3] = vCoord;
+        return unit(d);
+    };
 
-        const Vec up = unit(inv);
-        Vec east, north;
-        tangentFrame(up, east, north);
+    std::unordered_set<HabitatTileKey, TileHash> occupiedTiles;
+    occupiedTiles.reserve(wolves_.size());
+    for (const auto& w : wolves_) occupiedTiles.insert(w.tileKey);
 
-        for (int tries = 0; tries < 18 && nearbyPacks.size() < kMaxPacksPerInvoker && wolves_.size() < kMaxWolves; ++tries) {
-            const double angle = nextRand() * kTau;
-            const double dist = kSpawnMinDist + (kSpawnMaxDist - kSpawnMinDist) * nextRand();
-            const Vec candDir = unit(inv + (east * std::cos(angle) + north * std::sin(angle)) * dist);
-            double elev = 0.0;
-            if (!isGrasslandHabitat(candDir, elev)) continue;
-            const Vec packCenter = planet_.surface(candDir);
+    struct CandidatePack {
+        HabitatTileKey key{};
+        Vec packDir{};
+        std::uint64_t seed{};
+        double approxDist{};
+    };
+    std::unordered_map<HabitatTileKey, CandidatePack, TileHash> candidates;
 
-            bool tooCloseToOtherPack = false;
-            for (const auto& w : wolves_) {
-                if (length(w.position - packCenter) < kPackSpacing) {
-                    tooCloseToOtherPack = true;
-                    break;
+    const double maxSourceRadius = planetRadius + planet_.elevationRange().upper + kSpawnRadius + 120.0;
+    const double seamMargin = (kSpawnRadius + 2.0 * kHabitatTileSize) * 2.0 / planetRadius;
+    const double uvExtent = 2.0 * (kSpawnRadius + kHabitatTileSize);
+
+    for (const Vec& src : invokers) {
+        if (length(src) > maxSourceRadius) continue;
+        const Vec dir = unit(src);
+        const Vec absDir{std::abs(dir.x), std::abs(dir.y), std::abs(dir.z)};
+        const double major = std::max({absDir.x, absDir.y, absDir.z});
+        for (int axis = 0; axis < 3; ++axis) {
+            const double proj = absDir[axis];
+            if (proj < 1e-6 || major - proj > seamMargin) continue;
+            const int face = axis * 2 + (dir[axis] < 0.0 ? 1 : 0);
+            const double u = dir[(axis + 1) % 3] * planetRadius / proj;
+            const double v = dir[(axis + 2) % 3] * planetRadius / proj;
+            const int uMin = tileIndexAt(u - uvExtent), uMax = tileIndexAt(u + uvExtent);
+            const int vMin = tileIndexAt(v - uvExtent), vMax = tileIndexAt(v + uvExtent);
+            for (int ty = vMin; ty <= vMax; ++ty) {
+                for (int tx = uMin; tx <= uMax; ++tx) {
+                    const HabitatTileKey key{face, tx, ty};
+                    if (occupiedTiles.find(key) != occupiedTiles.end()) continue;
+
+                    std::uint64_t h = baseSeed_ ^ 0x576f6c6654696c65ull ^
+                                      ((std::uint64_t(std::uint32_t(tx)) << 32) | std::uint32_t(ty)) ^
+                                      (std::uint64_t(face) * 0xabc98388fb8fac03ull);
+                    splitmix64(h);
+                    // Sparse ecological scattering across grassland tiles (~58% occupied).
+                    if (randUnit(h) >= kPackOccupancy) continue;
+
+                    const double u0 = tileEdge(tx), u1 = tileEdge(tx + 1);
+                    const double v0 = tileEdge(ty), v1 = tileEdge(ty + 1);
+                    const double uPos = u0 + (u1 - u0) * (0.15 + 0.70 * randUnit(h));
+                    const double vPos = v0 + (v1 - v0) * (0.15 + 0.70 * randUnit(h));
+                    const Vec packDir = cubeFaceDir(face, uPos, vPos);
+                    const double approxDist = length(packDir - dir) * planetRadius;
+                    if (approxDist > kSpawnRadius + 45.0) continue;
+
+                    auto it = candidates.find(key);
+                    if (it == candidates.end()) {
+                        candidates.emplace(key, CandidatePack{key, packDir, h, approxDist});
+                    } else if (approxDist < it->second.approxDist) {
+                        it->second.approxDist = approxDist;
+                    }
                 }
             }
-            if (tooCloseToOtherPack) continue;
-
-            const std::uint64_t packId = nextPackId_++;
-            const int packSize = std::min<int>(3 + int(nextRand() * 3.0), int(kMaxWolves - wolves_.size()));
-            const Vec packUp = unit(packCenter);
-            Vec pEast, pNorth;
-            tangentFrame(packUp, pEast, pNorth);
-            const Vec initialWaypoint = randomGrasslandPoint(packCenter, 18.0, 52.0);
-
-            for (int m = 0; m < packSize; ++m) {
-                const double a = (kTau * double(m)) / std::max(1, packSize) + nextRand() * 0.6;
-                const double r = (m == 0) ? 0.0 : (2.8 + nextRand() * 4.5);
-                const Vec spawnDir = unit(packCenter + (pEast * std::cos(a) + pNorth * std::sin(a)) * r);
-                const Vec spawnPos = planet_.surface(spawnDir);
-                const Vec sUp = unit(spawnPos);
-                Vec sEast, sNorth;
-                tangentFrame(sUp, sEast, sNorth);
-                const double heading = nextRand() * kTau;
-
-                WolfAgent agent;
-                agent.id = nextWolfId_++;
-                agent.packId = packId;
-                agent.isAlpha = (m == 0);
-                agent.position = spawnPos;
-                agent.up = sUp;
-                agent.forward = unit(sEast * std::cos(heading) + sNorth * std::sin(heading));
-                agent.waypoint = initialWaypoint;
-                const double baseScale = asset_.usingMann ? 1.50 : 1.0;
-                agent.scale = baseScale * (agent.isAlpha ? (1.05 + nextRand() * 0.07) : (0.92 + nextRand() * 0.12));
-                if (asset_.usingMann) agent.mann.initialize(asset_.mann, &asset_.mannBinding);
-                agent.stateTimer = 2.0 + nextRand() * 6.0;
-                agent.howlCooldown = 12.0 + nextRand() * 25.0;
-                agent.behavior = agent.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
-                wolves_.push_back(agent);
-
-                AnimatedInstance inst;
-                inst.id = agent.id;
-                inst.motionId = (1ull << 62) | agent.id;
-                inst.skeleton = &asset_.skeleton;
-                inst.mesh = &asset_.meshLods[0];
-                inst.motionMatcher.enabled = true;
-                inst.motionMatcher.database = &asset_.motionDb;
-                inst.motionMatcher.searchInterval = 0.09;
-                inst.motionMatcher.searchCooldown = nextRand() * 0.09;
-                inst.inertializer.halfLife = 0.14;
-                inst.locomotion.syncPhase = nextRand();
-
-                auto findJointFuzzy = [&](const std::vector<const char*>& keys) -> int {
-                    for (const char* kw : keys) {
-                        for (std::size_t ji = 0; ji < asset_.skeleton.jointCount(); ++ji) {
-                            std::string n = asset_.skeleton.joint(ji).name;
-                            for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
-                            if (n.find(kw) != std::string::npos) return int(ji);
-                        }
-                    }
-                    return -1;
-                };
-                inst.procedural.pelvisJoint    = findJointFuzzy({"pelvis", "hips", "root"});
-                inst.procedural.lumbarJoint    = findJointFuzzy({"lumbar"});
-                inst.procedural.spineJoint     = findJointFuzzy({"spine"});
-                inst.procedural.midSpineJoint  = findJointFuzzy({"midspine", "spine1", "spine.001"});
-                inst.procedural.chestJoint     = findJointFuzzy({"chest", "spine2", "spine.002"});
-                inst.procedural.neckJoint      = findJointFuzzy({"neckbase", "neck"});
-                inst.procedural.neckUpperJoint = findJointFuzzy({"neckupper", "neck1", "neck.001"});
-                inst.procedural.headJoint      = findJointFuzzy({"head"});
-                inst.procedural.earLJoint      = findJointFuzzy({"earl", "ear.l", "ear_l"});
-                inst.procedural.earRJoint      = findJointFuzzy({"earr", "ear.r", "ear_r"});
-                inst.procedural.tailBaseJoint  = findJointFuzzy({"tail1", "tail", "tail.001"});
-                inst.procedural.tailMidJoint   = findJointFuzzy({"tail2", "tail.002"});
-                inst.procedural.tailMid2Joint  = findJointFuzzy({"tail3", "tail.003"});
-                inst.procedural.tailTipJoint   = findJointFuzzy({"tail4", "tail.004"});
-                inst.procedural.tailTip2Joint  = findJointFuzzy({"tail5", "tail.005"});
-                instances_.push_back(std::move(inst));
-            }
-            nearbyPacks.insert(packId);
         }
+    }
+
+    if (candidates.empty()) return;
+    std::vector<CandidatePack> ordered;
+    ordered.reserve(candidates.size());
+    for (const auto& [k, cand] : candidates) ordered.push_back(cand);
+    std::sort(ordered.begin(), ordered.end(), [](const CandidatePack& a, const CandidatePack& b) {
+        return a.approxDist < b.approxDist;
+    });
+
+    auto findJointFuzzy = [&](const std::vector<const char*>& keys) -> int {
+        for (const char* kw : keys) {
+            for (std::size_t ji = 0; ji < asset_.skeleton.jointCount(); ++ji) {
+                std::string n = asset_.skeleton.joint(ji).name;
+                for (char& c : n) c = char(std::tolower(static_cast<unsigned char>(c)));
+                if (n.find(kw) != std::string::npos) return int(ji);
+            }
+        }
+        return -1;
+    };
+    const int jPelvis   = findJointFuzzy({"pelvis", "hips", "root"});
+    const int jLumbar   = findJointFuzzy({"lumbar"});
+    const int jSpine    = findJointFuzzy({"spine"});
+    const int jMidSpine = findJointFuzzy({"midspine", "spine1", "spine.001"});
+    const int jChest    = findJointFuzzy({"chest", "spine2", "spine.002"});
+    const int jNeck     = findJointFuzzy({"neckbase", "neck"});
+    const int jNeckUp   = findJointFuzzy({"neckupper", "neck1", "neck.001"});
+    const int jHead     = findJointFuzzy({"head"});
+    const int jEarL     = findJointFuzzy({"earl", "ear.l", "ear_l"});
+    const int jEarR     = findJointFuzzy({"earr", "ear.r", "ear_r"});
+    const int jTail1    = findJointFuzzy({"tail1", "tail", "tail.001"});
+    const int jTail2    = findJointFuzzy({"tail2", "tail.002"});
+    const int jTail3    = findJointFuzzy({"tail3", "tail.003"});
+    const int jTail4    = findJointFuzzy({"tail4", "tail.004"});
+    const int jTail5    = findJointFuzzy({"tail5", "tail.005"});
+
+    for (auto& cand : ordered) {
+        if (wolves_.size() >= kMaxTotalWolves) break;
+        double elev = 0.0;
+        if (!isGrasslandHabitat(cand.packDir, elev)) continue;
+        const Vec packCenter = planet_.surface(cand.packDir);
+
+        double minSrcDist = 1e30;
+        for (const Vec& src : invokers) minSrcDist = std::min(minSrcDist, length(packCenter - src));
+        if (minSrcDist > kSpawnRadius) continue;
+
+        bool tooCloseToOtherPack = false;
+        for (const auto& w : wolves_) {
+            if (length(w.homePos - packCenter) < kPackSpacing || length(w.position - packCenter) < kPackSpacing * 0.75) {
+                tooCloseToOtherPack = true;
+                break;
+            }
+        }
+        if (tooCloseToOtherPack) continue;
+
+        std::uint64_t tileRng = cand.seed;
+        const std::uint64_t packId = nextPackId_++;
+        const int packSize = std::min<int>(2 + int(randUnit(tileRng) * 3.0), int(kMaxTotalWolves - wolves_.size()));
+        const Vec packUp = unit(packCenter);
+        Vec pEast, pNorth;
+        tangentFrame(packUp, pEast, pNorth);
+        const Vec initialWaypoint = randomGrasslandPoint(packCenter, 14.0, 44.0);
+
+        for (int m = 0; m < packSize; ++m) {
+            const double a = (kTau * double(m)) / std::max(1, packSize) + randUnit(tileRng) * 0.6;
+            const double r = (m == 0) ? 0.0 : (2.8 + randUnit(tileRng) * 4.5);
+            Vec spawnDir = unit(packCenter + (pEast * std::cos(a) + pNorth * std::sin(a)) * r);
+            double memberElev = 0.0;
+            if (!isGrasslandHabitat(spawnDir, memberElev)) spawnDir = cand.packDir;
+            const Vec spawnPos = planet_.surface(spawnDir);
+            const Vec sUp = unit(spawnPos);
+            Vec sEast, sNorth;
+            tangentFrame(sUp, sEast, sNorth);
+            const double heading = randUnit(tileRng) * kTau;
+
+            WolfAgent agent;
+            agent.id = nextWolfId_++;
+            agent.packId = packId;
+            agent.tileKey = cand.key;
+            agent.isAlpha = (m == 0);
+            agent.dormant = false;
+            agent.position = spawnPos;
+            agent.homePos = packCenter;
+            agent.up = sUp;
+            agent.forward = unit(sEast * std::cos(heading) + sNorth * std::sin(heading));
+            agent.waypoint = initialWaypoint;
+            const double baseScale = asset_.usingMann ? 1.50 : 1.0;
+            agent.scale = baseScale * (agent.isAlpha ? (1.05 + randUnit(tileRng) * 0.07) : (0.92 + randUnit(tileRng) * 0.12));
+            if (asset_.usingMann) agent.mann.initialize(asset_.mann, &asset_.mannBinding);
+            agent.stateTimer = 2.0 + randUnit(tileRng) * 6.0;
+            agent.howlCooldown = 12.0 + randUnit(tileRng) * 25.0;
+            agent.behavior = agent.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
+            wolves_.push_back(agent);
+
+            AnimatedInstance inst;
+            inst.id = agent.id;
+            inst.motionId = (1ull << 62) | agent.id;
+            inst.skeleton = &asset_.skeleton;
+            inst.mesh = &asset_.meshLods[0];
+            inst.motionMatcher.enabled = true;
+            inst.motionMatcher.database = &asset_.motionDb;
+            inst.motionMatcher.searchInterval = 0.09;
+            inst.motionMatcher.searchCooldown = randUnit(tileRng) * 0.09;
+            inst.inertializer.halfLife = 0.14;
+            inst.locomotion.syncPhase = randUnit(tileRng);
+            inst.procedural.pelvisJoint    = jPelvis;
+            inst.procedural.lumbarJoint    = jLumbar;
+            inst.procedural.spineJoint     = jSpine;
+            inst.procedural.midSpineJoint  = jMidSpine;
+            inst.procedural.chestJoint     = jChest;
+            inst.procedural.neckJoint      = jNeck;
+            inst.procedural.neckUpperJoint = jNeckUp;
+            inst.procedural.headJoint      = jHead;
+            inst.procedural.earLJoint      = jEarL;
+            inst.procedural.earRJoint      = jEarR;
+            inst.procedural.tailBaseJoint  = jTail1;
+            inst.procedural.tailMidJoint   = jTail2;
+            inst.procedural.tailMid2Joint  = jTail3;
+            inst.procedural.tailTipJoint   = jTail4;
+            inst.procedural.tailTip2Joint  = jTail5;
+            instances_.push_back(std::move(inst));
+        }
+        occupiedTiles.insert(cand.key);
     }
 }
 
@@ -1315,6 +1418,8 @@ void WildlifeManager::despawnFar(const std::vector<Vec>& invokers) {
 
 void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSources,
                                    const std::vector<Vec>& threatSources) {
+    constexpr double kSleepDist = 120.0;
+    constexpr double kWakeDist = 110.0;
     constexpr double kAlertDist = 24.0;
     constexpr double kFleeDist = 9.5;
     constexpr double kSafeDist = 36.0;
@@ -1325,14 +1430,44 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
     for (std::size_t i = 0; i < wolves_.size(); ++i) {
         auto& w = wolves_[i];
         auto& inst = instances_[i];
-        w.stateTimer -= dt;
-        w.howlCooldown = std::max(0.0, w.howlCooldown - dt);
 
-        // Closest observer (including free camera) drives mesh LOD selection.
+        // Closest observer/Invoker drives LOD and active vs dormant hibernation range.
         double closestViewDist = 1e30;
         for (const Vec& src : spawnSources) {
             closestViewDist = std::min(closestViewDist, length(src - w.position));
         }
+
+        // Progressive LOD selection (LOD0 < 18m, LOD1 18..48m, LOD2 > 48m)
+        w.lod = closestViewDist < 18.0 ? 0 : (closestViewDist < 48.0 ? 1 : 2);
+        inst.mesh = &asset_.meshLods[std::size_t(w.lod)];
+
+        // Hibernate beyond kSleepDist from all active Invokers/camera (hysteresis wake at kWakeDist):
+        // automatically stops acting/moving until an Invoker returns, or despawns beyond kDespawnDist.
+        if (w.dormant) {
+            if (closestViewDist < kWakeDist) w.dormant = false;
+        } else if (closestViewDist > kSleepDist) {
+            w.dormant = true;
+        }
+        if (w.dormant) {
+            w.speed = 0.0;
+            w.prevSpeed = 0.0;
+            w.yawRate = 0.0;
+            w.desiredSpeed = 0.0;
+            w.desiredTurnCmd = 0.0;
+            w.desiredStyles = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            w.up = unit(w.position);
+            w.forward = unit(w.forward - w.up * dot(w.forward, w.up), w.forward);
+            inst.worldOrigin = w.position;
+            inst.worldUp = w.up;
+            inst.worldForward = w.forward;
+            inst.worldRight = unit(cross(w.forward, w.up));
+            inst.worldScale = w.scale;
+            inst.motionMatcher.playRate = 0.0;
+            continue;
+        }
+
+        w.stateTimer -= dt;
+        w.howlCooldown = std::max(0.0, w.howlCooldown - dt);
 
         // Closest THREAT (real Invokers only, NEVER free camera!) drives Alert/Flee/LookAt.
         double closestInvDist = 1e30;
@@ -1344,10 +1479,6 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
                 closestInv = inv;
             }
         }
-
-        // Progressive LOD selection (LOD0 < 18m, LOD1 18..48m, LOD2 > 48m)
-        w.lod = closestViewDist < 18.0 ? 0 : (closestViewDist < 48.0 ? 1 : 2);
-        inst.mesh = &asset_.meshLods[std::size_t(w.lod)];
 
         const WolfAgent* alpha = nullptr;
         for (const auto& other : wolves_) {
@@ -1384,11 +1515,11 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
                     w.stateTimer = 2.5 + nextRand() * 4.5;
                 } else if (r < 0.78) {
                     w.behavior = WolfBehavior::Patrol;
-                    w.waypoint = randomGrasslandPoint(w.position, 18.0, 56.0);
+                    w.waypoint = randomGrasslandPoint(w.homePos, 14.0, 44.0);
                     w.stateTimer = 8.0 + nextRand() * 10.0;
                 } else {
                     w.behavior = WolfBehavior::Trot;
-                    w.waypoint = randomGrasslandPoint(w.position, 28.0, 74.0);
+                    w.waypoint = randomGrasslandPoint(w.homePos, 20.0, 56.0);
                     w.stateTimer = 6.0 + nextRand() * 7.0;
                 }
             } else {
@@ -1669,7 +1800,7 @@ WildlifeStats WildlifeManager::update(const std::vector<Vec>& spawnSources, cons
     if (spawnCheckTimer_ <= 0.0) {
         despawnFar(spawnSources);
         spawnPacksNear(spawnSources);
-        spawnCheckTimer_ = 0.75;
+        spawnCheckTimer_ = 0.50;
     }
 
     if (wolves_.empty()) return stats;
@@ -1680,6 +1811,7 @@ WildlifeStats WildlifeManager::update(const std::vector<Vec>& spawnSources, cons
     std::unordered_set<std::uint64_t> packs;
     for (const auto& w : wolves_) {
         packs.insert(w.packId);
+        if (w.dormant) ++stats.dormantWolves;
         if (w.lod >= 0 && w.lod < 3) ++stats.lodCounts[std::size_t(w.lod)];
     }
     stats.activePacks = packs.size();
@@ -1722,22 +1854,34 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
     if (spawnCheckTimer_ <= 0.0) {
         despawnFar(spawnSources);
         spawnPacksNear(spawnSources);
-        spawnCheckTimer_ = 0.75;
+        spawnCheckTimer_ = 0.50;
     }
 
     if (wolves_.empty()) return stats;
     stepBehavior(clampedDt, spawnSources, threatSources);
 
+    const std::size_t jCount = asset_.skeleton.jointCount();
     if (asset_.usingMann) {
         // Run SIGGRAPH 2018 Mode-Adaptive Neural Network (8-expert MLP) in a bounded TBB arena
-        // so it runs fast in parallel without starving the Win32 UI thread or voxel chunk builders.
+        // ONLY for awake (non-dormant) wolves so distant hibernating wolves cost zero CPU!
         const auto t0 = std::chrono::steady_clock::now();
+        std::size_t awakeCount = 0;
+        for (const auto& w : wolves_) if (!w.dormant) ++awakeCount;
+
         tbb::task_arena arena(4);
         arena.execute([&] {
             tbb::parallel_for(tbb::blocked_range<std::size_t>(0, wolves_.size(), 1), [&](const auto& range) {
                 for (std::size_t i = range.begin(); i != range.end(); ++i) {
                     auto& w = wolves_[i];
                     auto& inst = instances_[i];
+                    if (w.dormant) {
+                        // Hold frozen pose with zero neural network cost; build once if never initialized.
+                        if (inst.palette.skinMatrices.size() != jCount) {
+                            w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                        0.0, 0.0, 0.0, inst.palette);
+                        }
+                        continue;
+                    }
                     w.mann.step(asset_.mann, clampedDt, w.desiredSpeed, w.desiredTurnCmd, w.desiredStyles,
                                 &asset_.mannBinding);
 
@@ -1773,8 +1917,8 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                 }
             });
         });
-        stats.animation.activeInstances = wolves_.size();
-        stats.animation.totalJoints = wolves_.size() * asset_.skeleton.jointCount();
+        stats.animation.activeInstances = awakeCount;
+        stats.animation.totalJoints = awakeCount * jCount;
         stats.animation.workerThreads = 4;
         stats.animation.updateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     } else {
@@ -1793,7 +1937,6 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         dst[0] = float(v.x); dst[1] = float(v.y); dst[2] = float(v.z); dst[3] = 0.0f;
     };
 
-    const std::size_t jCount = asset_.skeleton.jointCount();
     outInstances.reserve(wolves_.size());
     outBones.reserve(wolves_.size() * jCount * 2);
 
@@ -1802,6 +1945,7 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         auto& w = wolves_[i];
         const auto& inst = instances_[i];
         packs.insert(w.packId);
+        if (w.dormant) ++stats.dormantWolves;
         if (w.lod >= 0 && w.lod < 3) ++stats.lodCounts[std::size_t(w.lod)];
 
         const auto& skins = inst.palette.skinMatrices;
@@ -1814,7 +1958,7 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
             outBones.push_back(gm);
         }
 
-        const bool hasPrev = w.hasPrevFrame && w.prevBones.size() == jCount;
+        const bool hasPrev = !w.dormant && w.hasPrevFrame && w.prevBones.size() == jCount;
         const std::uint32_t prevOffset = hasPrev ? std::uint32_t(outBones.size()) : curOffset;
         if (hasPrev) {
             outBones.insert(outBones.end(), w.prevBones.begin(), w.prevBones.end());
@@ -1836,7 +1980,7 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         outInstances.push_back(gi);
 
         // Cache current frame for next frame's exact GPU TAA motion vectors.
-        if (dt > 0.0 || !w.hasPrevFrame) {
+        if ((dt > 0.0 && !w.dormant) || !w.hasPrevFrame) {
             w.hasPrevFrame = true;
             w.prevOrigin = inst.worldOrigin;
             w.prevRight = inst.worldRight;

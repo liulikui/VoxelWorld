@@ -44,6 +44,7 @@ WolfAsset makeWolfAsset();
 
 struct WildlifeStats {
     std::size_t activeWolves{};
+    std::size_t dormantWolves{};
     std::size_t activePacks{};
     std::array<std::size_t, 3> lodCounts{};
     AnimationStats animation;
@@ -82,11 +83,21 @@ private:
         double swingPhase{}; // [0, 1]
     };
 
+    struct HabitatTileKey {
+        int face{};
+        int u{};
+        int v{};
+        bool operator==(const HabitatTileKey& o) const { return face == o.face && u == o.u && v == o.v; }
+    };
+
     struct WolfAgent {
         std::uint64_t id{};
         std::uint64_t packId{};
+        HabitatTileKey tileKey{};
         bool isAlpha{};
+        bool dormant{};
         Vec position{};
+        Vec homePos{};
         Vec forward{0, 1, 0};
         Vec up{0, 0, 1};
         Vec waypoint{};
@@ -136,6 +147,7 @@ private:
     double nextRand();
 
     const Planet& planet_;
+    std::uint64_t baseSeed_{};
     std::uint64_t rngState_{};
     std::uint64_t nextWolfId_{1};
     std::uint64_t nextPackId_{1};

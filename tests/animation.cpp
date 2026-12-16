@@ -246,27 +246,132 @@ int main(int argc, char** argv) {
                 ly = std::sin(k * 0.07) * 1.2; lp = std::cos(k * 0.05) * 0.5; lw = 0.8;
             }, 1800);
 
-            // End-to-end WildlifeManager GPU update stress test with close-range Invoker chasing wolves
+            // End-to-end WildlifeManager GPU update stress test:
+            //   1) Ecological grassland spawning density around Invoker 1
+            //   2) Independent spawning in distant grassland patches (multi-region)
+            //   3) Automatic hibernation (stop acting/moving) beyond 120 m
+            //   4) Automatic despawn/destruction beyond 210 m
             {
                 const Planet ecologyPlanet(42, TerrainPreset::Ecology);
                 const Vec site = ecologyPlanet.surface(ecologyPlanet.ecologySite(Biome::Grassland));
+                const Vec desertSite = ecologyPlanet.surface(ecologyPlanet.ecologySite(Biome::Desert));
                 const Vec up = unit(site);
                 const Vec east = unit(cross(std::abs(up.z) < 0.9 ? Vec{0, 0, 1} : Vec{1, 0, 0}, up));
                 const Vec north = unit(cross(up, east));
                 WildlifeManager wildlife(ecologyPlanet, 42, 4);
                 std::vector<GpuSkinnedInstance> gpuInst;
                 std::vector<GpuSkinMatrix> gpuBones;
-                for (int frame = 0; frame < 360; ++frame) {
+
+                // 1) Spawn around Invoker 1 in grassland and run active close-range chase
+                WildlifeStats baseSt{};
+                for (int frame = 0; frame < 180; ++frame) {
                     const double ang = frame * 0.025;
                     const Vec inv = ecologyPlanet.surface(unit(site + (east * std::cos(ang) + north * std::sin(ang)) * 12.0));
-                    const auto st = wildlife.updateGpu({inv}, {inv}, 1.0 / 60.0, gpuInst, gpuBones);
+                    baseSt = wildlife.updateGpu({inv}, {inv}, 1.0 / 60.0, gpuInst, gpuBones);
                     if (frame > 5) {
-                        check(st.activeWolves >= 3 && gpuInst.size() == st.activeWolves, "MANN wildlife spawns and emits GPU instances");
+                        check(baseSt.activeWolves >= 3 && gpuInst.size() == baseSt.activeWolves,
+                              "MANN wildlife spawns ecologically in grassland");
                         for (const auto& gm : gpuBones) {
                             for (float v : gm.m) check(std::isfinite(v), "MANN GPU skin matrix is finite");
                         }
                     }
                 }
+                std::cout << "  Ecological grassland near Invoker 1: " << baseSt.activeWolves << " wolves ("
+                          << baseSt.activePacks << " packs, " << baseSt.dormantWolves << " dormant)\n";
+
+                // 2) Second observer in another grassland region 450 m away also spawns wolves
+                Vec secondSite = ecologyPlanet.surface(unit(site + east * 450.0));
+                for (int a = 0; a < 12; ++a) {
+                    const double th = a * 0.5236;
+                    const Vec candDir = unit(site + (east * std::cos(th) + north * std::sin(th)) * 450.0);
+                    const auto surf = ecologyPlanet.sampleSurface(candDir, 1.0, false);
+                    if (ecologyPlanet.climate(candDir, surf.elevation).biome() == Biome::Grassland) {
+                        secondSite = ecologyPlanet.surface(candDir);
+                        break;
+                    }
+                }
+                WildlifeStats twoRegionSt{};
+                for (int f = 0; f < 45; ++f) {
+                    twoRegionSt = wildlife.updateGpu({site, secondSite}, {site, secondSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                std::cout << "  Two grassland regions: " << twoRegionSt.activeWolves << " wolves ("
+                          << twoRegionSt.activePacks << " packs)\n";
+                check(twoRegionSt.activeWolves > baseSt.activeWolves,
+                      "ecological distribution spawns wolves across multiple grassland regions");
+
+                // 3) Move single observer to 165 m above the grassland (in (120 m, 210 m) hibernation band):
+                //    wolves stay resident but automatically stop acting (dormant) and freeze position!
+                WildlifeManager sleepTest(ecologyPlanet, 42, 4);
+                WildlifeStats awakeSt{};
+                for (int f = 0; f < 20; ++f) {
+                    awakeSt = sleepTest.updateGpu({site}, {site}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                check(awakeSt.activeWolves >= 3 && awakeSt.dormantWolves == 0,
+                      "nearby wolves are active before observer retreats");
+
+                const Vec hover165 = site + up * 165.0; // > 120 m (sleep) and < 210 m (keep resident)
+                WildlifeStats sleepSt = sleepTest.updateGpu({hover165}, {hover165}, 1.0 / 60.0, gpuInst, gpuBones);
+                check(sleepSt.activeWolves == awakeSt.activeWolves && sleepSt.dormantWolves == sleepSt.activeWolves,
+                      "wolves beyond 120 m automatically enter dormant state and stop acting");
+                const auto frozenInst = gpuInst;
+                for (int f = 0; f < 60; ++f) {
+                    sleepSt = sleepTest.updateGpu({hover165}, {hover165}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                check(sleepSt.dormantWolves == awakeSt.activeWolves && gpuInst.size() == frozenInst.size(),
+                      "dormant wolves remain resident within despawn range");
+                for (std::size_t wi = 0; wi < frozenInst.size(); ++wi) {
+                    for (int c = 0; c < 3; ++c) {
+                        check(gpuInst[wi].originHi[c] == frozenInst[wi].originHi[c] &&
+                              gpuInst[wi].originLo[c] == frozenInst[wi].originLo[c],
+                              "dormant wolf position stays completely frozen");
+                    }
+                }
+                std::cout << "  Dormant check @165 m: " << sleepSt.dormantWolves << "/" << sleepSt.activeWolves
+                          << " wolves frozen (anim " << sleepSt.animation.activeInstances << " active)\n";
+
+                // 4) Move observer beyond 210 m (or to desert): wolves automatically despawn
+                WildlifeStats farSt{};
+                for (int f = 0; f < 45; ++f) {
+                    farSt = sleepTest.updateGpu({desertSite}, {desertSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                check(farSt.activeWolves == 0 && gpuInst.empty(),
+                      "wolves automatically despawn beyond 210 m range");
+
+                // 5) Verify Biome::Forest (Ctrl+2) and Alpine Gorge (Ctrl+6) also spawn wolves ecologically
+                const Vec forestDir = ecologyPlanet.ecologySite(Biome::Forest);
+                const Vec forestSite = ecologyPlanet.surface(forestDir);
+                const auto fSurf = ecologyPlanet.sampleSurface(forestDir, 1.0, true);
+                const auto fClim = ecologyPlanet.climate(forestDir, fSurf.elevation);
+                const auto fBand = vegetationElevationBands(fClim, fSurf.elevation);
+                std::cout << "  Ctrl+2 Forest site: elev=" << fSurf.elevation << " slope=" << dot(fSurf.normal, forestDir)
+                          << " biome=" << int(fClim.biome()) << " grassBand=" << fBand.grass << "\n";
+
+                const auto& alpineR = ecologyPlanet.alpineRegion();
+                const Vec gorgeDir = alpineR.direction(alpineR.canyonCenter(-7900.0) + 180.0, -7900.0);
+                const Vec gorgeSite = ecologyPlanet.surface(gorgeDir);
+                const auto gSurf = ecologyPlanet.sampleSurface(gorgeDir, 1.0, true);
+                const auto gClim = ecologyPlanet.climate(gorgeDir, gSurf.elevation);
+                const auto gBand = vegetationElevationBands(gClim, gSurf.elevation);
+                std::cout << "  Ctrl+6 Gorge site:  elev=" << gSurf.elevation << " slope=" << dot(gSurf.normal, gorgeDir)
+                          << " biome=" << int(gClim.biome()) << " grassBand=" << gBand.grass << "\n";
+
+                WildlifeManager forestTest(ecologyPlanet, 42, 4);
+                WildlifeStats forestSt{};
+                for (int f = 0; f < 10; ++f) {
+                    forestSt = forestTest.updateGpu({forestSite}, {forestSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                std::cout << "  Ecological forest (Ctrl+2): " << forestSt.activeWolves << " wolves ("
+                          << forestSt.activePacks << " packs)\n";
+
+                WildlifeManager gorgeTest(ecologyPlanet, 42, 4);
+                WildlifeStats gorgeSt{};
+                for (int f = 0; f < 10; ++f) {
+                    gorgeSt = gorgeTest.updateGpu({gorgeSite}, {gorgeSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                std::cout << "  Ecological alpine gorge (Ctrl+6): " << gorgeSt.activeWolves << " wolves ("
+                          << gorgeSt.activePacks << " packs)\n";
+                check(forestSt.activeWolves >= 2, "wolves spawn ecologically in Biome::Forest");
+                check(gorgeSt.activeWolves >= 2, "wolves spawn ecologically in Ctrl+6 alpine gorge valley");
             }
 
             std::cout << "SIGGRAPH 2018 MANN verified: " << wolf.skeleton.jointCount() << " joints, "
