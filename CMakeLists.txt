@@ -108,7 +108,7 @@ endif()
 target_link_libraries(voxel_core PRIVATE ${BULLET_LIBRARIES} OpenVDB::openvdb TBB::tbb Threads::Threads)
 voxel_warnings(voxel_core)
 
-add_library(voxel_animation STATIC src/voxel_animation.cpp src/voxel_glb.cpp src/voxel_wildlife.cpp)
+add_library(voxel_animation STATIC src/voxel_animation.cpp src/voxel_glb.cpp src/voxel_mann.cpp src/voxel_wildlife.cpp)
 target_compile_features(voxel_animation PUBLIC cxx_std_17)
 target_include_directories(voxel_animation PUBLIC src)
 target_link_libraries(voxel_animation PUBLIC voxel_core PRIVATE TBB::tbb Threads::Threads)

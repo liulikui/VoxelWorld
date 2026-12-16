@@ -5,10 +5,12 @@
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -965,6 +967,45 @@ AnimationClip makeHowlClip(const Skeleton& skel) {
 }  // namespace
 
 WolfAsset makeWolfAsset() {
+    // 0. Priority: SIGGRAPH 2018 MANN (Mode-Adaptive Neural Networks for Quadruped Motion Control)
+    //    real Wolf.fbx (wolf_mann.glb) + pre-trained 8-expert neural weights (mann_weights.bin).
+    const std::array<std::pair<const char*, const char*>, 3> kMannPairs{{
+        {"assets/wolf_mann.glb", "assets/mann_weights.bin"},
+        {"../assets/wolf_mann.glb", "../assets/mann_weights.bin"},
+        {"../../assets/wolf_mann.glb", "../../assets/mann_weights.bin"},
+    }};
+    for (const auto& [glbPath, binPath] : kMannPairs) {
+        if (!std::filesystem::exists(glbPath) || !std::filesystem::exists(binPath)) continue;
+        GlbSkinnedAsset glb;
+        WolfAsset asset;
+        if (loadGlbSkinnedAsset(glbPath, glb, true, nullptr, true) && glb.skeleton.jointCount() > 0 && !glb.mesh.vertices.empty() &&
+            asset.mann.load(binPath)) {
+            asset.skeleton = std::move(glb.skeleton);
+            asset.mannBinding = buildMannSkeletonBinding(asset.skeleton, asset.mann);
+            if (asset.mannBinding.valid) {
+                asset.usingMann = true;
+                asset.meshLods[0] = std::move(glb.mesh);
+                const std::filesystem::path p0(glbPath);
+                const auto stem = (p0.parent_path() / p0.stem()).string();
+                const auto ext = p0.extension().string();
+                GlbSkinnedAsset glb1, glb2;
+                if (std::filesystem::exists(stem + "_lod1" + ext) && loadGlbSkinnedAsset(stem + "_lod1" + ext, glb1, true, nullptr, true) &&
+                    !glb1.mesh.vertices.empty()) {
+                    asset.meshLods[1] = std::move(glb1.mesh);
+                } else {
+                    asset.meshLods[1] = asset.meshLods[0];
+                }
+                if (std::filesystem::exists(stem + "_lod2" + ext) && loadGlbSkinnedAsset(stem + "_lod2" + ext, glb2, true, nullptr, true) &&
+                    !glb2.mesh.vertices.empty()) {
+                    asset.meshLods[2] = std::move(glb2.mesh);
+                } else {
+                    asset.meshLods[2] = asset.meshLods[1];
+                }
+                return asset;
+            }
+        }
+    }
+
     // 1. Auto-load artist-made external GLB asset (e.g. from Blender/Sketchfab) if present.
     const std::array<const char*, 6> kCandidates{
         "assets/wolf.glb",
@@ -1132,7 +1173,7 @@ Vec WildlifeManager::randomGrasslandPoint(Vec origin, double minDist, double max
 }
 
 void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
-    constexpr std::size_t kMaxWolves = 16;
+    const std::size_t kMaxWolves = asset_.usingMann ? 8u : 16u;
     constexpr std::size_t kMaxPacksPerInvoker = 2;
     constexpr double kSpawnMinDist = 14.0;
     constexpr double kSpawnMaxDist = 68.0;
@@ -1197,7 +1238,9 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
                 agent.up = sUp;
                 agent.forward = unit(sEast * std::cos(heading) + sNorth * std::sin(heading));
                 agent.waypoint = initialWaypoint;
-                agent.scale = agent.isAlpha ? (1.06 + nextRand() * 0.08) : (0.90 + nextRand() * 0.14);
+                const double baseScale = asset_.usingMann ? 1.50 : 1.0;
+                agent.scale = baseScale * (agent.isAlpha ? (1.05 + nextRand() * 0.07) : (0.92 + nextRand() * 0.12));
+                if (asset_.usingMann) agent.mann.initialize(asset_.mann, &asset_.mannBinding);
                 agent.stateTimer = 2.0 + nextRand() * 6.0;
                 agent.howlCooldown = 12.0 + nextRand() * 25.0;
                 agent.behavior = agent.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
@@ -1445,7 +1488,9 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         w.yawRate += (targetYawRate - w.yawRate) * (1.0 - std::exp(-7.0 * dt));
 
         const double stepAngle = w.yawRate * dt;
-        const Vec newFwd = unit(curFwd * std::cos(stepAngle) + curRight * std::sin(stepAngle));
+        const Vec newFwd = asset_.usingMann
+            ? curFwd // MANN drives heading via its own root-motion yaw (prevents double-turning & ice-spinning!)
+            : unit(curFwd * std::cos(stepAngle) + curRight * std::sin(stepAngle));
         w.forward = newFwd;
         const Vec right = unit(cross(newFwd, up));
 
@@ -1457,9 +1502,28 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         if (w.speed < 0.02 && targetSpeed < 0.02) w.speed = 0.0;
         const double forwardAccel = (dt > 1e-5) ? std::clamp((w.speed - w.prevSpeed) / dt, -8.0, 8.0) : 0.0;
 
-        // Advance along planet surface & measure exact ground displacement
+        // Store MANN high-level steering commands:
+        // - Keep native speed within MANN's trained gallop manifold (<= 2.5 m/s native = ~3.75 m/s world)
+        //   using smoothed w.speed so Alert -> Flee ramps cleanly without OOD pose distortion.
+        // - Note: MANN style[4] ("Stand") is hind-leg rearing/begging, NOT four-legged alert! Use Idle (style[0]).
+        // - When Alert and facing away from threat, step gently in Move mode so feet actually pivot around.
+        double mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 2.5);
+        const double mannTurn = std::clamp(signedTurn / 1.1, -1.0, 1.0);
+        if (w.behavior == WolfBehavior::Alert && std::abs(signedTurn) > 0.55) {
+            mannSpeed = std::max(mannSpeed, 0.55);
+        }
+        w.desiredSpeed = mannSpeed;
+        if (w.desiredSpeed > 0.18) {
+            w.desiredTurnCmd = mannTurn;
+            w.desiredStyles = {0.0, 1.0, 0.0, 0.0, 0.0, 0.0}; // Move (Walk/Pace/Trot/Canter/Gallop)
+        } else {
+            w.desiredTurnCmd = 0.0; // Keep planted Idle body steady; LookAt handles head tracking smoothly
+            w.desiredStyles = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0}; // Natural four-legged Idle
+        }
+
+        // Advance along planet surface (when using MANN, root motion is driven directly by MANN!)
         const Vec prevPos = w.position;
-        if (w.speed > 1e-4 && dt > 0.0) {
+        if (!asset_.usingMann && w.speed > 1e-4 && dt > 0.0) {
             const Vec nextPos = planet_.surface(unit(w.position + newFwd * (w.speed * dt)));
             double elev = 0.0;
             if (isGrasslandHabitat(unit(nextPos), elev)) {
@@ -1549,7 +1613,9 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         double desiredLookYaw = 0.0;
         double desiredLookPitch = 0.0;
         if (closestInvDist < 36.0 && w.behavior != WolfBehavior::Howl) {
-            const Vec eyeOrigin = w.position + up * (0.95 * w.scale) + newFwd * (0.65 * w.scale);
+            const double eyeHeight = asset_.usingMann ? (0.45 * w.scale) : (0.95 * w.scale);
+            const double eyeFwd = asset_.usingMann ? (0.38 * w.scale) : (0.65 * w.scale);
+            const Vec eyeOrigin = w.position + up * eyeHeight + newFwd * eyeFwd;
             const Vec toTarget = (closestInv + up * 1.1) - eyeOrigin;
             const double fwdComp = dot(toTarget, newFwd);
             const double rightComp = dot(toTarget, right);
@@ -1558,11 +1624,14 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
             const double rawYaw = std::atan2(-rightComp, fwdComp);
             const double rawPitch = std::atan2(upComp, horizDist);
 
-            if (w.behavior == WolfBehavior::Alert || (closestInvDist < 26.0 && std::abs(rawYaw) < 1.9)) {
-                desiredLookWeight = (w.behavior == WolfBehavior::Alert) ? 1.0
-                                  : (w.behavior == WolfBehavior::Flee ? 0.35 : 0.72);
-                desiredLookYaw = std::clamp(rawYaw, -1.30, 1.30);
-                desiredLookPitch = std::clamp(rawPitch, -0.45, 0.75);
+            const double yawFade = asset_.usingMann ? (1.0 - smoothstep(1.20, 1.85, std::abs(rawYaw))) : 1.0;
+            const double distFade = asset_.usingMann ? smoothstep(0.65, 1.50, horizDist) : 1.0;
+            if ((w.behavior == WolfBehavior::Alert || (closestInvDist < 26.0 && std::abs(rawYaw) < 1.9)) &&
+                yawFade * distFade > 1e-3) {
+                desiredLookWeight = ((w.behavior == WolfBehavior::Alert) ? 1.0
+                                  : (w.behavior == WolfBehavior::Flee ? 0.35 : 0.72)) * yawFade * distFade;
+                desiredLookYaw = std::clamp(rawYaw, asset_.usingMann ? -0.82 : -1.30, asset_.usingMann ? 0.82 : 1.30);
+                desiredLookPitch = std::clamp(rawPitch, asset_.usingMann ? -0.32 : -0.45, asset_.usingMann ? 0.38 : 0.75);
             }
         }
         const double lookAlpha = 1.0 - std::exp(-8.5 * dt);
@@ -1659,8 +1728,59 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
     if (wolves_.empty()) return stats;
     stepBehavior(clampedDt, spawnSources, threatSources);
 
-    // CPU evaluates ONLY the compact 31-bone matrices in parallel (< 0.15 ms total, ZERO CPU vertex skinning!).
-    stats.animation = animation_.updatePalettes(instances_, clampedDt);
+    if (asset_.usingMann) {
+        // Run SIGGRAPH 2018 Mode-Adaptive Neural Network (8-expert MLP) in a bounded TBB arena
+        // so it runs fast in parallel without starving the Win32 UI thread or voxel chunk builders.
+        const auto t0 = std::chrono::steady_clock::now();
+        tbb::task_arena arena(4);
+        arena.execute([&] {
+            tbb::parallel_for(tbb::blocked_range<std::size_t>(0, wolves_.size(), 1), [&](const auto& range) {
+                for (std::size_t i = range.begin(); i != range.end(); ++i) {
+                    auto& w = wolves_[i];
+                    auto& inst = instances_[i];
+                    w.mann.step(asset_.mann, clampedDt, w.desiredSpeed, w.desiredTurnCmd, w.desiredStyles,
+                                &asset_.mannBinding);
+
+                    // Apply exact MANN-predicted root motion onto the planet surface (zero foot sliding!)
+                    const Vec up = unit(w.position);
+                    Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
+                    Vec right = unit(cross(fwd, up));
+                    const double dyaw = w.mann.lastYawDeltaRad;
+                    if (std::abs(dyaw) > 1e-6) {
+                        fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
+                        right = unit(cross(fwd, up));
+                    }
+                    const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
+                    if (length(disp) > 1e-6) {
+                        const Vec nextPos = planet_.surface(unit(w.position + disp));
+                        double elev = 0.0;
+                        if (isGrasslandHabitat(unit(nextPos), elev)) {
+                            w.position = nextPos;
+                        }
+                    }
+                    w.up = unit(w.position);
+                    w.forward = unit(fwd - w.up * dot(fwd, w.up), fwd);
+                    const Vec finalRight = unit(cross(w.forward, w.up));
+
+                    inst.worldOrigin = w.position;
+                    inst.worldRight = finalRight;
+                    inst.worldForward = w.forward;
+                    inst.worldUp = w.up;
+                    inst.worldScale = w.scale;
+
+                    w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
+                }
+            });
+        });
+        stats.animation.activeInstances = wolves_.size();
+        stats.animation.totalJoints = wolves_.size() * asset_.skeleton.jointCount();
+        stats.animation.workerThreads = 4;
+        stats.animation.updateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    } else {
+        // CPU evaluates ONLY the compact bone matrices in parallel (< 0.15 ms total, ZERO CPU vertex skinning!).
+        stats.animation = animation_.updatePalettes(instances_, clampedDt);
+    }
     stats.activeWolves = wolves_.size();
 
     auto splitVec = [](Vec v, float hi[4], float lo[4], float wHi, float wLo) {

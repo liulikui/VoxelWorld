@@ -62,14 +62,14 @@ Key terrainPage(Key chunk) {
     return {align(chunk.x), align(chunk.y), align(chunk.z), level, chunk.densityShift};
 }
 
-enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, Shadows, Clouds,
+enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, SurfaceFree, Shadows, Clouds,
                RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
 constexpr std::array<ToolbarButton, UseClipmap> toolbarButtons{{
     {L"1  Mesh BVH", 100}, {L"2  VoxelField", 100}, {L"3  HashDAG", 100}, {L"4  OpenVDB", 100},
     {L"Surface [F]", 104}, {L"LOD [L]", 72}, {L"Pause", 68}, {L"Drop [B]", 76}, {L"Reset", 56},
-    {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Shadows [J]", 108},
+    {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Planet Free [U]", 124}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108}
 }};
@@ -89,7 +89,7 @@ struct Options {
     std::uint64_t seed{42};
     InvokerSettings invoker;
     bool clipmap{true}, showRanges{};
-    bool warp{}, morton{}, cloudCaptures{}, stormCaptures{}, stormFormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
+    bool warp{}, d3dDebug{}, morton{}, cloudCaptures{}, stormCaptures{}, stormFormCaptures{}, temporalCaptures{}, stabilityCaptures{}, lodRangeCaptures{}, shadowCaptures{}, materialCaptures{},surfaceCaptures{},cloudGrazingCaptures{};
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool cloudSeaCaptures{}, renderDebugCaptures{};
     bool invokerLod0Captures{};
@@ -181,10 +181,13 @@ Options readOptions() {
             return false;
         };
         if (option == L"--warp") result.warp = true;
+        else if (option == L"--d3d-debug") result.d3dDebug = true;
         else if (option == L"--vsync") result.render.vsyncEnabled = true;
         else if (option == L"--no-vsync") result.render.vsyncEnabled = false;
         else if (option == L"--free-camera-ground") result.render.freeCameraGroundGuard=true;
         else if (option == L"--no-free-camera-ground") result.render.freeCameraGroundGuard=false;
+        else if (option == L"--free-camera-surface") result.render.freeCameraSurfaceMode=true;
+        else if (option == L"--no-free-camera-surface") result.render.freeCameraSurfaceMode=false;
         else if (option == L"--surface") result.render.surfaceEnabled=true;
         else if (option == L"--no-surface") result.render.surfaceEnabled=false;
         else if (option == L"--surface-layers") result.render.surfaceLayers=true;
@@ -534,6 +537,7 @@ public:
                                     lod0Cells_(opts_.lod0Cells) {
         if (opts_.terrain == TerrainPreset::Ecology) surface_ = true;
         else standardShadowResolution_ = opts_.render.shadowResolution;
+        flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
         if (opts_.modelSpacing > opts_.modelCoarsestSpacing) throw std::invalid_argument("Invalid model voxel LOD range");
         if (!opts_.modelScene.empty() && std::filesystem::exists(opts_.modelScene)) {
             modelInstances_ = loadModelScene(opts_.modelScene);
@@ -607,7 +611,7 @@ public:
         arrange();
         ShowWindow(window_, show);
         UpdateWindow(window_);
-        renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, !opts_.captures.empty());
+        renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, opts_.d3dDebug || !opts_.captures.empty());
         gpuProfiler_ = std::make_unique<GpuProfilerWindow>(window_);
         if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0)
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
@@ -3999,6 +4003,7 @@ private:
                     renderer_->setShadowResolution(next.shadowResolution);
                     renderer_->resetTemporalHistory();
                     opts_.render = next;
+                    flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
                     constrainFreeCamera();
                 } catch (const std::exception& error) {
                     const auto message = std::string("Could not apply the requested shadow-map size.\n") + error.what();
@@ -4013,12 +4018,16 @@ private:
             if (!freeView_) {
                 const Camera current = camera();
                 detachInvoker();
+                flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
                 flight_.reset(current.eye, current.forward, current.up);
                 const double altitude = length(current.eye) - length(planet_.surface(unit(current.eye)));
                 flightSpeed_ = std::clamp(altitude * 0.05, 1.0, 1000000.0);
             }
             freeView_ = !freeView_;
             constrainFreeCamera();
+        } else if (command == SurfaceFree) {
+            opts_.render.freeCameraSurfaceMode = !opts_.render.freeCameraSurfaceMode;
+            flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
         } else if (command == Tint) lodTint_ = !lodTint_;
         else if (command == Wireframe) wireframe_ = !wireframe_;
         else if (command == Atmosphere) opts_.render.atmosphereEnabled = !opts_.render.atmosphereEnabled;
@@ -4313,6 +4322,7 @@ private:
             updateFooter();
         }
         else if (code == 'C') action(FreeView);
+        else if (code == 'U') action(SurfaceFree);
         else if (code == 'B') action(Drop);
         else if (code == 'R') action(Reset);
         else if (code == VK_SPACE) action(Pause);
@@ -4460,7 +4470,8 @@ private:
         if (pendingGround) info << L"   |   Surface pending " << pendingGround;
         const auto pendingFine = invokers_.size() - fineReady;
         if (pendingFine) info << L"   |   LOD0 data pending " << pendingFine;
-        if (freeView_) info << L"   |   Free " << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
+        if (freeView_) info << (opts_.render.freeCameraSurfaceMode ? L"   |   Free (Surface) " : L"   |   Free ")
+                            << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
         info << L"   |   Invoker " << selected_ + 1 << L"/" << opts_.invoker.count << L" + camera"
              << (controlling_ ? (manualControl_ ? L" (manual)" : L" (following cruise)") : L"")
              << (world_->hasFinestLod(invokerLodSources_[selected_]) ? L"" : L" (LOD0 pending)")
@@ -4523,7 +4534,8 @@ private:
         overview << L" | " << terrainLabels[std::size_t(opts_.terrain)]
                  << (paused_ ? L" | Paused" : L" | Running") << (renderer_->isWarp() ? L" | WARP" : L"") << L"\r\n"
                  << L"Invoker " << selected_ + 1 << L"/" << opts_.invoker.count;
-        if (freeView_) overview << L" | Free camera " << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
+        if (freeView_) overview << (opts_.render.freeCameraSurfaceMode ? L" | Free camera (planet surface) " : L" | Free camera ")
+                                << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
         else if (controlling_) overview << (manualControl_ ? L" (manual)" : L" (following cruise)");
         else overview << L" | Camera detached";
         overview << L" | Moving " << (paused_ ? 0 : movingInvokerCount_) << L"/" << invokers_.size()
@@ -4657,7 +4669,11 @@ private:
         footerPages_[FooterRendering] = rendering.str();
 
         std::wostringstream controls;
-        if (freeView_) controls << L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\nDrag: look | C: free camera | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off")
+        if (freeView_) controls << (opts_.render.freeCameraSurfaceMode
+                                    ? L"WASD: move along surface | Q/E: radial down/up | Shift: x5 | Wheel: speed\r\n"
+                                    : L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\n")
+                                << L"Drag: look | C: free camera | U: planet surface " << (opts_.render.freeCameraSurfaceMode?L"On":L"Off")
+                                << L" | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off")
                                 << L"\r\nLeft click: select tree or stone | Esc: clear selection";
         else if (controlling_)
             controls << (manualControl_ ? L"Manual: " : L"Cruise follow; WASD takes control: ")
@@ -4720,7 +4736,7 @@ private:
         constrainFreeCamera();
     }
     void updateCameraInfo(const Camera& view) {
-        const auto mode = freeView_ ? std::wstring(L"Free") : controlling_
+        const auto mode = freeView_ ? std::wstring(opts_.render.freeCameraSurfaceMode ? L"Free (Surface)" : L"Free") : controlling_
             ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
         const Vec localEye=view.eye-view.planetCenter;
         const double agl=length(localEye)-cameraTerrainRadius(localEye);
@@ -4787,6 +4803,7 @@ private:
                             (button == Tint && lodTint_) || (button == Ranges && showRanges_) ||
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
+                            (button == SurfaceFree && opts_.render.freeCameraSurfaceMode) ||
                             (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
         const HBRUSH fill = CreateSolidBrush(active ? RGB(34, 72, 88) : pressed ? RGB(52, 65, 84) : RGB(31, 42, 58));
@@ -5001,6 +5018,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (capture) {
             std::filesystem::create_directories(options.captures);
             errorPath = options.captures / "error.txt";
+        } else if (!options.streamProfile.empty()) {
+            capture = true;
+            errorPath = options.streamProfile;
+            errorPath += L".error.txt";
         }
         const bool offlineFlight=options.flightExport.enabled;
         voxel::App app(std::move(options));

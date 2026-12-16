@@ -1288,6 +1288,72 @@ void selfTest() {
         camera.move(1, -1, 0, 1, 123);
         for (int i = 0; i < 100; ++i) subdivided.move(1, -1, 0, 0.01, 123);
         check(length(camera.position() - subdivided.position()) < 1e-9, "camera movement is independent of frame rate");
+
+        // Planet-surface free camera mode checks.
+        const Vec surfaceEye{planetRadius + 500.0, 0, 0};
+        const Vec surfaceUp = unit(surfaceEye);
+        const Vec pitchedDown = unit(Vec{-0.6, 0.8, 0}); // 37 deg below local horizon toward +Y.
+        camera.setSurfaceMode(true);
+        camera.reset(surfaceEye, pitchedDown, surfaceUp);
+        check(camera.surfaceMode() && length(camera.forward() - pitchedDown) < 1e-12 &&
+              std::abs(dot(camera.right(), surfaceUp)) < 1e-12,
+              "planet-surface camera preserves pitched entry gaze with level horizon");
+        camera.look(0.75, -0.2);
+        check(std::abs(dot(camera.right(), unit(camera.position()))) < 1e-12 &&
+              std::abs(dot(camera.forward(), camera.right())) < 1e-12 &&
+              std::abs(dot(camera.forward(), camera.up())) < 1e-12,
+              "planet-surface yaw/pitch keeps horizon strictly level and frame orthonormal");
+        // Moving forward/sideways follows the planet sphere curvature at constant radius even while pitched down.
+        camera.reset(surfaceEye, pitchedDown, surfaceUp);
+        const double quarterOrbit = 0.5 * 3.14159265358979323846 * length(surfaceEye);
+        camera.move(1, 0, 0, 1.0, quarterOrbit);
+        check(std::abs(length(camera.position()) - length(surfaceEye)) < 1e-6 &&
+              length(unit(camera.position()) - Vec{0, 1, 0}) < 1e-9 &&
+              std::abs(dot(camera.right(), unit(camera.position()))) < 1e-12 &&
+              std::abs(dot(camera.forward(), unit(camera.position())) - (-0.6)) < 1e-12,
+              "planet-surface WASD follows sphere curvature and preserves pitch and level horizon");
+        // Flying straight over the North Pole has no pole singularity or twist.
+        camera.reset({planetRadius + 100.0, 0, 0}, {0, 0, 1}, {1, 0, 0});
+        camera.move(1, 0, 0, 1.0, 3.14159265358979323846 * (planetRadius + 100.0));
+        check(length(unit(camera.position()) - Vec{-1, 0, 0}) < 1e-9 &&
+              length(camera.forward() - Vec{0, 0, -1}) < 1e-9 &&
+              std::abs(dot(camera.right(), unit(camera.position()))) < 1e-12,
+              "planet-surface flight crosses the poles smoothly without flipping");
+        // Q/E moves purely radially regardless of pitch.
+        camera.reset(surfaceEye, pitchedDown, surfaceUp);
+        camera.move(0, 0, 1, 2.0, 50.0);
+        check(length(camera.position() - surfaceUp * (length(surfaceEye) + 100.0)) < 1e-9 &&
+              length(camera.forward() - pitchedDown) < 1e-12,
+              "planet-surface Q/E moves radially along local planet up");
+        // Frame-rate independence along curved surface flight.
+        subdivided.setSurfaceMode(true);
+        camera.reset(surfaceEye, pitchedDown, surfaceUp);
+        subdivided.reset(surfaceEye, pitchedDown, surfaceUp);
+        camera.move(1, 1, 0, 1.0, 50000.0);
+        for (int i = 0; i < 100; ++i) subdivided.move(1, 1, 0, 0.01, 50000.0);
+        check(length(camera.position() - subdivided.position()) < 1e-6 &&
+              length(camera.forward() - subdivided.forward()) < 1e-11,
+              "planet-surface curved movement is independent of frame rate");
+        // Toggling between surface mode and classic mode preserves gaze without jumping.
+        const Vec beforeToggleForward = camera.forward(), beforeToggleUp = camera.up(), beforeToggleRight = camera.right();
+        camera.setSurfaceMode(false);
+        check(!camera.surfaceMode() && length(camera.forward() - beforeToggleForward) < 1e-12 &&
+              length(camera.up() - beforeToggleUp) < 1e-12 && length(camera.right() - beforeToggleRight) < 1e-12,
+              "disabling planet-surface mode preserves exact camera frame");
+        // Radial position correction in surface mode preserves heading and look.
+        camera.setSurfaceMode(true);
+        camera.reset(surfaceEye, pitchedDown, surfaceUp);
+        const Vec radialForward = camera.forward(), radialRight = camera.right();
+        camera.setPosition(surfaceUp * (length(surfaceEye) + 25.0));
+        check(length(camera.forward() - radialForward) < 1e-12 && length(camera.right() - radialRight) < 1e-12,
+              "planet-surface radial position correction preserves exact look");
+        // Nadir (orbit-style looking straight at planet center) entry produces valid orthonormal frame.
+        camera.reset({0, 0, 2.5 * planetRadius}, {0, 0, -1}, {0, 1, 0});
+        check(length(camera.right() - Vec{1, 0, 0}) < 1e-12 &&
+              std::abs(dot(camera.right(), unit(camera.position()))) < 1e-12 &&
+              std::abs(dot(camera.forward(), camera.right())) < 1e-12 &&
+              std::abs(dot(camera.forward(), camera.up())) < 1e-12,
+              "planet-surface nadir entry preserves screen right with orthonormal frame");
     }
     static_assert(sizeof(Vec) == 3 * sizeof(double), "World vectors must remain double precision");
     check(planetRadius == 6371000.0 && chunkSize / fineCells == 1.0, "Earth radius retains one-meter default local sampling");

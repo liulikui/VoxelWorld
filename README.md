@@ -1,5 +1,10 @@
 # VoxelWorld
 
+> **版权与使用限制 / Copyright & License Notice**
+>
+> - **本仓库目前禁止用于任何商业应用**；如需用于任何项目或商业授权，**必须联系 `liulikui@gmail.com`**。
+> - 仓库中的四足狼神经网络权重（`assets/mann_weights.bin`）及狼模型/贴图（`assets/wolf_mann*.glb`）源自 **SIGGRAPH 2018 MANN / AI4Animation**（University of Edinburgh；He Zhang, Sebastian Starke, Taku Komura, Jun Saito），按原项目许可**仅限学术研究与教育用途，禁止商业使用或商业再分发**（动捕数据遵循 CC BY-NC 4.0）。详情见 [LICENSE](LICENSE) 与 [third_party/MANN-NOTICE.txt](third_party/MANN-NOTICE.txt)。
+
 一个独立的 C++17 / Bullet3 星球碰撞实验。方案 1 按第三方插件的工作方式搭建基线。四种方案共享带撞击坑、坑缘和起伏的程序化星球，基准半径为 **6,371,000 米（地球尺度）**。种子控制地形和查询回放。场值是沿星球径向测得的有符号高度差，形状查询按三线性场的零等值面计算。
 
 在 Windows 上运行 `scripts\build-windows.ps1` 构建原生 DX12 查看器，再打开 `build-windows-native\dist\VoxelWorldViewer.exe`。按 `F` 切换地表视角，按 `K` 显示各 Invoker 的数据范围。完整命令见[在 Windows 上重新构建](#在-windows-上重新构建)。
@@ -238,6 +243,7 @@ TAA 使用 `--taa` / `--no-taa`、`--taa-samples 8|16|32`、`--taa-history`、`-
 | 自由摄像机下降／上升 | `Q` / `E` |
 | 自由摄像机转向、加速、调速 | 左键或右键拖动、按住 `Shift`（5 倍）、滚轮 |
 | 自由摄像机地表防穿入 | `F4`，或 `Render settings... → Camera`；默认开启，间距 0.3 米 |
+| 自由摄像机星球表面模式 | `U`、`Planet Free [U]`，或 `Render settings... → Camera`；默认关闭 |
 | 绕视角中心旋转和缩放 | 左键拖动、滚轮 |
 | 设置 Invoker 数量、巡航模式与移动速度 | 工具栏 `Invoker settings...` |
 | 跟随指定 Invoker（继续自动巡航，WASD 接管） | 工具栏 `Camera` 选择 `Invoker N`，或按 `Tab` 切到下一个 |
@@ -259,7 +265,7 @@ TAA 使用 `--taa` / `--no-taa`、`--taa-samples 8|16|32`、`--taa-history`、`-
 | 向当前 Invoker 附近投放一组球、胶囊和盒子 | `B` |
 | 暂停或重置模拟 | `Space`、`R` |
 
-自由摄像机以 double 保存位置，W/S 沿视线前后移动，A/D 左右平移，Q/E 沿相机上方向升降。初始速度随进入时的高度调整，状态栏显示基础速度；滚轮向上加速、向下减速，Shift 临时加速 5 倍。松开移动键或切换到其他应用时停止移动，暂停模拟仍可飞行并更新地形 LOD。默认启用地表防穿入：用解析地形和已发布网格共同确定地表间距，移动段检测已加载的三角形，避免高速越过地表；修正只改变相机位置，保留方向和滚转。F4 或 Camera 设置页可关闭以穿地调试，间距默认 0.3 米，可设 0.05–100 米。也可使用 `--free-camera-ground` / `--no-free-camera-ground`、`--camera-clearance-m 0.3`。这是相机约束，不改变 Bullet 刚体模拟。再次按 C 返回先前的轨道／地表模式，F 切换至锚定视角，Reset 退出自由模式。工具栏会随窗口宽度自动换行。
+自由摄像机以 double 保存位置，默认经典模式下 W/S 沿视线前后移动，A/D 左右平移，Q/E 沿相机上方向升降。开启星球表面模式（`U` / `Planet Free [U]` / `Render settings... → Camera` 或 `--free-camera-surface`）后，相机上方向自动对齐当地星球法线保持地平线水平，鼠标左右拖动绕当地星球法线转向，W/S/A/D 沿弯曲星球表面平移并平行输运朝向（跨两极无翻转），Q/E 沿星球径向垂直升降，随时切换均平滑衔接。初始速度随进入时的高度调整，状态栏显示基础速度；滚轮向上加速、向下减速，Shift 临时加速 5 倍。松开移动键或切换到其他应用时停止移动，暂停模拟仍可飞行并更新地形 LOD。默认启用地表防穿入：用解析地形和已发布网格共同确定地表间距，移动段检测已加载的三角形，避免高速越过地表；修正只改变相机位置，保留方向和滚转。F4 或 Camera 设置页可关闭以穿地调试，间距默认 0.3 米，可设 0.05–100 米。也可使用 `--free-camera-ground` / `--no-free-camera-ground`、`--free-camera-surface` / `--no-free-camera-surface`、`--camera-clearance-m 0.3`。这是相机约束，不改变 Bullet 刚体模拟。再次按 C 返回先前的轨道／地表模式，F 切换至锚定视角，Reset 退出自由模式。工具栏会随窗口宽度自动换行。
 
 右下角的 `Camera world (m)` 面板显示当前渲染摄像机的世界坐标 X / Y / Z、相机模式、`Alt (sphere)` 和 `AGL (terrain)`。数值单位为米，保留三位小数；sphere 高度相对半径 6,371,000 米的参考球面，AGL 则相对当地解析地形和已发布网格中较高的地表。未加载近地网格时采用解析高度，远轨道位置也使用解析高度。AGL 为负时标题标记 `BELOW TERRAIN`；参考球面高度为正仍可能在山体内部。面板随每帧摄像机位置刷新，暂停模拟时仍会更新自由摄像机信息，底栏总高度保持 128 像素。
 
@@ -812,3 +818,8 @@ cmake --build build --parallel
 此项目输出渲染网格文件，并通过独立 CLI 测量地形碰撞。混合 LOD 使用边界 SDF 插值，并把细网格边界折线贴到无歧义的粗网格轮廓上。交错符号的鞍形面仍可能有缝隙。碰撞覆盖以当前驻留的块为准，超出加载范围的查询结果只能解释为当前数据的结果。ShapeCast 固定朝向，时间和空间细分有预算，返回 `Unresolved` 时应把该次计为未判定。刚体使用离散接触，速度过高或特征小于采样间距时可能穿透。CCD、编辑挖掘和原生 UE 集成超出本次基准范围。
 
 Marching Cubes 查表数据来自 VTK 9.3.1，许可见 [VTK-Copyright.txt](third_party/VTK-Copyright.txt)。
+
+## 版权与许可声明
+
+- **本仓库**：保留所有权利，**目前不能用于任何商业应用**。如需使用或申请授权，**必须联系 `liulikui@gmail.com`**。详见 [LICENSE](LICENSE)。
+- **SIGGRAPH 2018 MANN 狼模型与神经网络权重**：`assets/mann_weights.bin`、`assets/wolf_mann*.glb` 及 [src/voxel_mann.cpp](src/voxel_mann.cpp) 的推理/控制移植源自爱丁堡大学 **AI4Animation**（He Zhang, Sebastian Starke, Taku Komura, Jun Saito, *"Mode-Adaptive Neural Networks for Quadruped Motion Control"*, SIGGRAPH 2018）。按上游版权要求，相关模型、预训练权重及动捕数据**仅限学术研究与教育用途，不可用于任何商业应用或商业再分发**（动捕数据遵循 CC BY-NC 4.0）；商业使用须另行向爱丁堡大学、论文原作者及原始 3D 模型版权方获取许可。详见 [third_party/MANN-NOTICE.txt](third_party/MANN-NOTICE.txt)。

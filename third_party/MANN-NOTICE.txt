@@ -1,0 +1,36 @@
+SIGGRAPH 2018 MANN (AI4Animation) — Third-Party Copyright & License Notice
+==========================================================================
+
+The following files in this repository are derived from or adapted from the
+AI4Animation project (SIGGRAPH 2018):
+
+  - assets/mann_weights.bin
+  - assets/wolf_mann.glb
+  - assets/wolf_mann_lod1.glb
+  - assets/wolf_mann_lod2.glb
+  - src/voxel_mann.hpp
+  - src/voxel_mann.cpp
+  - tools/prepare_mann_wolf.py
+
+Upstream Source & Citation:
+  He Zhang, Sebastian Starke, Taku Komura, and Jun Saito.
+  "Mode-Adaptive Neural Networks for Quadruped Motion Control."
+  ACM Transactions on Graphics (TOG), Vol. 37, No. 4 (SIGGRAPH 2018).
+  Repository: https://github.com/sebastianstarke/AI4Animation
+  Copyright: University of Edinburgh / AI4Animation Authors.
+
+License & Restrictions:
+  1. Research / Education Only:
+     Per the AI4Animation repository notice, the code, pre-trained neural
+     network weights, and character/animation assets are strictly for
+     research or educational purposes only, and are NOT freely available
+     for commercial use or redistribution.
+  2. Motion Capture Data:
+     The motion capture dataset used to train the MANN weights is licensed
+     under Creative Commons Attribution-NonCommercial 4.0 International
+     (CC BY-NC 4.0).
+  3. Commercial Licensing:
+     Commercial use of the MANN weights, neural controller, or 3D wolf
+     character assets is prohibited without obtaining separate commercial
+     licenses from the University of Edinburgh / original authors and the
+     original 3D wolf asset copyright holders.

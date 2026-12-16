@@ -1,6 +1,7 @@
 #pragma once
 
 #include "voxel_animation.hpp"
+#include "voxel_mann.hpp"
 
 #include <array>
 #include <cstdint>
@@ -33,6 +34,10 @@ struct WolfAsset {
     AnimationClip runClip;
     AnimationClip howlClip;
     MotionDatabase motionDb;
+    // SIGGRAPH 2018 Mode-Adaptive Neural Network (MANN) quadruped controller (when assets/mann_weights.bin + wolf_mann.glb exist)
+    MannNetwork mann;
+    MannSkeletonBinding mannBinding;
+    bool usingMann{};
 };
 
 WolfAsset makeWolfAsset();
@@ -115,6 +120,10 @@ private:
         Vec prevUp{0, 0, 1};
         double prevScale{1.0};
         std::vector<GpuSkinMatrix> prevBones;
+        MannAgentState mann{};
+        double desiredSpeed{};
+        double desiredTurnCmd{};
+        std::array<double, MannNetwork::kNumStyles> desiredStyles{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         std::array<FootState, 4> feet{};
         WolfBehavior behavior{WolfBehavior::Idle};
     };

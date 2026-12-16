@@ -1,0 +1,81 @@
+VoxelWorld — Copyright & Non-Commercial Notice
+==============================================
+
+Copyright (c) VoxelWorld Authors (Contact: liulikui@gmail.com).
+All rights reserved.
+
+1. Repository Usage Restriction (No Commercial Use)
+---------------------------------------------------
+This repository (including source code, shaders, scripts, documentation, and
+project assets) is provided for personal study, research, and technical
+demonstration only.
+
+**This repository MUST NOT be used for any commercial application, commercial
+product, paid service, or commercial redistribution.**
+
+Anyone who wishes to use, integrate, or license this repository (or any part
+of it) for any application MUST first obtain written authorization by
+contacting:
+
+    liulikui@gmail.com
+
+---
+
+2. Third-Party Research Assets — SIGGRAPH 2018 MANN (AI4Animation)
+------------------------------------------------------------------
+The quadruped neural animation weights, converted wolf 3D model/skeleton/
+textures, and the C++ inference/controller port in this repository:
+
+  - assets/mann_weights.bin
+  - assets/wolf_mann.glb
+  - assets/wolf_mann_lod1.glb
+  - assets/wolf_mann_lod2.glb
+  - src/voxel_mann.hpp, src/voxel_mann.cpp
+  - tools/prepare_mann_wolf.py
+
+are derived from the SIGGRAPH 2018 paper and the AI4Animation repository:
+
+  He Zhang, Sebastian Starke, Taku Komura, and Jun Saito.
+  "Mode-Adaptive Neural Networks for Quadruped Motion Control",
+  ACM Transactions on Graphics (SIGGRAPH 2018), University of Edinburgh.
+  https://github.com/sebastianstarke/AI4Animation
+
+In accordance with the upstream AI4Animation / University of Edinburgh terms:
+  - These models, pre-trained weights, character meshes/textures, and related
+    implementations are strictly restricted to **research and educational
+    purposes only**, and are **NOT** freely available for commercial use or
+    redistribution.
+  - The underlying quadruped motion capture data is licensed under the
+    Creative Commons Attribution-NonCommercial 4.0 International License
+    (CC BY-NC 4.0).
+  - Any commercial use of the MANN neural weights, model, or motion assets
+    requires separate permission and licensing from the University of
+    Edinburgh, the original paper authors, and the respective 3D asset
+    copyright holders.
+
+See third_party/MANN-NOTICE.txt for full attribution details.
+
+---
+
+3. Other Third-Party Components
+-------------------------------
+  - Marching Cubes lookup tables: VTK 9.3.1 (see third_party/VTK-Copyright.txt)
+  - Bullet3 Physics SDK (zlib License)
+  - OpenVDB (Mozilla Public License 2.0)
+  - oneTBB (Apache License 2.0)
+  - Imath (BSD-3-Clause License)
+
+==============================================================================
+中文说明（版权与非商业使用声明）
+==============================================================================
+
+1. 本仓库目前**禁止用于任何商业应用**（包括但不限于商业产品、商业服务、付费分发或
+   商业项目集成）。
+2. 如需使用、授权或应用本仓库中的任何代码或资产，**必须提前联系**：
+   liulikui@gmail.com
+3. 仓库中包含的 SIGGRAPH 2018 MANN 四足神经网络权重（`assets/mann_weights.bin`）
+   及配套狼模型/贴图（`assets/wolf_mann*.glb`）源自爱丁堡大学 / AI4Animation
+   研究项目（He Zhang, Sebastian Starke, Taku Komura, Jun Saito, SIGGRAPH 2018）。
+   按原项目版权要求，相关模型、权重及动捕训练数据**仅限学术研究与教育用途，
+   不可用于商业用途或自由商业再分发**（动捕数据遵循 CC BY-NC 4.0）；任何商业
+   使用均须另行向爱丁堡大学、论文原作者及原始 3D 模型版权方获取授权。

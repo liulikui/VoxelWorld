@@ -383,10 +383,8 @@ struct Dx12Renderer::Impl {
     }
 
     ~Impl() {
-        if (submitted) {
-            // A failed Present can leave submitted commands in flight.
-            try { wait(); } catch (...) {}
-        }
+        // Drain Direct, Compute, and Copy queues before releasing allocators and buffers.
+        try { wait(); } catch (...) {}
         CloseHandle(completed);
     }
 
@@ -1163,9 +1161,9 @@ struct Dx12Renderer::Impl {
         ecologyUploadPending = true;
     }
 
-    bool submitCopyQueue(bool copyTerrain, bool drawPlants) {
+    bool submitCopyQueue(bool copyTerrain, bool drawPlants, bool copySkinned) {
         const bool copyEcoInput = drawPlants && ecologyUploadPending;
-        if (!copyTerrain && !drawPlants) return false;
+        if (!copyTerrain && !drawPlants && !copySkinned) return false;
         require(copyAllocator->Reset(), "Reset copy allocator");
         require(copyList->Reset(copyAllocator.Get(), nullptr), "Reset copy command list");
         if (copyTimestamps) copyList->EndQuery(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
@@ -1174,6 +1172,14 @@ struct Dx12Renderer::Impl {
             copyTerrainPages(stagedTerrainPages);
             copyTerrainPages(modelPages);
             terrainCopiesPending = false;
+        }
+        if (copySkinned) {
+            for (auto& lod : skinnedLods) {
+                if (!lod.dirty) continue;
+                copyList->CopyBufferRegion(lod.resource.Get(), 0, lod.staging.Get(), 0, lod.stagingBytes);
+                lod.dirty = false;
+            }
+            skinnedCopiesPending = false;
         }
         if (copyEcoInput) {
             copyList->CopyBufferRegion(ecologyInput.Get(), 0, ecologyStaging.Get(), 0, UINT64(ecologyCount) * sizeof(EcologyGpuInstance));
@@ -1269,16 +1275,27 @@ struct Dx12Renderer::Impl {
         }
     }
 
+    void waitFence(ID3D12Fence* targetFence, UINT64 value, const char* label) {
+        if (!targetFence || targetFence->GetCompletedValue() >= value) return;
+        require(targetFence->SetEventOnCompletion(value, completed), label);
+        if (WaitForSingleObject(completed, 15000) != WAIT_OBJECT_0) throw std::runtime_error("Direct3D 12 frame timed out");
+    }
+
     void wait() {
-        if (!submitted) return;
-        ++lastFence;
-        require(queue->Signal(fence.Get(), lastFence), "Signal frame fence");
-        if (fence->GetCompletedValue() < lastFence) {
-            require(fence->SetEventOnCompletion(lastFence, completed), "Wait for frame fence");
-            if (WaitForSingleObject(completed, 15000) != WAIT_OBJECT_0) throw std::runtime_error("Direct3D 12 frame timed out");
+        const bool hadWork = submitted ||
+            (computeFence && computeFence->GetCompletedValue() < computeFenceValue) ||
+            (copyFence && copyFence->GetCompletedValue() < copyFenceValue);
+        if (!hadWork) return;
+        if (submitted) {
+            ++lastFence;
+            require(queue->Signal(fence.Get(), lastFence), "Signal frame fence");
+            waitFence(fence.Get(), lastFence, "Wait for frame fence");
+            submitted = false;
         }
+        // Guarantee Copy/Compute allocators and staging buffers are idle before reuse or release.
+        waitFence(computeFence.Get(), computeFenceValue, "Wait for compute fence");
+        waitFence(copyFence.Get(), copyFenceValue, "Wait for copy fence");
         require(device->GetDeviceRemovedReason(), "Direct3D 12 device was removed");
-        submitted = false;
         checkValidation();
     }
 
@@ -1565,7 +1582,7 @@ struct Dx12Renderer::Impl {
 
     struct PendingFrame {
         double presentMs;
-        bool copiedTerrain, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
+        bool copiedTerrain, copiedSkinned, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
         bool copyQueueUsed, computeQueueUsed;
         unsigned stormCacheUpdates;
     };
@@ -1592,6 +1609,12 @@ struct Dx12Renderer::Impl {
             releaseUploads(terrainPages);
             releaseUploads(stagedTerrainPages);
             releaseUploads(modelPages);
+        }
+        if (frame.copiedSkinned) {
+            for (auto& lod : skinnedLods) {
+                lod.staging.Reset();
+                lod.stagingBytes = 0;
+            }
         }
         lastCloudTiming = {};
         if (frame.atlasEnabled) {
@@ -1698,6 +1721,7 @@ struct Dx12Renderer::Impl {
         historyViews(historyRead, historyWrite, settings.taaEnabled, cloudAccumulation);
         uploadPreviousObjects(vertices, camera);
         upload(objects, vertices);
+        flushSkinnedInstances();
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
         frame.debugLighting[0]=float(settings.renderDebug);
@@ -1943,7 +1967,8 @@ struct Dx12Renderer::Impl {
         std::memcpy(mapped, &frame, sizeof(frame));
         frameUpload->Unmap(0, nullptr);
         const bool copiedTerrain = terrainCopiesPending;
-        const bool copyQueueUsed = submitCopyQueue(copiedTerrain, drawPlants);
+        const bool copiedSkinned = skinnedCopiesPending;
+        const bool copyQueueUsed = submitCopyQueue(copiedTerrain, drawPlants, copiedSkinned);
         const bool computeQueueUsed = submitComputeQueue(drawPlants, copyQueueUsed);
         require(allocator->Reset(), "Reset command allocator");
         require(list->Reset(allocator.Get(), nullptr), "Reset command list");
@@ -2180,7 +2205,7 @@ struct Dx12Renderer::Impl {
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
         const auto presentStart = Clock::now();
         const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
-        pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, settings.vsyncEnabled, presentFlags != 0,
+        pendingFrame = PendingFrame{milliseconds(presentStart), copiedTerrain, copiedSkinned, settings.vsyncEnabled, presentFlags != 0,
                                     settings.materialAtlas != MaterialAtlas::Off,
                                     cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,
                                     copyQueueUsed, computeQueueUsed, stormCacheUpdates};
@@ -2322,7 +2347,13 @@ struct Dx12Renderer::Impl {
     EcologyDrawStats ecologyReadStats{};
     float lastEcologyTime{};
     void uploadSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes) {
+        completeFrame();
         wait();
+        skinnedDrawLods.clear();
+        pendingSkinnedInstances.clear();
+        pendingSkinnedBones.clear();
+        skinnedInstancesDirty = false;
+        skinnedCopiesPending = false;
         for (std::size_t lod = 0; lod < 3; ++lod) {
             skinnedLods[lod] = {};
             const auto& verts = lodMeshes[lod];
@@ -2331,50 +2362,56 @@ struct Dx12Renderer::Impl {
             const auto defHeap = heap(D3D12_HEAP_TYPE_DEFAULT);
             const auto upHeap = heap(D3D12_HEAP_TYPE_UPLOAD);
             const auto desc = buffer(bytes);
-            ComPtr<ID3D12Resource> staging;
+            // Create in COMMON so CopyQueue copies without DirectQueue stalls and decays back to COMMON.
             require(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&skinnedLods[lod].resource)), "Create VRAM skinned LOD buffer");
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&skinnedLods[lod].resource)), "Create VRAM skinned LOD buffer");
             require(device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&staging)), "Create skinned LOD staging");
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&skinnedLods[lod].staging)), "Create skinned LOD staging");
             void* ptr = nullptr; const D3D12_RANGE noRead{0, 0};
-            require(staging->Map(0, &noRead, &ptr), "Map skinned LOD staging");
+            require(skinnedLods[lod].staging->Map(0, &noRead, &ptr), "Map skinned LOD staging");
             std::memcpy(ptr, verts.data(), std::size_t(bytes));
-            staging->Unmap(0, nullptr);
-            require(allocator->Reset(), "Reset allocator for skinned LOD upload");
-            require(list->Reset(allocator.Get(), nullptr), "Reset list for skinned LOD upload");
-            list->CopyBufferRegion(skinnedLods[lod].resource.Get(), 0, staging.Get(), 0, bytes);
-            transition(*list.Get(), skinnedLods[lod].resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-            require(list->Close(), "Close skinned LOD upload list");
-            ID3D12CommandList* cmd[]{list.Get()};
-            queue->ExecuteCommandLists(1, cmd);
-            submitted = true;
-            wait();
+            const D3D12_RANGE written{0, SIZE_T(bytes)};
+            skinnedLods[lod].staging->Unmap(0, &written);
             skinnedLods[lod].view = {skinnedLods[lod].resource->GetGPUVirtualAddress(), UINT(bytes), sizeof(GpuSkinnedVertex)};
             skinnedLods[lod].count = UINT(verts.size());
+            skinnedLods[lod].stagingBytes = bytes;
+            skinnedLods[lod].dirty = true;
+            skinnedCopiesPending = true;
         }
     }
 
-    void uploadSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones) {
+    void stageSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones) {
+        pendingSkinnedInstances = instances;
+        pendingSkinnedBones = bones;
+        skinnedInstancesDirty = true;
+    }
+
+    void flushSkinnedInstances() {
+        if (!skinnedInstancesDirty) return;
+        skinnedInstancesDirty = false;
         skinnedDrawLods.clear();
-        if (instances.empty() || bones.empty()) return;
+        if (pendingSkinnedInstances.empty() || pendingSkinnedBones.empty()) return;
         auto uploadRaw = [&](Upload& target, const void* data, UINT64 bytes, const char* label) {
             if (target.capacity < bytes) {
                 const auto up = heap(D3D12_HEAP_TYPE_UPLOAD);
-                const auto desc = buffer(std::max<UINT64>(bytes, 256));
+                const UINT64 allocBytes = std::max<UINT64>({bytes, target.capacity * 2, 65536});
+                const auto desc = buffer(allocBytes);
                 require(device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(target.resource.ReleaseAndGetAddressOf())), label);
-                target.capacity = std::max<UINT64>(bytes, 256);
+                target.capacity = allocBytes;
             }
             void* ptr = nullptr; const D3D12_RANGE noRead{0, 0};
             require(target.resource->Map(0, &noRead, &ptr), label);
             std::memcpy(ptr, data, std::size_t(bytes));
-            target.resource->Unmap(0, nullptr);
+            const D3D12_RANGE written{0, SIZE_T(bytes)};
+            target.resource->Unmap(0, &written);
         };
-        uploadRaw(skinnedBoneUpload, bones.data(), UINT64(bones.size() * sizeof(GpuSkinMatrix)), "Upload skinned bone palette");
-        uploadRaw(skinnedInstanceUpload, instances.data(), UINT64(instances.size() * sizeof(GpuSkinnedInstance)), "Upload skinned instances");
-        skinnedDrawLods.reserve(instances.size());
-        for (const auto& inst : instances) skinnedDrawLods.push_back(std::min<UINT>(inst.lod, 2u));
+        uploadRaw(skinnedBoneUpload, pendingSkinnedBones.data(),
+                  UINT64(pendingSkinnedBones.size() * sizeof(GpuSkinMatrix)), "Upload skinned bone palette");
+        uploadRaw(skinnedInstanceUpload, pendingSkinnedInstances.data(),
+                  UINT64(pendingSkinnedInstances.size() * sizeof(GpuSkinnedInstance)), "Upload skinned instances");
+        skinnedDrawLods.reserve(pendingSkinnedInstances.size());
+        for (const auto& inst : pendingSkinnedInstances) skinnedDrawLods.push_back(std::min<UINT>(inst.lod, 2u));
     }
 
     void drawSkinned(bool shadowPass, bool wireframe) {
@@ -2393,9 +2430,20 @@ struct Dx12Renderer::Impl {
 
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
     ComPtr<ID3D12PipelineState> skinnedPipeline, skinnedWireframePipeline, skinnedShadowPipeline;
-    struct SkinnedLodBuffer { ComPtr<ID3D12Resource> resource; D3D12_VERTEX_BUFFER_VIEW view{}; UINT count{}; };
+    struct SkinnedLodBuffer {
+        ComPtr<ID3D12Resource> resource;
+        ComPtr<ID3D12Resource> staging;
+        D3D12_VERTEX_BUFFER_VIEW view{};
+        UINT count{};
+        UINT64 stagingBytes{};
+        bool dirty{};
+    };
     std::array<SkinnedLodBuffer, 3> skinnedLods{};
+    bool skinnedCopiesPending{};
     Upload skinnedBoneUpload, skinnedInstanceUpload;
+    std::vector<GpuSkinnedInstance> pendingSkinnedInstances;
+    std::vector<GpuSkinMatrix> pendingSkinnedBones;
+    bool skinnedInstancesDirty{};
     std::vector<UINT> skinnedDrawLods;
     ComPtr<ID3D12PipelineState> surfaceTransitionPipeline,depthTransitionPipeline,shadowTransitionPipeline;
     ComPtr<ID3D12CommandAllocator> allocator;
@@ -2430,7 +2478,7 @@ void Dx12Renderer::setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVerte
 }
 void Dx12Renderer::setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances,
                                        const std::vector<GpuSkinMatrix>& bones) {
-    impl_->uploadSkinnedInstances(instances, bones);
+    impl_->stageSkinnedInstances(instances, bones);
 }
 void Dx12Renderer::setCaptureResolution(unsigned width,unsigned height) {
     if (!width || !height || width>8192 || height>8192) throw std::invalid_argument("Invalid capture resolution");

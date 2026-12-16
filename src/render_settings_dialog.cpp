@@ -16,7 +16,7 @@ enum Field {
     TaaEnabled = 1280, TaaSamples, TaaFirst = 1290,
     TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320, VsyncEnabled=1330,
     SurfaceLayers=1340,SurfaceHeight,SurfaceMacro,SurfaceLod,SurfaceDetiling,SurfaceLimit,SurfacePaint,SurfaceFirst=1350,SurfaceEnabled=1360,
-    CameraGroundGuard=1370,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView
+    CameraGroundGuard=1370,CameraSurfaceMode,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView
 };
 struct DialogState {
     RenderSettings* settings;
@@ -101,6 +101,7 @@ void updateMemory(HWND dialog) {
 void writeSettings(HWND dialog, const RenderSettings& settings) {
     CheckDlgButton(dialog, VsyncEnabled, settings.vsyncEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog,CameraGroundGuard,settings.freeCameraGroundGuard?BST_CHECKED:BST_UNCHECKED);
+    CheckDlgButton(dialog,CameraSurfaceMode,settings.freeCameraSurfaceMode?BST_CHECKED:BST_UNCHECKED);
     writeFields(dialog,cameraParameters,CameraFirst,settings);
     CheckDlgButton(dialog, ShadowEnabled, settings.shadowsEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, AtmosphereEnabled, settings.atmosphereEnabled ? BST_CHECKED : BST_UNCHECKED);
@@ -242,8 +243,9 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         addControl(dialog,L"STATIC",L"Classic, Mars and Volcanic have separate palettes and geological rules.\n\nRandom tiles are spatially stable without TAA. Legacy is the original reference.\n\nP paints the terrain at screen center; Ctrl+P clears paint. Paint is a 3D volume and survives mesh/LOD replacement.",0,-1,220,156,190,82);
         state(dialog).buildingPage=CameraPage;
         addControl(dialog,L"BUTTON",L"Keep free camera above terrain [F4]",WS_TABSTOP|BS_AUTOCHECKBOX,CameraGroundGuard,18,40,380,12);
-        addFields(dialog,cameraParameters,CameraFirst,18,70);
-        addControl(dialog,L"STATIC",L"Prevents the free camera from entering solid terrain. Position is checked against both the procedural surface and loaded mesh. Movement segments also test the loaded terrain.\n\nTurn off for underground inspection. F4 toggles the same option.\n\nAlt (sphere) is altitude above the reference sphere. AGL (terrain) is clearance above the local terrain; a positive sphere altitude can still be underground.\n\nThis controls the camera only. It does not change rigid-body physics.",0,-1,18,104,380,120);
+        addControl(dialog,L"BUTTON",L"Planet-surface free camera controls [U]",WS_TABSTOP|BS_AUTOCHECKBOX,CameraSurfaceMode,18,59,380,12);
+        addFields(dialog,cameraParameters,CameraFirst,18,82);
+        addControl(dialog,L"STATIC",L"Ground guard prevents the free camera from entering solid terrain (checked against procedural surface and loaded mesh). Turn off or press F4 for underground inspection.\n\nPlanet-surface free camera aligns Up to the local planet normal so the horizon stays level, mouse yaw turns around planet up, WASD glides along the curved surface, and Q/E changes radial altitude. Press U or use Planet Free [U] on the toolbar.\n\nAlt (sphere) is altitude above the reference sphere; AGL (terrain) is clearance above local terrain.",0,-1,18,108,392,132);
         state(dialog).buildingPage = -1;
         addControl(dialog, L"STATIC", L"", 0, Status, 10, 255, 422, 11);
         addControl(dialog, L"BUTTON", L"Defaults", WS_TABSTOP | BS_PUSHBUTTON, Defaults, 10, 273, 58, 15);
@@ -267,6 +269,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     RenderSettings next = *state(dialog).settings;
     next.vsyncEnabled = IsDlgButtonChecked(dialog, VsyncEnabled) == BST_CHECKED;
     next.freeCameraGroundGuard=IsDlgButtonChecked(dialog,CameraGroundGuard)==BST_CHECKED;
+    next.freeCameraSurfaceMode=IsDlgButtonChecked(dialog,CameraSurfaceMode)==BST_CHECKED;
     next.surfaceLayers=IsDlgButtonChecked(dialog,SurfaceLayers)==BST_CHECKED;
     next.surfaceEnabled=IsDlgButtonChecked(dialog,SurfaceEnabled)==BST_CHECKED;
     next.surfaceHeightBlend=IsDlgButtonChecked(dialog,SurfaceHeight)==BST_CHECKED;

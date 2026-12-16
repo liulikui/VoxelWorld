@@ -36,6 +36,7 @@ inline constexpr std::array<const wchar_t*,unsigned(RenderDebug::Count)> renderD
 struct RenderSettings {
     bool vsyncEnabled{true};
     bool freeCameraGroundGuard{true};
+    bool freeCameraSurfaceMode{false};
     double cameraClearanceM{0.3};
     TerrainMaterial terrainMaterial{TerrainMaterial::Biplanar};
     MaterialAtlas materialAtlas{MaterialAtlas::Off};

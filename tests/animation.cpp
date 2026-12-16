@@ -2,6 +2,8 @@
 #include "voxel_glb.hpp"
 #include "voxel_wildlife.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <map>
@@ -18,9 +20,262 @@ void check(bool condition, const char* error) {
 
 int main(int argc, char** argv) {
     try {
-        // 1. Verify anatomical wildlife skeleton (31-joint Blender Lion GLB or 32-joint built-in wolf) & Motion Database.
+        // 1. Verify anatomical wildlife skeleton (SIGGRAPH 2018 MANN 66-joint Wolf, Blender Lion, or built-in wolf).
         const WolfAsset wolf = makeWolfAsset();
         check(wolf.skeleton.finalized() && wolf.skeleton.jointCount() >= 24, "wildlife skeleton has >= 24 finalized joints");
+        if (wolf.usingMann) {
+            check(wolf.mann.loaded() && wolf.mannBinding.valid, "SIGGRAPH 2018 MANN network & 27-bone binding loaded");
+            // Verify GLB non-joint ancestor transform (Wolf_Skeleton Rx(-90)) + +Y-forward orientation
+            const int jBecken = wolf.skeleton.findJoint("Becken");
+            const int jKopf = wolf.skeleton.findJoint("Kopf");
+            const int jKopf002 = wolf.skeleton.findJoint("Kopf.002");
+            const int jSchwanz2 = wolf.skeleton.findJoint("Schwanz.002");
+            const int jSchwanzEnd = wolf.skeleton.findJoint("Schwanz.003_end");
+            const int jPawR = wolf.skeleton.findJoint("Vorderpfote_R");
+            const int jPawL = wolf.skeleton.findJoint("Vorderpfote_L");
+            check(jBecken >= 0 && jKopf >= 0 && jSchwanz2 >= 0 && jPawR >= 0 && jPawL >= 0, "MANN wolf core joints exist");
+            auto bindPos = [&](int j) { return wolf.mannBinding.bindModels[std::size_t(j)].transformPoint({0, 0, 0}); };
+            const Vec bBecken = bindPos(jBecken), bKopf = bindPos(jKopf), bSchwanz2 = bindPos(jSchwanz2);
+            const Vec bPawR = bindPos(jPawR), bPawL = bindPos(jPawL);
+            check(bKopf.y > bBecken.y + 0.35 && bKopf.z > 0.35, "MANN wolf bind head faces +Y forward and +Z up");
+            check(bSchwanz2.y < bBecken.y - 0.10 && bSchwanz2.z > 0.20 && bSchwanz2.z < 0.50,
+                  "MANN wolf bind tail is behind pelvis at natural hip height");
+            check(bPawR.x > 0.03 && bPawL.x < -0.03 && bPawR.z < 0.05 && bPawL.z < 0.05,
+                  "MANN wolf bind paws have +X right, -X left, and rest near ground Z=0");
+            MannAgentState agent;
+            agent.initialize(wolf.mann);
+            for (int k = 0; k < 20; ++k) {
+                agent.step(wolf.mann, 1.0 / 60.0, 2.2, 0.15, {0.0, 1.0, 0.0, 0.0, 0.0, 0.0});
+            }
+            float gSum = 0.0f;
+            for (float gw : agent.lastGating) {
+                check(std::isfinite(gw) && gw >= 0.0f, "MANN gating weight finite & non-negative");
+                gSum += gw;
+            }
+            check(std::abs(gSum - 1.0f) < 1e-4f, "MANN gating weights sum to 1");
+            check(std::isfinite(agent.lastRootDeltaLocal.y) && agent.lastRootDeltaLocal.y > 0.0,
+                  "MANN predicts positive forward root motion when Move style is active");
+            SkinningPalette mannPal;
+            agent.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0.4, 0.1, 1.0, mannPal);
+            check(mannPal.skinMatrices.size() == wolf.skeleton.jointCount(), "MANN skinning palette matches skeleton");
+            auto posedPos = [&](const SkinningPalette& pal, int j) {
+                return pal.modelMatrices[std::size_t(j)].transformPoint({0, 0, 0});
+            };
+            if (jKopf002 >= 0) {
+                const double neckGap = length(posedPos(mannPal, jKopf) - posedPos(mannPal, jKopf002));
+                check(neckGap < 0.25, "MANN head stays attached to neck (Kopf.002)");
+            }
+            if (jSchwanzEnd >= 0) {
+                const Vec tailEnd = posedPos(mannPal, jSchwanzEnd);
+                const Vec pelvis = posedPos(mannPal, jBecken);
+                check(tailEnd.y < pelvis.y && tailEnd.z > 0.0 && tailEnd.z < 0.85,
+                      "MANN tail tip stays behind pelvis at natural height");
+            }
+            // Rigid FK invariant: every child bone keeps its exact bind-pose length (zero dislocation/stretching)
+            for (std::size_t ji = 0; ji < wolf.skeleton.jointCount(); ++ji) {
+                const int par = wolf.skeleton.joint(ji).parent;
+                if (par < 0) continue;
+                const double bindLen = length(wolf.mannBinding.bindModels[ji].transformPoint({0, 0, 0}) -
+                                              wolf.mannBinding.bindModels[std::size_t(par)].transformPoint({0, 0, 0}));
+                const double curLen = length(posedPos(mannPal, int(ji)) - posedPos(mannPal, par));
+                check(std::abs(curLen - bindLen) < 1e-4, "MANN rigid FK preserves exact bone length");
+            }
+
+            // GPU safety: the skinned VS reads t44 through an unchecked root SRV, so every
+            // joint index must address the instance palette, and the skinned mesh must stay
+            // finite and animal-sized (giant triangles would flood the rasterizer).
+            const std::size_t jointCount = wolf.skeleton.jointCount();
+            for (const auto& lod : wolf.meshLods) {
+                check(!lod.vertices.empty() && lod.vertices.size() % 3 == 0, "MANN LOD is a non-empty triangle list");
+                for (const auto& v : lod.vertices)
+                    for (int b = 0; b < 4; ++b)
+                        check(v.weights[std::size_t(b)] <= 1e-6f || v.joints[std::size_t(b)] < jointCount,
+                              "MANN LOD joint index addresses the skeleton palette");
+            }
+            auto skinnedExtent = [&](const SkinningPalette& pal) {
+                Vec lo{1e30, 1e30, 1e30}, hi{-1e30, -1e30, -1e30};
+                for (const auto& v : wolf.meshLods[0].vertices) {
+                    Vec p{};
+                    for (int b = 0; b < 4; ++b) {
+                        const float w = v.weights[std::size_t(b)];
+                        if (w > 1e-6f) p = p + pal.skinMatrices[v.joints[std::size_t(b)]].transformPoint(v.position) * double(w);
+                    }
+                    check(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z), "MANN skinned vertex is finite");
+                    lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+                    hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+                }
+                return std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z});
+            };
+            double maxExtent = 0.0;
+            MannAgentState roam;
+            roam.initialize(wolf.mann);
+            for (int k = 0; k < 900; ++k) {
+                const int phase = (k / 150) % 3;
+                const double speed = phase == 0 ? 0.0 : (phase == 1 ? 1.4 : 4.2);
+                const double turn = std::sin(k * 0.02);
+                const std::array<double, MannNetwork::kNumStyles> styles =
+                    phase == 0 ? std::array<double, MannNetwork::kNumStyles>{1, 0, 0, 0, 0, 0}
+                               : std::array<double, MannNetwork::kNumStyles>{0, 1, 0, 0, 0, 0};
+                roam.step(wolf.mann, 1.0 / 60.0, speed, turn, styles);
+                check(std::isfinite(roam.lastRootDeltaLocal.x) && std::isfinite(roam.lastRootDeltaLocal.y) &&
+                      std::abs(roam.lastRootDeltaLocal.x) + std::abs(roam.lastRootDeltaLocal.y) < 1.0,
+                      "MANN root motion per frame is finite and bounded");
+                if (k % 30 == 0) {
+                    SkinningPalette pal;
+                    roam.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0.3, 0.05, 1.0, pal);
+                    maxExtent = std::max(maxExtent, skinnedExtent(pal));
+                }
+            }
+            std::cout << "MANN skinned LOD0 max extent over 900 frames: " << maxExtent << " m\n";
+            check(maxExtent > 0.2 && maxExtent < 4.0, "MANN skinned wolf stays animal-sized");
+
+            // Stress-test realistic & adversarial steering transitions to ensure MANN never collapses,
+            // rears up, explodes trajectory velocity, or twists neck/head out of anatomical bounds.
+            const int jBrust = wolf.skeleton.findJoint("Brust");
+            check(jBrust >= 0, "MANN wolf Brust joint exists");
+            // Verify straight-line locomotion & Idle have zero persistent sideways spine/head twist.
+            {
+                auto verifyStraight = [&](const char* label, double spd, const std::array<double, 6>& sty) {
+                    MannAgentState st;
+                    st.initialize(wolf.mann, &wolf.mannBinding);
+                    for (int k = 0; k < 180; ++k) st.step(wolf.mann, 1.0 / 60.0, spd, 0.0, sty, &wolf.mannBinding);
+                    double avgPelvisX = 0, avgChestX = 0, avgHeadX = 0, avgPelvisYaw = 0, avgChestYaw = 0, avgHeadYaw = 0;
+                    constexpr int N = 120;
+                    for (int k = 0; k < N; ++k) {
+                        st.step(wolf.mann, 1.0 / 60.0, spd, 0.0, sty, &wolf.mannBinding);
+                        SkinningPalette pal;
+                        st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, pal);
+                        const int s0 = wolf.mannBinding.mannToSkel[0];
+                        const int s3 = wolf.mannBinding.mannToSkel[3];
+                        const int s5 = wolf.mannBinding.mannToSkel[5];
+                        avgPelvisX += posedPos(pal, s0).x;
+                        avgChestX  += posedPos(pal, s3).x;
+                        avgHeadX   += posedPos(pal, s5).x;
+                        const Vec f0 = pal.modelMatrices[s0].transformDirection({0, 1, 0});
+                        const Vec f3 = pal.modelMatrices[s3].transformDirection({0, 1, 0});
+                        const Vec f5 = pal.modelMatrices[s5].transformDirection({0, 1, 0});
+                        avgPelvisYaw += std::atan2(f0.x, f0.y) * (180.0 / 3.14159265);
+                        avgChestYaw  += std::atan2(f3.x, f3.y) * (180.0 / 3.14159265);
+                        avgHeadYaw   += std::atan2(f5.x, f5.y) * (180.0 / 3.14159265);
+                    }
+                    avgPelvisX /= N; avgChestX /= N; avgHeadX /= N;
+                    avgPelvisYaw /= N; avgChestYaw /= N; avgHeadYaw /= N;
+                    std::cout << "  Straight [" << label << "]: avgX(pelvis=" << avgPelvisX << ", chest=" << avgChestX
+                              << ", head=" << avgHeadX << ") avgYawDeg(pelvis=" << avgPelvisYaw
+                              << ", chest=" << avgChestYaw << ", head=" << avgHeadYaw << ")\n";
+                    check(std::abs(avgChestX) < 0.02 && std::abs(avgHeadX) < 0.025,
+                          "MANN wolf body and head stay centered during straight motion/idle");
+                    check(std::abs(avgPelvisYaw) < 8.0 && std::abs(avgChestYaw) < 8.0 && std::abs(avgHeadYaw) < 8.0,
+                          "MANN wolf pelvis, chest and head stay aligned forward during straight motion/idle");
+                };
+                verifyStraight("Walk1.1", 1.1, {0,1,0,0,0,0});
+                verifyStraight("Trot1.8", 1.8, {0,1,0,0,0,0});
+                verifyStraight("Gallop2.5", 2.5, {0,1,0,0,0,0});
+                verifyStraight("Idle", 0.0, {1,0,0,0,0,0});
+            }
+            auto verifyScenario = [&](const char* label, auto cmdFn, int frames) {
+                MannAgentState st;
+                st.initialize(wolf.mann, &wolf.mannBinding);
+                double maxChestMinusPelvisZ = -1e9, minChestMinusPelvisZ = 1e9;
+                double minPelvisZ = 1e9, maxPelvisZ = -1e9;
+                double maxFrontPawZ = -1e9, minHeadYMinusChestY = 1e9;
+                double maxTrajVel = 0.0;
+                for (int k = 0; k < frames; ++k) {
+                    double spd = 0.0, turn = 0.0, lookYaw = 0.0, lookPitch = 0.0, lookW = 0.0;
+                    std::array<double, MannNetwork::kNumStyles> sty{1, 0, 0, 0, 0, 0};
+                    cmdFn(k, spd, turn, sty, lookYaw, lookPitch, lookW);
+                    st.step(wolf.mann, 1.0 / 60.0, spd, turn, sty, &wolf.mannBinding);
+                    for (int t = 60; t < MannAgentState::kPoints; ++t) {
+                        maxTrajVel = std::max(maxTrajVel, length(st.traj[std::size_t(t)].vel));
+                    }
+                    SkinningPalette pal;
+                    st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, lookYaw, lookPitch, lookW, pal);
+                    const Vec pBecken = posedPos(pal, jBecken);
+                    const Vec pBrust = posedPos(pal, jBrust);
+                    const Vec pKopf = posedPos(pal, jKopf);
+                    const Vec pFR = posedPos(pal, jPawR);
+                    const Vec pFL = posedPos(pal, jPawL);
+                    const double dz = pBrust.z - pBecken.z;
+                    maxChestMinusPelvisZ = std::max(maxChestMinusPelvisZ, dz);
+                    minChestMinusPelvisZ = std::min(minChestMinusPelvisZ, dz);
+                    minPelvisZ = std::min(minPelvisZ, pBecken.z);
+                    maxPelvisZ = std::max(maxPelvisZ, pBecken.z);
+                    maxFrontPawZ = std::max(maxFrontPawZ, std::max(pFR.z, pFL.z));
+                    minHeadYMinusChestY = std::min(minHeadYMinusChestY, pKopf.y - pBrust.y);
+                }
+                std::cout << "  MANN scenario [" << label << "]: pelvisZ=[" << minPelvisZ << ", " << maxPelvisZ
+                          << "] chest-pelvis dZ=[" << minChestMinusPelvisZ << ", " << maxChestMinusPelvisZ
+                          << "] maxFrontPawZ=" << maxFrontPawZ << " min(headY-chestY)=" << minHeadYMinusChestY
+                          << " maxTrajVel=" << maxTrajVel << "\n";
+                check(minPelvisZ > 0.28 && maxPelvisZ < 0.60, "MANN pelvis stays at natural quadruped standing/running height");
+                check(minChestMinusPelvisZ > -0.08 && maxChestMinusPelvisZ < 0.11, "MANN spine stays level without rearing or collapsing");
+                check(maxFrontPawZ < 0.18, "MANN front paws stay within natural stride lift");
+                check(minHeadYMinusChestY > 0.08, "MANN head stays naturally in front of chest under LookAt");
+                check(maxTrajVel < 3.5, "MANN future trajectory velocity remains bounded");
+            };
+            verifyScenario("Idle", [](int, double& s, double& t, auto& st, double&, double&, double&) {
+                s = 0.0; t = 0.0; st = {1,0,0,0,0,0};
+            }, 240);
+            verifyScenario("StraightGallopToSuddenStop", [](int k, double& s, double& t, auto& st, double&, double&, double&) {
+                if (k < 240) { s = 2.5; t = 0.0; st = {0,1,0,0,0,0}; }
+                else { s = 0.0; t = 0.0; st = {1,0,0,0,0,0}; }
+            }, 480);
+            verifyScenario("FleeSharpTurn", [](int, double& s, double& t, auto& st, double& ly, double& lp, double& lw) {
+                s = 2.5; t = 1.0; st = {0,1,0,0,0,0}; ly = 1.2; lp = 0.4; lw = 0.35;
+            }, 300);
+            verifyScenario("AlertTurnToFleeToIdle", [](int k, double& s, double& t, auto& st, double& ly, double& lp, double& lw) {
+                if (k < 120) { s = 0.55; t = 1.0; st = {0,1,0,0,0,0}; ly = 1.3; lp = 0.6; lw = 1.0; }
+                else if (k < 240) { s = 0.0; t = 0.0; st = {1,0,0,0,0,0}; ly = 1.3; lp = 0.75; lw = 1.0; }
+                else if (k < 420) { s = 2.5; t = -1.0; st = {0,1,0,0,0,0}; ly = -1.3; lp = 0.3; lw = 0.35; }
+                else { s = 0.0; t = 0.0; st = {1,0,0,0,0,0}; ly = 0.0; lp = 0.0; lw = 0.0; }
+            }, 600);
+            verifyScenario("RapidAlternatingTurns", [](int k, double& s, double& t, auto& st, double&, double&, double&) {
+                s = 2.2; t = ((k / 20) % 2 == 0) ? 1.0 : -1.0; st = {0,1,0,0,0,0};
+            }, 400);
+            verifyScenario("IdleSharpLookAt", [](int, double& s, double& t, auto& st, double& ly, double& lp, double& lw) {
+                s = 0.0; t = 1.0; st = {1,0,0,0,0,0}; ly = 1.3; lp = 0.75; lw = 1.0;
+            }, 240);
+            verifyScenario("RandomChaos1800", [](int k, double& s, double& t, auto& st, double& ly, double& lp, double& lw) {
+                const int blk = (k / 75) % 6;
+                if (blk == 0) { s = 0.0; t = 0.0; st = {1,0,0,0,0,0}; }
+                else if (blk == 1) { s = 2.5; t = 0.9; st = {0,1,0,0,0,0}; }
+                else if (blk == 2) { s = 1.2; t = -0.8; st = {0,1,0,0,0,0}; }
+                else if (blk == 3) { s = 0.0; t = 0.0; st = {1,0,0,0,0,0}; }
+                else if (blk == 4) { s = 2.5; t = 0.0; st = {0,1,0,0,0,0}; }
+                else { s = 0.6; t = 1.0; st = {0,1,0,0,0,0}; }
+                ly = std::sin(k * 0.07) * 1.2; lp = std::cos(k * 0.05) * 0.5; lw = 0.8;
+            }, 1800);
+
+            // End-to-end WildlifeManager GPU update stress test with close-range Invoker chasing wolves
+            {
+                const Planet ecologyPlanet(42, TerrainPreset::Ecology);
+                const Vec site = ecologyPlanet.surface(ecologyPlanet.ecologySite(Biome::Grassland));
+                const Vec up = unit(site);
+                const Vec east = unit(cross(std::abs(up.z) < 0.9 ? Vec{0, 0, 1} : Vec{1, 0, 0}, up));
+                const Vec north = unit(cross(up, east));
+                WildlifeManager wildlife(ecologyPlanet, 42, 4);
+                std::vector<GpuSkinnedInstance> gpuInst;
+                std::vector<GpuSkinMatrix> gpuBones;
+                for (int frame = 0; frame < 360; ++frame) {
+                    const double ang = frame * 0.025;
+                    const Vec inv = ecologyPlanet.surface(unit(site + (east * std::cos(ang) + north * std::sin(ang)) * 12.0));
+                    const auto st = wildlife.updateGpu({inv}, {inv}, 1.0 / 60.0, gpuInst, gpuBones);
+                    if (frame > 5) {
+                        check(st.activeWolves >= 3 && gpuInst.size() == st.activeWolves, "MANN wildlife spawns and emits GPU instances");
+                        for (const auto& gm : gpuBones) {
+                            for (float v : gm.m) check(std::isfinite(v), "MANN GPU skin matrix is finite");
+                        }
+                    }
+                }
+            }
+
+            std::cout << "SIGGRAPH 2018 MANN verified: " << wolf.skeleton.jointCount() << " joints, "
+                      << (wolf.meshLods[0].vertices.size() / 3) << " LOD0 / "
+                      << (wolf.meshLods[1].vertices.size() / 3) << " LOD1 / "
+                      << (wolf.meshLods[2].vertices.size() / 3) << " LOD2 tris, forward step="
+                      << agent.lastRootDeltaLocal.y << " m/frame.\n";
+            return 0;
+        }
         check(wolf.motionDb.frameCount() >= 100, "Motion Matching database has >= 100 sampled frames");
         const std::size_t tri0 = wolf.meshLods[0].vertices.size() / 3;
         const std::size_t tri1 = wolf.meshLods[1].vertices.size() / 3;

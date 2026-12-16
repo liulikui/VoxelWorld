@@ -192,8 +192,9 @@ struct DecodedImage {
 bool decodeImageBytes(const std::uint8_t* data, std::size_t size, DecodedImage& out) {
 #ifdef _WIN32
     if (!data || size == 0) return false;
-    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool didInit = SUCCEEDED(hrInit);
+    // Use STA to stay compatible with Win32 UI threads; RPC_E_CHANGED_MODE means COM is already initialized.
+    const HRESULT hrInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool didInit = (hrInit == S_OK || hrInit == S_FALSE);
     bool ok = false;
     {
         Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
@@ -309,6 +310,23 @@ Transform nodeLocalTransform(const JsonVal& node) {
     return t;
 }
 
+Transform composeTransform(const Transform& parent, const Transform& child) {
+    Transform out;
+    const Vec scaledChildT{
+        parent.scale.x * child.translation.x,
+        parent.scale.y * child.translation.y,
+        parent.scale.z * child.translation.z,
+    };
+    out.translation = parent.translation + parent.rotation.rotate(scaledChildT);
+    out.rotation = (parent.rotation * child.rotation).normalized();
+    out.scale = {
+        parent.scale.x * child.scale.x,
+        parent.scale.y * child.scale.y,
+        parent.scale.z * child.scale.z,
+    };
+    return out;
+}
+
 std::uint32_t packVertexColor(Vec rgb, std::uint32_t code = kFurMaterialCode) {
     auto byte = [](double v) -> std::uint32_t {
         return std::uint32_t(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
@@ -318,17 +336,23 @@ std::uint32_t packVertexColor(Vec rgb, std::uint32_t code = kFurMaterialCode) {
 
 // Converts Blender/glTF right-handed (+X right, +Y up, -Z forward) -> VoxelWorld (+X right, +Y forward, +Z up)
 // using exact Rx(+90 deg): (x, y, z)_gltf -> (x, -z, y)_voxel (det = +1).
-Vec convertPos(Vec p, bool yUpToZUp) { return yUpToZUp ? Vec{p.x, -p.z, p.y} : p; }
-Quat convertRootQuat(Quat q, bool yUpToZUp) {
-    if (!yUpToZUp) return q;
-    const Quat c = Quat::fromAxisAngle({1, 0, 0}, 1.57079632679489661923).normalized();
+// When rotateYaw180=true (for +Z-forward glTF assets), applies Rz(180 deg) * Rx(+90 deg): (x, y, z) -> (-x, z, y) (det = +1).
+Vec convertPos(Vec p, bool yUpToZUp, bool rotateYaw180) {
+    Vec r = yUpToZUp ? Vec{p.x, -p.z, p.y} : p;
+    if (rotateYaw180) r = {-r.x, -r.y, r.z};
+    return r;
+}
+Quat convertRootQuat(Quat q, bool yUpToZUp, bool rotateYaw180) {
+    Quat c = Quat::identity();
+    if (yUpToZUp) c = Quat::fromAxisAngle({1, 0, 0}, 1.57079632679489661923).normalized();
+    if (rotateYaw180) c = (Quat::fromAxisAngle({0, 0, 1}, 3.14159265358979323846) * c).normalized();
     return (c * q).normalized();
 }
 
 }  // namespace
 
 bool loadGlbSkinnedAsset(const std::string& path, GlbSkinnedAsset& outAsset,
-                         bool convertYUpToZUp, std::string* outError) {
+                         bool convertYUpToZUp, std::string* outError, bool rotateYaw180) {
     auto fail = [&](const std::string& msg) {
         if (outError) *outError = msg;
         return false;
@@ -426,13 +450,18 @@ bool loadGlbSkinnedAsset(const std::string& path, GlbSkinnedAsset& outAsset,
     outAsset = {};
     outAsset.sourcePath = path;
     for (const int nodeIdx : orderedNodes) {
-        int p = nodeParent[std::size_t(nodeIdx)];
-        while (p >= 0 && nodeToSkelJoint.find(p) == nodeToSkelJoint.end()) p = nodeParent[std::size_t(p)];
-        const int parentSkel = (p >= 0) ? nodeToSkelJoint[p] : -1;
+        // Fold any non-joint ancestor transforms (e.g. an Armature wrapper node with Rx(-90 deg))
+        // between this joint and its nearest joint ancestor so bind models match skin.inverseBindMatrices.
         Transform local = nodeLocalTransform(nodes->arr[std::size_t(nodeIdx)]);
-        if (parentSkel < 0 && convertYUpToZUp) {
-            local.translation = convertPos(local.translation, true);
-            local.rotation = convertRootQuat(local.rotation, true);
+        int p = nodeParent[std::size_t(nodeIdx)];
+        while (p >= 0 && nodeToSkelJoint.find(p) == nodeToSkelJoint.end()) {
+            local = composeTransform(nodeLocalTransform(nodes->arr[std::size_t(p)]), local);
+            p = nodeParent[std::size_t(p)];
+        }
+        const int parentSkel = (p >= 0) ? nodeToSkelJoint[p] : -1;
+        if (parentSkel < 0 && (convertYUpToZUp || rotateYaw180)) {
+            local.translation = convertPos(local.translation, convertYUpToZUp, rotateYaw180);
+            local.rotation = convertRootQuat(local.rotation, convertYUpToZUp, rotateYaw180);
         }
         std::string jName = nodes->arr[std::size_t(nodeIdx)].getStr("name");
         if (jName.empty()) jName = "Joint_" + std::to_string(nodeIdx);
@@ -496,9 +525,9 @@ bool loadGlbSkinnedAsset(const std::string& path, GlbSkinnedAsset& outAsset,
 
             auto makeVert = [&](std::size_t vi) -> SkinnedVertex {
                 SkinnedVertex v{};
-                v.position = convertPos({posV.readScalar(vi, 0), posV.readScalar(vi, 1), posV.readScalar(vi, 2)}, convertYUpToZUp);
+                v.position = convertPos({posV.readScalar(vi, 0), posV.readScalar(vi, 1), posV.readScalar(vi, 2)}, convertYUpToZUp, rotateYaw180);
                 if (hasNorm && vi < normV.count) {
-                    v.normal = unit(convertPos({normV.readScalar(vi, 0), normV.readScalar(vi, 1), normV.readScalar(vi, 2)}, convertYUpToZUp), {0, 0, 1});
+                    v.normal = unit(convertPos({normV.readScalar(vi, 0), normV.readScalar(vi, 1), normV.readScalar(vi, 2)}, convertYUpToZUp, rotateYaw180), {0, 0, 1});
                 }
                 Vec rgb = baseColorFactor;
                 if (baseTex && hasUv && vi < uvV.count) {
@@ -594,12 +623,12 @@ bool loadGlbSkinnedAsset(const std::string& path, GlbSkinnedAsset& outAsset,
                     clip.duration = std::max(clip.duration, t);
                     if (pathStr == "translation" && outV.numComponents == 3) {
                         Vec v{outV.readScalar(k, 0), outV.readScalar(k, 1), outV.readScalar(k, 2)};
-                        if (isRoot && convertYUpToZUp) v = convertPos(v, true);
+                        if (isRoot && (convertYUpToZUp || rotateYaw180)) v = convertPos(v, convertYUpToZUp, rotateYaw180);
                         cd.tTimes.push_back(t);
                         cd.tVals.push_back(v);
                     } else if (pathStr == "rotation" && outV.numComponents == 4) {
                         Quat q = Quat{outV.readScalar(k, 0), outV.readScalar(k, 1), outV.readScalar(k, 2), outV.readScalar(k, 3)}.normalized();
-                        if (isRoot && convertYUpToZUp) q = convertRootQuat(q, true);
+                        if (isRoot && (convertYUpToZUp || rotateYaw180)) q = convertRootQuat(q, convertYUpToZUp, rotateYaw180);
                         cd.rTimes.push_back(t);
                         cd.rVals.push_back(q);
                     } else if (pathStr == "scale" && outV.numComponents == 3) {
