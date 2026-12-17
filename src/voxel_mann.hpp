@@ -73,9 +73,15 @@ struct MannSkeletonBinding {
     std::array<Vec, MannNetwork::kNumJoints> idleBonePosUnity;
     std::array<Vec, MannNetwork::kNumJoints> idleBoneFwdUnity;
     std::array<Vec, MannNetwork::kNumJoints> idleBoneUpUnity;
+    // Exact sole calibration: distance from each paw joint {FR=9, FL=14, HR=19, HL=23} down to the
+    // mesh paw pad bottom, plus vertical root drop compensating FK leg bend in standing Idle so paws
+    // rest flush at Z=0 without floating (while preserving airborne gallop suspension).
+    std::array<double, 4> pawSoleClearance{0.006, 0.006, 0.017, 0.017};
+    double idleGroundOffset{0.0};
 };
 
-MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const MannNetwork& network);
+MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const MannNetwork& network,
+                                             const SkinnedMesh* bindMesh = nullptr);
 
 // Per-agent autoregressive 60 Hz MANN quadruped controller (direct port of BioAnimation_Wolf.cs).
 struct MannAgentState {

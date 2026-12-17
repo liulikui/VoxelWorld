@@ -981,7 +981,7 @@ WolfAsset makeWolfAsset() {
         if (loadGlbSkinnedAsset(glbPath, glb, true, nullptr, true) && glb.skeleton.jointCount() > 0 && !glb.mesh.vertices.empty() &&
             asset.mann.load(binPath)) {
             asset.skeleton = std::move(glb.skeleton);
-            asset.mannBinding = buildMannSkeletonBinding(asset.skeleton, asset.mann);
+            asset.mannBinding = buildMannSkeletonBinding(asset.skeleton, asset.mann, &glb.mesh);
             if (asset.mannBinding.valid) {
                 asset.usingMann = true;
                 asset.meshLods[0] = std::move(glb.mesh);
@@ -1164,7 +1164,7 @@ bool WildlifeManager::isGrasslandBiomeAt(Vec dir, double elevation) const {
     if (planet_.preset() != TerrainPreset::Ecology) return false;
     const auto climate = planet_.climate(dir, elevation);
     const Biome biome = climate.biome();
-    if (biome != Biome::Grassland && biome != Biome::Forest) return false;
+    if (biome != Biome::Grassland && biome != Biome::Forest && biome != Biome::Gobi) return false;
     const auto bands = vegetationElevationBands(climate, elevation);
     return bands.grass > 0.35;
 }
@@ -1359,6 +1359,7 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
             }
             const Vec spawnPos = spawnDir * (planetRadius + memberElev);
             const Vec sUp = unit(spawnPos);
+            const Vec sNormal = planet_.sampleSurface(spawnDir, 0.0, true).normal;
             Vec sEast, sNorth;
             tangentFrame(sUp, sEast, sNorth);
             const double heading = randUnit(tileRng) * kTau;
@@ -1372,6 +1373,7 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
             agent.position = spawnPos;
             agent.homePos = packCenter;
             agent.up = sUp;
+            agent.groundNormal = (dot(sNormal, sUp) > 0.80) ? sNormal : sUp;
             agent.forward = unit(sEast * std::cos(heading) + sNorth * std::sin(heading));
             agent.waypoint = initialWaypoint;
             // wolf_mann.glb raw shoulder height is ~0.40 m (medium dog); 1.95x yields true adult grey wolf
@@ -1858,10 +1860,13 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         inst.procedural.tailSwingPitch = w.tailPitch;
         inst.procedural.earBounce = w.earBounce;
 
+        const Vec renderUp = (asset_.usingMann && dot(w.groundNormal, up) > 0.5) ? w.groundNormal : up;
+        const Vec renderFwd = unit(newFwd - renderUp * dot(newFwd, renderUp), newFwd);
+        const Vec renderRight = unit(cross(renderFwd, renderUp));
         inst.worldOrigin = w.position;
-        inst.worldRight = right;
-        inst.worldForward = newFwd;
-        inst.worldUp = up;
+        inst.worldRight = renderRight;
+        inst.worldForward = renderFwd;
+        inst.worldUp = renderUp;
         inst.worldScale = w.scale;
     }
 }
@@ -2039,11 +2044,26 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                             w.actualWorldSpeed += (instSpd - w.actualWorldSpeed) * (1.0 - std::exp(-10.0 * clampedDt));
                         }
 
-                        const Vec finalRight = unit(cross(w.forward, w.up));
+                        // Smoothly align render orientation to local terrain slope normal so front and hind paws
+                        // both stay flush on hillsides as well as flat Gobi/grassland plains (clamped to <= 30 deg).
+                        const auto gSurf = planet_.sampleSurface(w.up, 0.0, true);
+                        Vec targetN = gSurf.normal;
+                        const double cosTilt = std::clamp(dot(targetN, w.up), -1.0, 1.0);
+                        if (cosTilt < 0.866) {
+                            Vec tang = unit(targetN - w.up * cosTilt, {1, 0, 0});
+                            targetN = unit(w.up * 0.866 + tang * 0.500, w.up);
+                        }
+                        if (dot(w.groundNormal, w.up) < 0.5) w.groundNormal = targetN;
+                        else if (clampedDt > 0.0) {
+                            w.groundNormal = unit(w.groundNormal + (targetN - w.groundNormal) * (1.0 - std::exp(-10.0 * clampedDt)), w.up);
+                        }
+                        const Vec renderUp = w.groundNormal;
+                        const Vec renderFwd = unit(w.forward - renderUp * dot(w.forward, renderUp), w.forward);
+                        const Vec renderRight = unit(cross(renderFwd, renderUp));
                         inst.worldOrigin = w.position;
-                        inst.worldRight = finalRight;
-                        inst.worldForward = w.forward;
-                        inst.worldUp = w.up;
+                        inst.worldRight = renderRight;
+                        inst.worldForward = renderFwd;
+                        inst.worldUp = renderUp;
                         inst.worldScale = w.scale;
                     }
                 });

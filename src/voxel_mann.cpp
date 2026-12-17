@@ -549,7 +549,8 @@ void MannNetwork::predictBatch(std::size_t count, const float* xInBatch, float* 
     }
 }
 
-MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const MannNetwork& network) {
+MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const MannNetwork& network,
+                                             const SkinnedMesh* bindMesh) {
     MannSkeletonBinding b;
     if (!skeleton.finalized() || !network.loaded()) return b;
 
@@ -694,6 +695,36 @@ MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const Man
     b.tailTipSkel = skeleton.findJoint("Schwanz.003");
 
     b.valid = (matched >= 24);
+    if (b.valid) {
+        // Compute exact paw-joint to paw-pad-bottom thickness from the loaded mesh (or bind default).
+        double bindMinVertZ = 0.002;
+        if (bindMesh && !bindMesh->vertices.empty()) {
+            bindMinVertZ = 1e30;
+            for (const auto& v : bindMesh->vertices) bindMinVertZ = std::min(bindMinVertZ, v.position.z);
+        }
+        constexpr std::array<int, 4> kPawMann{9, 14, 19, 23}; // FR, FL, HR, HL
+        for (int p = 0; p < 4; ++p) {
+            const int mi = kPawMann[std::size_t(p)];
+            b.pawSoleClearance[std::size_t(p)] = std::clamp(b.bindPosVoxel[std::size_t(mi)].z - bindMinVertZ, 0.002, 0.040);
+        }
+        // Measure exact vertical sole height in the converged standing Idle FK pose so buildSkinningPalette
+        // seats all four paw pads flush on Z=0 instead of floating from bent-knee FK shortening.
+        b.idleGroundOffset = 0.0;
+        MannAgentState calib;
+        calib.initialize(network, &b);
+        SkinningPalette calibPal;
+        calib.buildSkinningPalette(skeleton, b, 0.0, 0.0, 0.0, calibPal);
+        double minSoleZ = 1e30;
+        for (int p = 0; p < 4; ++p) {
+            const int si = b.mannToSkel[std::size_t(kPawMann[std::size_t(p)])];
+            if (si >= 0 && std::size_t(si) < calibPal.modelMatrices.size()) {
+                minSoleZ = std::min(minSoleZ, calibPal.modelMatrices[std::size_t(si)].m[2][3] - b.pawSoleClearance[std::size_t(p)]);
+            }
+        }
+        if (std::isfinite(minSoleZ) && minSoleZ > 0.0 && minSoleZ < 0.12) {
+            b.idleGroundOffset = minSoleZ;
+        }
+    }
     return b;
 }
 
@@ -1216,14 +1247,14 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
                 rDelta = lookRot * rDelta;
             }
 
-            // Root bone (Becken) takes MANN's pelvic translation delta; all child bones attach
-            // rigidly to their parent joint's FK endpoint so bone lengths never stretch or dislocate.
+            // Root bone (Becken) takes MANN's pelvic translation delta; in standing Idle (idleW -> 1),
+            // apply calibrated idleGroundOffset so bent-knee Idle legs rest flush on Z=0 without
+            // over-dropping Walk/Trot/Gallop (whose MANN pelvis height already seats stance paws at Z=0).
             Vec pV = (joint.parent >= 0)
                 ? outPalette.modelMatrices[std::size_t(joint.parent)].transformPoint(joint.bindLocal.translation)
-                : (binding.bindPosVoxel[mi] + (unityToVoxel(pU) - binding.meanPosVoxel[mi]));
+                : (binding.bindPosVoxel[mi] + (unityToVoxel(pU) - binding.meanPosVoxel[mi]) - Vec{0.0, 0.0, binding.idleGroundOffset * idleW});
             if (mannIdx == 0) {
                 if (idleW > 1e-3) {
-                    pV.z += 0.0045 * breath * idleW;
                     pV.x += 0.0055 * swayWave * idleW;
                 }
                 if (std::abs(bankRoll) > 1e-5) {
@@ -1239,7 +1270,8 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             const bool isFrontPaw = (mannIdx == 9 || mannIdx == 10 || mannIdx == 14 || mannIdx == 15);
             const bool isHindPaw  = (mannIdx == 19 || mannIdx == 23);
             if (isFrontPaw || isHindPaw) {
-                const double pawLift = std::clamp((pV.z - 0.025) / 0.14, 0.0, 1.0);
+                const double soleClear = isFrontPaw ? binding.pawSoleClearance[0] : binding.pawSoleClearance[2];
+                const double pawLift = std::clamp(((pV.z - soleClear) - 0.015) / 0.14, 0.0, 1.0);
                 // Extract clean sagittal flexion pitch from MANN's delta rotation, clamped to anatomical paw range,
                 // while zeroing out lateral roll/yaw twist so paws never bend sideways like a banana.
                 const Vec pitchedFwd = rDelta.transformDirection({0.0, 1.0, 0.0});
@@ -1288,18 +1320,31 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
         }
     }
 
-    // Ground clamp: prevent planted paws from dipping below Z=0 while preserving airborne gallop lift.
+    // Ground contact clamp using exact per-paw sole clearance:
+    //  - Never let any paw pad sink below Z = 0.0.
+    //  - During standing Idle / Walk / Trot stance (when not in airborne gallop flight), gently settle
+    //    any tiny residual gap (< 2.2 cm) so planted paw pads meet the ground shadow flush with zero hover.
     constexpr std::array<int, 4> kPawMannIndices{9, 14, 19, 23}; // Vorderpfote_R/L, Pfote2_R/L
-    double minPawZ = 1e9;
-    for (int pm : kPawMannIndices) {
-        const int si = binding.mannToSkel[std::size_t(pm)];
+    double minSoleZ = 1e9;
+    for (int p = 0; p < 4; ++p) {
+        const int si = binding.mannToSkel[std::size_t(kPawMannIndices[std::size_t(p)])];
         if (si >= 0 && std::size_t(si) < count) {
-            minPawZ = std::min(minPawZ, outPalette.modelMatrices[std::size_t(si)].m[2][3]);
+            minSoleZ = std::min(minSoleZ, outPalette.modelMatrices[std::size_t(si)].m[2][3] - binding.pawSoleClearance[std::size_t(p)]);
         }
     }
-    const double groundLift = (minPawZ < 0.008) ? (0.008 - minPawZ) : 0.0;
+    double groundShift = 0.0;
+    if (minSoleZ < 0.0) {
+        groundShift = -minSoleZ;
+    } else if (binding.idleGroundOffset > 1e-4 && minSoleZ < 0.036) {
+        // In standing Idle, Walk, and Trot (no airborne flight phase), settle any residual positive sole
+        // gap so the lowest stance paw pad always meets the ground flush (0.0 cm hover) while keeping
+        // relative paw lift between stance and swing paws 100% intact. Fades cleanly to 0 for airborne Gallop!
+        const double nonGallop = std::clamp(1.0 - (smoothedRootSpd - 1.95) / 0.55, 0.0, 1.0);
+        const double settleW = std::max(idleW, nonGallop);
+        if (settleW > 1e-3) groundShift = -minSoleZ * settleW;
+    }
     for (std::size_t i = 0; i < count; ++i) {
-        if (groundLift > 0.0) outPalette.modelMatrices[i].m[2][3] += groundLift;
+        if (std::abs(groundShift) > 1e-7) outPalette.modelMatrices[i].m[2][3] += groundShift;
         outPalette.skinMatrices[i] = outPalette.modelMatrices[i] * skeleton.joint(i).invBindModel;
     }
 }
@@ -1332,13 +1377,11 @@ void MannAgentState::lockRootDeltaToContacts(const MannSkeletonBinding& binding,
     };
 
     double sumW = 0.0, sumDx = 0.0, sumDy = 0.0;
-    // Compute each paw's height above its own bind-pose ground rest height so both front and hind paws
-    // lock cleanly during stance, weighted strongly toward the lowest planted paw(s).
+    // Compute each paw's sole height above ground (Z=0) using its calibrated sole clearance.
     std::array<double, 4> pawLift{};
     double minLift = 1e9;
     for (int p = 0; p < 4; ++p) {
-        const int mi = kPawMannIndices[std::size_t(p)];
-        const double restZ = std::max(0.008, binding.bindPosVoxel[std::size_t(mi)].z);
+        const double restZ = binding.pawSoleClearance[std::size_t(p)];
         const double hz = std::max(curPaws[std::size_t(p)].z, prevPawLocal[std::size_t(p)].z);
         pawLift[std::size_t(p)] = hz - restZ;
         minLift = std::min(minLift, pawLift[std::size_t(p)]);

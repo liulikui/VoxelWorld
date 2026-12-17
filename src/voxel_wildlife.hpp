@@ -135,6 +135,7 @@ private:
         Vec homePos{};
         Vec forward{0, 1, 0};
         Vec up{0, 0, 1};
+        Vec groundNormal{0, 0, 1};
         Vec waypoint{};
         double speed{};
         double prevSpeed{};

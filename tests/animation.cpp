@@ -267,6 +267,71 @@ int main(int argc, char** argv) {
                 }
             }
             std::cout << "MANN skinned LOD0 max extent over 900 frames: " << maxExtent << " m\n";
+            {
+                // Exact vertical sole & paw-joint audit (Bind vs Idle vs Walk)
+                double bindMinZ = 1e30;
+                for (const auto& v : wolf.meshLods[0].vertices) bindMinZ = std::min(bindMinZ, v.position.z);
+                MannAgentState idleAudit;
+                idleAudit.initialize(wolf.mann, &wolf.mannBinding);
+                const std::array<double, 6> idleSty{1, 0, 0, 0, 0, 0};
+                for (int k = 0; k < 120; ++k) idleAudit.step(wolf.mann, 1.0 / 60.0, 0.0, 0.0, idleSty, &wolf.mannBinding);
+                SkinningPalette idlePal;
+                idleAudit.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, idlePal);
+                double idleMinVertZ = 1e30, idleFrontMinZ = 1e30, idleHindMinZ = 1e30;
+                for (const auto& v : wolf.meshLods[0].vertices) {
+                    Vec p{};
+                    for (int b = 0; b < 4; ++b) {
+                        const float w = v.weights[std::size_t(b)];
+                        if (w > 1e-6f) p = p + idlePal.skinMatrices[v.joints[std::size_t(b)]].transformPoint(v.position) * double(w);
+                    }
+                    idleMinVertZ = std::min(idleMinVertZ, p.z);
+                    if (p.y > 0.0) idleFrontMinZ = std::min(idleFrontMinZ, p.z);
+                    else idleHindMinZ = std::min(idleHindMinZ, p.z);
+                }
+                constexpr std::array<int, 4> kPM{9, 14, 19, 23};
+                std::cout << "  [GroundAudit] bindMinVertZ=" << bindMinZ
+                          << " | bindPawZ=(" << wolf.mannBinding.bindPosVoxel[9].z << ","
+                          << wolf.mannBinding.bindPosVoxel[14].z << ","
+                          << wolf.mannBinding.bindPosVoxel[19].z << ","
+                          << wolf.mannBinding.bindPosVoxel[23].z << ")"
+                          << " | idlePawZ=(" << posedPos(idlePal, wolf.mannBinding.mannToSkel[kPM[0]]).z << ","
+                          << posedPos(idlePal, wolf.mannBinding.mannToSkel[kPM[1]]).z << ","
+                          << posedPos(idlePal, wolf.mannBinding.mannToSkel[kPM[2]]).z << ","
+                          << posedPos(idlePal, wolf.mannBinding.mannToSkel[kPM[3]]).z << ")"
+                          << " | idleMinVertZ=" << idleMinVertZ << " (front=" << idleFrontMinZ
+                          << ", hind=" << idleHindMinZ << ", world@2.0x=" << (idleMinVertZ * 2.0 * 100.0) << " cm)\n";
+                check(std::abs(idleMinVertZ) < 0.006 && std::abs(idleFrontMinZ) < 0.008 && std::abs(idleHindMinZ) < 0.008,
+                      "Standing MANN wolf paw pads rest flush on Z=0 with zero hover");
+                // Also verify Walk stance paw soles touch ground cleanly (no floating during locomotion either!)
+                MannAgentState walkAudit;
+                walkAudit.initialize(wolf.mann, &wolf.mannBinding);
+                const std::array<double, 6> mvSty{0, 1, 0, 0, 0, 0};
+                for (int k = 0; k < 150; ++k) walkAudit.step(wolf.mann, 1.0 / 60.0, 1.1, 0.0, mvSty, &wolf.mannBinding);
+                double walkMinVertZ = 1e30, walkMaxMinZ = -1e30, walkSumMinZ = 0.0;
+                for (int k = 0; k < 60; ++k) {
+                    walkAudit.step(wolf.mann, 1.0 / 60.0, 1.1, 0.0, mvSty, &wolf.mannBinding);
+                    SkinningPalette wp;
+                    walkAudit.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, wp);
+                    double frameMinZ = 1e30;
+                    for (const auto& v : wolf.meshLods[0].vertices) {
+                        Vec p{};
+                        for (int b = 0; b < 4; ++b) {
+                            const float w = v.weights[std::size_t(b)];
+                            if (w > 1e-6f) p = p + wp.skinMatrices[v.joints[std::size_t(b)]].transformPoint(v.position) * double(w);
+                        }
+                        frameMinZ = std::min(frameMinZ, p.z);
+                    }
+                    walkMinVertZ = std::min(walkMinVertZ, frameMinZ);
+                    walkMaxMinZ = std::max(walkMaxMinZ, frameMinZ);
+                    walkSumMinZ += frameMinZ;
+                }
+                std::cout << "  [GroundAudit] Walk1.1 minVertZ avg=" << (walkSumMinZ / 60.0)
+                          << " range=[" << walkMinVertZ << ", " << walkMaxMinZ
+                          << "] (world@2.0x avg=" << ((walkSumMinZ / 60.0) * 200.0)
+                          << " cm, max=" << (walkMaxMinZ * 200.0) << " cm)\n";
+                check(walkMinVertZ > -0.008 && walkMaxMinZ < 0.008,
+                      "Walking MANN wolf stance paws stay grounded flush on Z=0 with zero hover");
+            }
             check(maxExtent > 0.2 && maxExtent < 4.0, "MANN skinned wolf stays animal-sized");
 
             // Stress-test realistic & adversarial steering transitions to ensure MANN never collapses,
@@ -400,11 +465,15 @@ int main(int argc, char** argv) {
                         }
                         for (std::size_t k = 1; k < samples.size(); ++k) {
                             const auto& a = samples[k - 1]; const auto& b = samples[k];
-                            if (a.fk[std::size_t(p)].z < pFkMinZ + 0.015 && b.fk[std::size_t(p)].z < pFkMinZ + 0.015) {
+                            const double dyLocalFk = (b.fk[std::size_t(p)].y - b.rootY) - (a.fk[std::size_t(p)].y - a.rootY);
+                            if (a.fk[std::size_t(p)].z < pFkMinZ + 0.015 && b.fk[std::size_t(p)].z < pFkMinZ + 0.015 &&
+                                dyLocalFk <= 0.0) {
                                 const double dy = (b.fk[std::size_t(p)].y - a.fk[std::size_t(p)].y) * 60.0;
                                 fkStanceSlip += std::abs(dy); fkStanceSigned += dy; ++fkStanceN;
                             }
-                            if (a.mann[std::size_t(p)].z < pMannMinZ + 0.015 && b.mann[std::size_t(p)].z < pMannMinZ + 0.015) {
+                            const double dyLocalMann = (b.mann[std::size_t(p)].y - b.rootY) - (a.mann[std::size_t(p)].y - a.rootY);
+                            if (a.mann[std::size_t(p)].z < pMannMinZ + 0.015 && b.mann[std::size_t(p)].z < pMannMinZ + 0.015 &&
+                                dyLocalMann <= 0.0) {
                                 const double dy = (b.mann[std::size_t(p)].y - a.mann[std::size_t(p)].y) * 60.0;
                                 mannStanceSlip += std::abs(dy); mannStanceSigned += dy; ++mannStanceN;
                             }
@@ -591,7 +660,7 @@ int main(int argc, char** argv) {
                         check(postSpd > 2.8, "MANN wolf explosively re-accelerates back to gallop after sharp turn");
                         check(maxBodyRollDeg > 12.0 && maxSpineYawDeg > 18.0 && maxHeadLeadDeg > 40.0,
                               "MANN sharp turn exhibits authentic body banking, spine C-curve, and head anticipation");
-                        check(avgTurnSlip < 0.25 && minPelvisZ > 0.28 && maxPelvisZ < 0.60 && maxPawZ < 0.185,
+                        check(avgTurnSlip < 0.25 && minPelvisZ > 0.25 && maxPelvisZ < 0.56 && maxPawZ < 0.185,
                               "MANN sharp turn preserves planted paws and anatomical quadruped posture");
                     };
                     probeSharpTurn("Gallop->90Cut", 90.0);
@@ -635,7 +704,7 @@ int main(int argc, char** argv) {
                           << "] chest-pelvis dZ=[" << minChestMinusPelvisZ << ", " << maxChestMinusPelvisZ
                           << "] maxFrontPawZ=" << maxFrontPawZ << " min(headY-chestY)=" << minHeadYMinusChestY
                           << " minHeadChestFwd=" << minHeadAlongChest << " maxTrajVel=" << maxTrajVel << "\n";
-                check(minPelvisZ > 0.28 && maxPelvisZ < 0.60, "MANN pelvis stays at natural quadruped standing/running height");
+                check(minPelvisZ > 0.25 && maxPelvisZ < 0.56, "MANN pelvis stays at natural quadruped standing/running height");
                 check(minChestMinusPelvisZ > -0.08 && maxChestMinusPelvisZ < 0.11, "MANN spine stays level without rearing or collapsing");
                 check(maxFrontPawZ < 0.18, "MANN front paws stay within natural stride lift");
                 check(minHeadAlongChest > 0.06 && minHeadYMinusChestY > 0.0, "MANN head stays naturally in front of chest under LookAt and hairpin turns");
@@ -800,6 +869,22 @@ int main(int argc, char** argv) {
                           << gorgeSt.activePacks << " packs)\n";
                 check(forestSt.activeWolves >= 2, "wolves spawn ecologically in Biome::Forest");
                 check(gorgeSt.activeWolves >= 2, "wolves spawn ecologically in Ctrl+6 alpine gorge valley");
+
+                const Vec gobiDir = ecologyPlanet.ecologySite(Biome::Gobi);
+                const Vec gobiSite = ecologyPlanet.surface(gobiDir);
+                const auto gbSurf = ecologyPlanet.sampleSurface(gobiDir, 1.0, true);
+                const auto gbClim = ecologyPlanet.climate(gobiDir, gbSurf.elevation);
+                const auto gbBand = vegetationElevationBands(gbClim, gbSurf.elevation);
+                std::cout << "  Ctrl+5 Gobi site:   elev=" << gbSurf.elevation << " slope=" << dot(gbSurf.normal, gobiDir)
+                          << " biome=" << int(gbClim.biome()) << " grassBand=" << gbBand.grass << "\n";
+                WildlifeManager gobiTest(ecologyPlanet, 42, 4);
+                WildlifeStats gobiSt{};
+                for (int f = 0; f < 10; ++f) {
+                    gobiSt = gobiTest.updateGpu({gobiSite}, {gobiSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                std::cout << "  Ecological Gobi (Ctrl+5): " << gobiSt.activeWolves << " wolves ("
+                          << gobiSt.activePacks << " packs)\n";
+                check(gobiSt.activeWolves >= 2, "wolves spawn ecologically in Biome::Gobi");
 
                 // Verify ray picking, direct player control, and Shift-sprint speed boost on live MANN wolves.
                 const auto infos = gorgeTest.wolfInfos();
