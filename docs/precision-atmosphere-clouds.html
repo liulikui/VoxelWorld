@@ -619,12 +619,94 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <div class="cap">左：行星局部剖面（水平/垂直比例不同，云层厚度已放大示意）。橙色弧 = 云顶球（离地 14 km），紫色虚线弧 = 云底球（离地 6 km），两者之间就是“空心壳”；灰弧是地面。白色细线是从相机出发的视线，<b>粗橙段 = 第一段、粗绿段 = 第二段</b>（<code>cloudIntervals</code> 返回的有效区间），段上的小圆点是 64 步采样点的示意位置——区间之外（云上、云下、云底以下的空腔）一个点都不采。右：这条视线得到几段区间、每段的起止 <code>t</code>（沿视线距离，km）与长度。拖滑块，或点“自动扫过”让相机高度在 2～32 km 之间来回：<b>相机在云底以下</b>时向上看只穿壳一次（一段）；<b>相机在云层里</b>或<b>在云顶以上的轨道上</b>斜看时，视线会先穿壳、再钻进云底以下的空腔、然后从另一侧穿出壳，得到<b>两段</b>；视线朝下被地面挡住时，<code>limit</code> 会把区间截断。</div>
   </div>
 
-  <h3>7.2 密度场：天气 → 高度剖面 → 形状 → 细节，四级递进</h3>
+  <h3>7.2 天气图（weather map）：先决定“哪里有云、有多厚”</h3>
+  <p>体积云最底层的问题不是“云长什么样”，而是“这一列空气里到底该不该有云”。<code>cloud_density.hlsli</code> 开头的注释就是整套设计的总纲：<i>Global weather controls where clouds exist; local 3D noise only shapes those regions.</i> 天气图是一张覆盖整颗行星的低频“云量地图”，只回答两件事：<b>这一列有没有云</b>（覆盖率 <code>weather.x</code>）、<b>这列云容易长多高</b>（<code>weather.y</code>）；云团、花椰菜边是后面 45 km 形状噪声和 Worley 细节的工作。分工的好处是天气图与分辨率无关——从轨道上和从地面看是同一张图，远处只需要更高的 mip，云不会“走近了才长出来”。</p>
+  <pre><span class="c">// cloud_density.hlsli:28 —— 全球天气：球面方向 → 周期 3D 噪声，三尺度叠加</span>
+float2 <span class="f">cloudWeather</span>(float3 position, float footprint) {
+    float3 direction = normalize(position);
+    float3 seed = terrainParams.y * float3(0.137, 0.273, 0.197);        <span class="c">// 不同地貌种子错开天气</span>
+    float3 q = direction * (atmosphere.x / (4 * cloudShape.x)) + seed;   <span class="c">// 6371 / (4·1400) ≈ 1.138</span>
+    float lod = <span class="f">cloudLod</span>(footprint, 4 * cloudShape.x);                    <span class="c">// 像素脚步决定 mip</span>
+    float4 a = cloudNoise.<span class="f">SampleLevel</span>(cloudSampler, q, lod);
+    float3 warp = float3(a.a - 0.5, a.r - 0.5, a.a - a.r) * 0.24;        <span class="c">// 用 a 通道扭曲下一级坐标</span>
+    float4 b = cloudNoise.<span class="f">SampleLevel</span>(cloudSampler, q * 2.03 + warp + float3(0.31, 0.67, 0.19), lod + 1);
+    float4 c = cloudNoise.<span class="f">SampleLevel</span>(cloudSampler, q * 5.17 + warp * 1.7 + float3(0.73, 0.11, 0.43), lod + 2.4);
+    float front = 0.5 + 0.5 * <span class="f">sin</span>(dot(direction, float3(8, 13, 3)) + a.a * 4);  <span class="c">// 斜跨行星的锋面波</span>
+    float weather = a.r * 0.55 + b.r * 0.23 + c.a * 0.15 + front * 0.07; <span class="c">// 权重和 = 1</span>
+    float threshold = 1.035 - cloudLayer.z;                              <span class="c">// cloudLayer.z = 覆盖率参数</span>
+    float coverage = <span class="f">smoothstep</span>(threshold - 0.11, threshold + 0.11, weather);
+    return float2(coverage, a.a);                                        <span class="c">// x = 覆盖率，y = 长高倾向</span>
+}</pre>
+
+  <h3>① 采样坐标：为什么是“方向 × 1.138”而不是世界坐标</h3>
+  <ul>
+    <li><b>用单位方向向量当地址，球面才无缝。</b>云层是包在球壳上的，如果拿世界坐标 XYZ 去采 3D 噪声，经度 180° 和南北极附近会对不上、出现接缝。改成 <code>normalize(position)</code> 后，球面上同一处永远映射到同一个方向，整颗行星共用一套平滑连续的天气。</li>
+    <li><b><code>R/(4·weatherKm)</code> 决定天气的尺度。</b><code>cloudNoise</code> 是一张周期为 1、会循环平铺的 128³ 3D 纹理，3D 坐标每走 1 就绕回原点。方向向量长度是 1，乘上 <code>R/(4·weatherKm) = 6371/(4×1400) ≈ 1.138</code> 后，球面的大圆方向跨度约 2.28 个纹理周期：<b>1 个纹理周期 ≈ 4·weatherKm = 5,600 km 弧长 ≈ 50.3° 经度</b>。而 a.r 通道本身是纹理里 4 倍频 value noise 为主（见 <code>cloud_noise.cpp</code>：<code>0.72·p4 + 0.28·p8</code>），一周期 4 个格子 → <code>5600/4 = 1400 km</code>，这正是默认 <code>weatherKm = 1400</code> 名字的由来：最大的天气细胞约 1400 km 宽。</li>
+  </ul>
+
+  <h3>② 四个加数：大中小尺度 + 一条锋面，权重加起来正好是 1</h3>
+  <ul>
+    <li><b>a.r × 0.55（约 1400 km，大尺度）：</b>决定“一大片是晴区还是云区”的底色，权重过半。</li>
+    <li><b>b.r × 0.23（约 690 km，2.03 倍频，中尺度）：</b>把大云区边缘打散成云团；采样坐标先被 <code>warp</code> 推弯——<code>warp</code> 取自 a 通道的 <code>(a.a−0.5, a.r−0.5, a.a−a.r)×0.24</code>，相当于给噪声场做“域扭曲”，圆的噪声团被扭成卷曲、有丝状拉伸的天气系统，不至于像均匀的棉花糖格子。</li>
+    <li><b>c.a × 0.15（约 270 km，5.17 倍频，小尺度）：</b>取的是 <code>a</code> 通道（去相关噪声）而不是 r，所以它和主覆盖场不是同一形状，负责在云区里加出细碎起伏；扭曲量也放大到 1.7 倍。</li>
+    <li><b>front × 0.07（约 2573 km 波长的斜向条带）：</b><code>sin(dot(direction, (8,13,3)) + a.a·4)</code>。方向向量点乘固定向量是一束平面波，波长 <code>2π/|(8,13,3)| ≈ 0.404 rad × 6371 km ≈ 2,573 km</code>，再叠上 <code>a.a·4</code> 做相位扰动，让条带弯曲、断续。它只占 7%，但给出了“一大片云带斜着铺过行星”的方向感。</li>
+    <li><b>权重和 0.55 + 0.23 + 0.15 + 0.07 = 1.00</b>，所以 <code>weather</code> 的数值范围大致还在 0.2～0.8（均值约 0.5），可以直接拿去和固定阈值比较。</li>
+    <li><b>每一级各自选 mip，远处不闪。</b><code>cloudLod = clamp(log2(max(1, footprint × 128 / period)), 0, 7)</code>：128 是基准纹理边长，天气的 period 取 <code>4·weatherKm = 5,600 km</code>，所以一个 texel ≈ 44 km，像素覆盖超过它就开始升 mip；b、c 分别用 <code>lod+1</code>、<code>lod+2.4</code>。轨道上 footprint 很大时三级都被低通成平滑的大色块，不会出现“地平线一片噪点”。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-weathercompose" style="aspect-ratio:900/228"></canvas>
+    <div class="cap">天气值是怎么拼出来的：五格从左到右对应代码里的四个加数 <code>a.r·0.55</code>、<code>b.r·0.23</code>、<code>c.a·0.15</code>、<code>front·0.07</code> 和最终之和 <code>weather</code>（2D 示意，用项目同款 value noise + 域扭曲 + 平面波实算，颜色分四档平涂）。高亮框自动循环，底部文字说明当前这一项在做什么。单看前四项只是各自尺度上的均匀噪声或条纹，叠在一起才出现“大云团 + 碎边 + 斜向云带”，再过阈值才变成“哪里有云”。</div>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-weathersphere" style="aspect-ratio:900/330"></canvas>
+    <div class="cap">左：同一张天气图按 <code>normalize(position)</code> 的方向裹在整颗行星上（球体随视角自转，云区固定在地图上；真实项目里是地图不动、风把采样点绕轴旋转）。右：摊平成经纬图看同一张图——因为采样自 3D 周期噪声，横向经度 0°/360° 首尾自然相接，没有接缝。标注的尺度：1 个纹理周期 ≈ 5,600 km 弧长 ≈ 50.3°，主通道细胞 ≈ 1,400 km = <code>weatherKm</code>。分档平涂：深色 = 晴空，蓝 = 阈值过渡带，浅色 = 云区（覆盖率参数 0.5）。</div>
+  </div>
+
+  <h3>③ 阈值：把连续天气值变成 0～1 的覆盖率</h3>
+  <ul>
+    <li><b><code>threshold = 1.035 − cloudLayer.z</code>，而 <code>cloudLayer.z</code> 就是设置里的 <code>cloudCoverage</code>。</b>覆盖率参数从 0 调到 1，阈值就从 1.035 降到 0.035：阈值越低，天气值 <code>weather</code> 越过它的面积越大 → 天上云越多。默认 0.5 → 阈值 0.535。</li>
+    <li><b><code>smoothstep(threshold − 0.11, threshold + 0.11, weather)</code>：不做硬切。</b>阈值两侧各留 0.11（带宽 0.22）的过渡带：低于 <code>th−0.11</code> 输出 0（晴空），高于 <code>th+0.11</code> 输出 1（实心云区），中间平滑上升。<b>这条过渡带就是云区边缘的薄云/碎云区</b>，也是后面形状噪声“雕刻云边”的舞台。</li>
+    <li><b>返回 <code>float2(coverage, a.a)</code>：</b>第二个分量 <code>weather.y</code> 直接复用低频 a 通道的 a 分量。因为 a.a 和 a.r 是去相关的（同一张纹理里不同通道），所以它能独立表示“这一带云容易长多高”，稍后与中尺度 <code>tower</code> 噪声一起决定云顶。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-weatherfield" style="aspect-ratio:900/410"></canvas>
+    <div class="ctl">
+      <label>覆盖率参数 coverage</label>
+      <input id="rg-wcov" type="range" min="0" max="1" step="0.01" value="0.5">
+      <span class="val" id="rg-wcov-v">0.50</span>
+      <button class="btn on" id="bt-wauto">自动扫过</button>
+    </div>
+    <div class="cap">左：把合成后的 <code>weather</code> 值按当前阈值分档平涂（深 = 晴空，中间三档 = <code>smoothstep</code> 的过渡带，浅 = 云区，橙色细线 = 阈值等值线）；白线是扫描游标。右：整张图天气值的分布直方图，橙色竖线和半透明带标出 <code>threshold</code> 与 <code>threshold ± 0.11</code>，竖线右侧面积占比就是被划进云区的比例。拖动滑块或点“自动扫过”让覆盖率在 0.32～0.68 之间来回：阈值线左右移动，同一张噪声图从“零星几团”变成“大半覆盖”，而云团的位置和形状始终是同一套，只是分界线在动（滑块还能拖到 0 或 1 看全晴 / 全覆盖）。</div>
+  </div>
+
+  <h3>④ 天气图有三套来源，合并规则是取 max</h3>
+  <ul>
+    <li><b><code>cloudWeather</code>（全球程序化天气）：</b>上面讲的，任何地方都有，负责大部分云。</li>
+    <li><b><code>orographicCloud</code>（山地地形云，<code>atmosphere.hlsl:72</code>）：</b>只在山谷/高山场景生效（<code>alpineFog.w &gt; 0</code>，否则直接返回 0）。在峡谷局部坐标 (x, y) 里放两个倾斜的椭圆高斯“云袋”：<code>a = ((x+4100)/9900, (y−2900+0.24x)/4850)</code>、<code>b = ((x−4200)/7430, (y−10500−0.23x)/5820)</code>，<code>bank = max(1−smoothstep(0.20, 1.24, a·a), 0.93·(1−smoothstep(0.16, 1.14, b·b)))</code>，再乘山雾强度 <code>alpineFog.w</code> 和沿谷向的脉动 <code>0.90 + 0.12·sin(x·0.00073 + y·0.0011)</code>。效果是两团固定挂在两段山坡上的低云，用同一套云密度和光照模型渲染。</li>
+    <li><b><code>largeCloudWeather</code>（海洋云海，<code>cloud_density.hlsli:44</code> + <code>cloud_noise.cpp:113</code>）：</b>程序化全球天气比较“均匀”，表现不出大洋上那种成片、有蜂窝结构的层积云云海，所以游戏在 CPU 上<b>预烘焙</b>了一张独立的立方体天气贴图 <code>seaWeatherCube</code>：6 个面 × 256²、带完整 mip 链，按（地形预设, 天气种子）异步生成，生成完上传后 <code>cloudSea.x</code> 在 720 ms 内平滑淡入（<code>cloudWeatherVisibility</code>），避免镜头切换时云海突然出现。生成时按地形预设选四套“气候”之一（<code>climates[]</code>：破碎温带风暴带 / 行星条带 / 宽对流系统 / 海上层云，各有间距 <code>spacing</code>、纬向拉伸 <code>stretch</code>、湿度偏移 <code>wetness</code>、锋面权重 <code>fronts</code>、厚度基准 <code>depth</code>），在球面方向做域扭曲 + 多尺度 3D value noise + <code>|sin|</code> 锋面条纹，写四个通道：<br><code>r = deck</code> 云量：<code>smooth(0.39, 0.74, 0.68·body + 0.23·cells + 0.09·cuts + fronts·0.22·(front−0.35) + wetness)</code>；<code>g = top</code> 云顶厚度：<code>clamp(depth + 0.51·(cells−0.5) + 0.21·(cuts−0.5))</code>；<code>b = broken</code> 破碎度：<code>smooth(0.25, 0.78, 0.61·cuts + 0.39·noise)</code>；<code>a = density</code> 密实度：<code>0.64·body + 0.36·noise</code>。<br>GPU 端按像素脚步选立方体 mip：<code>mip = clamp(log2(max(1, footprint·256/(R·π/2))), 0, 8)</code>（一个面 90° 对应弧长 <code>R·π/2 ≈ 10,007 km</code>），然后 <code>weather.x = smoothstep(0.13, 0.84, deck) · cloudSea.x · smoothstep(0.02, 0.42, cloudLayer.z)</code>——覆盖率参数太低时云海自动淡出，不跟普通天气叠加成一片糊。</li>
+  </ul>
+  <p>三套天气在 <code>cloudSample</code> 里合流，规则是<b>取最大值而不是相加</b>（<code>cloud_density.hlsli:77-83</code>）：</p>
+  <pre>const float bank = <span class="f">orographicCloud</span>(position);       <span class="c">// 地形云</span>
+const float4 sea = <span class="f">largeCloudWeather</span>(position, footprint); <span class="c">// 大洋云海</span>
+float2 weather = <span class="f">cloudWeather</span>(position, footprint);   <span class="c">// 全球天气</span>
+const float ordinaryCover = max(weather.x, bank);
+weather.x = max(ordinaryCover, sea.x);                <span class="c">// 三源取 max：谁最“想有云”听谁的</span>
+if (weather.x &lt;= 0.001) return 0;                     <span class="c">// 晴空早退：后面的 tower / shape 一次都不采</span></pre>
+  <div class="box">
+    <canvas class="cv" id="cv-weatherflow" style="aspect-ratio:900/230"></canvas>
+    <div class="cap">天气值进入 <code>cloudSample</code> 后的去向（实线 = 直接参与，虚线 = 条件参与）：<code>weather.x</code> 一道当“晴空早退门”（绝大多数轨道/高空样本在这里就被省掉），一道进入形状阈值 <code>amount = saturate((shape − 0.60 + weather.x·0.22)·5)</code>——覆盖率越高，形状噪声的及格线越低（从 0.60 降到 0.38），云越实、空隙越少；海洋云海另有 <code>sheet = sea.x·smoothstep(0.23, 0.68, 0.54·shape + 0.32·sea.z + 0.28·sea.w)</code> 保住大尺度云海里的洞。<code>weather.y = a.a</code> 决定云顶倾向：<code>top = lerp(0.28, 1, saturate(lerp(weather.y, tower, 0.70)))</code>（<code>tower</code> 是中尺度对流噪声，占七成主导）；当 <code>sea.x &gt; 0</code> 时云顶改用云海的 <code>sea.y</code>：<code>top = lerp(top, 0.44 + 0.46·sea.y + 0.12·tower, sea.x)</code>。</div>
+  </div>
+  <p><b>风怎么动：</b>天气图本身固定不动，采样前先执行 <code>position += cloudRotationOffset(position, cloudWind.xy)</code>（<code>atmosphere.hlsl:86</code>）。它用罗德里格斯旋转公式的两项系数 <code>sinθ</code>、<code>1−cosθ</code> 把采样点绕固定轴 <code>(0, 0.6, 0.8)</code> 旋转一个角度（默认风速 25 m/s），再送给天气函数——<b>移动的是“读哪儿”，不是噪声本身</b>。用旋转而非平移，云带会沿大圆漂移，不会在球面上被拉伸或出现接缝。同一张天气图还被 <code>cloudGroundShadow</code> / <code>clouds_composite.hlsl</code> 以固定 <code>footprint = 5000 m</code> 采样（<code>clouds_composite.hlsl:40</code>：<code>cover = max(orographicCloud, max(cloudWeather(advected,5000).x, largeCloudWeather(advected,5000).x))</code>），这样地面云影和天上的云天然对齐，且因为是全局低频遮罩，轨道视角下阴影不会闪。</p>
+
+  <h3>7.3 密度场：天气 → 高度剖面 → 形状 → 细节，四级递进</h3>
   <div class="tw">
     <table>
       <thead><tr><th>层级</th><th>代码</th><th>做法</th><th>目的</th></tr></thead>
       <tbody>
-        <tr><td>① 天气（1400 km）</td><td><code>cloudWeather</code></td><td>把云层采样点的方向 <code>normalize(position)</code> 乘 <code>R/(4·weatherKm)</code> 映到一张周期性 3D 噪声上，取三个尺度混合：<code>0.55a.r + 0.23b.r + 0.15c.a + 0.07·front</code>；<code>coverage = smoothstep(threshold±0.11, weather)</code>，<code>threshold = 1.035 − coverage</code>。另有 <code>seaWeatherCube</code> 提供大洋上的大尺度云海、<code>orographicCloud</code> 提供山地地形云。</td><td>决定“哪里有云、有多厚”，与分辨率无关；三个尺度分别按像素 footprint 选 mip（<code>cloudLod</code>），远处自动变平滑。</td></tr>
+        <tr><td>① 天气（1400 km）</td><td><code>cloudWeather</code></td><td>方向 <code>normalize(position)</code> 乘 <code>R/(4·weatherKm)</code> 映到周期性 3D 噪声，三尺度 <code>0.55a.r + 0.23b.r + 0.15c.a + 0.07·front</code> 混合，<code>threshold = 1.035 − coverage</code>，<code>coverage = smoothstep(threshold±0.11, weather)</code>；另有 <code>seaWeatherCube</code> 云海与 <code>orographicCloud</code> 地形云，三源取 <code>max</code>（详见 7.2）。</td><td>决定“哪里有云、有多厚”，与分辨率无关；三个尺度分别按像素 footprint 选 mip（<code>cloudLod</code>），远处自动变平滑。</td></tr>
         <tr><td>② 高度剖面</td><td><code>cloudSample</code> 开头</td><td><code>h = (height − 云底)/厚度</code>；顶部不是常数，而由中尺度对流场 <code>tower</code> 与天气值混合：<code>top = lerp(0.28, 1, saturate(lerp(weather.y, tower, 0.70)))</code>；<code>profile = smoothstep(0, 0.085, h) · (1 − smoothstep(top·0.72, top, h))</code>。</td><td>平底、圆顶，且不同云柱高度不同——否则整片云顶齐平像一块板。</td></tr>
         <tr><td>③ 形状（45 km）</td><td><code>cloudSample</code> 中段</td><td>把采样点沿径向拉伸 <code>verticalStretch</code> 倍后再采 3D 噪声（薄层里让噪声各向同性）；<code>amount = saturate((shape − 0.60 + weather.x·0.22)·5)</code> 做阈值侵蚀。</td><td>把平滑的“天气球”雕成团块，清空处保持清空。</td></tr>
         <tr><td>④ 细节（Worley）</td><td><code>cloudDetailBand</code></td><td>三个周期 <code>form·0.5 / 0.13 / 0.055</code> 的 Worley 带（约 1.4 km / 370 m / 155 m），<b>减去全局均值</b>变成零均值；只乘 <code>amount·(1−amount)</code> 作用在边界；每档按 footprint 超过特征尺度后淡出（Nyquist）。</td><td>只在云边缘“啃”出花椰菜状起伏，不会在晴空里凭空造云，也不会在远处闪烁。</td></tr>
@@ -638,7 +720,7 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <div class="cap">左：<code>cloudSample</code> 的二维剖面示意（横轴为水平方向，纵轴为高度 h∈[0,1]；由「天气阈值 → 高度剖面 → 零均值细节侵蚀」拼出）。右：当前对流强度下的 <code>profile(h)</code>：云底 <code>smoothstep(0, 0.085, h)</code> 很锐，云顶由 <code>top</code> 控制并被细节“啃”得参差不齐。动画让 <code>top</code> 在 0.45 ~ 0.95 间变化，对应不同高度的云塔。</div>
   </div>
 
-  <h3>7.3 光照：一次自阴影 + 三阶多次散射 + 双瓣相函数</h3>
+  <h3>7.4 光照：一次自阴影 + 三阶多次散射 + 双瓣相函数</h3>
   <p>云的厚重感几乎全在光照模型里（<code>cloudSun</code> / <code>traceCloudDeck</code>），核心是“太阳光穿过多少云、剩下多少、往哪个方向散”：</p>
   <ul>
     <li><b>太阳光深</b>：<code>cloudSolarIntervals</code> 先用解析式判断太阳光线在云壳里穿过的区间（含穿过内球空腔时的两段）；再步进 3~6 步，近段（约 1.2 km）加密、远段按 u² 展开；每步累加 <code>cloudSample·Δs·σ</code>，光学厚度 ≥ 10 提前退出。若采样点被行星本体挡住（<code>radial² &gt; groundDelta</code> 且背光）直接返回 0。</li>
@@ -654,7 +736,7 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <div class="cap">单次散射 <code>exp(−τ)</code>（橙色虚线）与三阶 octave 加权和（青色）随光学厚度 τ 的对比。黄色光标来回扫过：τ = 6 时单次散射几乎为 0（云核死黑），三阶近似仍有约 0.17 的能量——这就是厚云“透光”的来源。</div>
   </div>
 
-  <h3>7.4 步进：半分辨率 + 抖动 + 能量守恒的 alpha 混合</h3>
+  <h3>7.5 步进：半分辨率 + 抖动 + 能量守恒的 alpha 混合</h3>
   <ul>
     <li><b>分辨率</b>：<code>cloudRender.zw = ((W+1)/2, (H+1)/2)</code>，半分辨率像素着色器；每帧把 <code>cloudRotationOffset</code> 作用到采样点上模拟风。</li>
     <li><b>起点抖动</b>：每像素每帧用整数哈希 <code>hash = px·1597334677 ^ py·3812015801 ^ frame·747796405</code> 取 16 位，得到 <code>sampleOffset ∈ [0.5−j/2, 0.5+j/2]</code>；时间重建关掉时退回屏幕空间固定相位（交错梯度噪声）。</li>
@@ -663,7 +745,7 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <li><b>累积</b>：<code>alpha = 1 − exp(−ρ·σ·Δs)</code>；<code>radiance += T·alpha·light</code>；<code>T *= 1 − alpha</code>；<code>T &lt; 0.005</code> 提前结束。结束后用加权平均距离 <code>meanDistance</code> 做一次大气 <code>scatter()</code>，把空气内散射叠到云前：<code>radiance·airT + air·airMod·opacity</code>，近处暗云底下的空气会被压暗（<code>airMod</code> 0.42~0.94）。</li>
   </ul>
 
-  <h3>7.5 时域重建：每像素每帧只采 1/2 或 1/4 的光线</h3>
+  <h3>7.6 时域重建：每像素每帧只采 1/2 或 1/4 的光线</h3>
   <p>半分辨率、64 步的云仍然太贵，于是 <code>cloudTemporal.w</code> 控制采样率：<code>1</code> = 全采；<code>2</code> = 二相棋盘（按 <code>(x+y+phase)&amp;1</code> 隔帧轮换）；<code>4</code> = 四相 2×2（<code>(x&amp;1)|((y&amp;1)&lt;&lt;1) == phase&amp;3</code>）。没被采到的像素写入哨兵 <code>alpha = −1</code>，由 <code>temporal_resolve.hlsl:14</code> 的 <code>cloudResolvePS</code> 填上历史。</p>
   <div class="tw">
     <table>
@@ -683,7 +765,7 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <div class="cap">时域累积的直观效果（浏览器内实时模拟）：左 = 单帧只有极少穷举采样的噪声估计；右 = 按 <code>feedback = 0.92</code> 的指数滑动平均累积后的结果。约 40 帧后噪声基本消失，云体轮廓保持——这就是 1/2、1/4 采样率仍能看起来“已经 64 步”的原因。每 140 帧重置一轮。</div>
   </div>
 
-  <h3>7.6 合成：深度感知上采样、地面云影、曙暮光</h3>
+  <h3>7.7 合成：深度感知上采样、地面云影、曙暮光</h3>
   <div class="grid2">
     <div class="card"><span class="k">上采样合成</span><h3><code>compositeClouds</code></h3><p>在低分辨率缓冲上做 2×2 双线性取样，每个 tap 的权重乘 <code>exp(−|tapOpaqueDepth − 当前深度| / σ)</code>；若 tap 的云平均距离落在不透明物之后（<code>dist.x &gt; opaque + slack</code>）直接剔除。最后 <code>云.rgb + 云.a · 背景</code>（预乘 alpha）。σ 近处收紧到 ~0.4% 深度，远处 1%。<code>clouds_composite.hlsl:4</code></p></div>
     <div class="card"><span class="k">地面云影</span><h3><code>cloudGroundShadow</code></h3><p>从地表点沿太阳方向与云层中间球面求交，取该处天气覆盖率 <code>cover</code>，<code>optical = cover·厚度·σ·0.72</code>，阴影 = <code>0.22 + 0.78·exp(−optical)</code>。乘进地形的太阳阴影（<code>deferred.hlsl:193</code>），因为用全局天气遮罩，轨道视角不会出现闪烁的“阴影麻点”。</p></div>
@@ -2203,6 +2285,297 @@ run('cv-cloudshell',function(g,W,H,t){
 $('bt-shell-auto').addEventListener('click',function(){ shAuto=!shAuto; this.classList.toggle('on',shAuto); });
 $('rg-shell-alt').addEventListener('input',function(){ shAuto=false; $('bt-shell-auto').classList.remove('on'); });
 $('rg-shell-ang').addEventListener('input',function(){ shAuto=false; $('bt-shell-auto').classList.remove('on'); });
+
+/* ========== 7c. 天气图 weather map ========== */
+// 3D 周期 value noise（项目 cloudNoise 的 a.r/a.a/b.r/c.a 简化同款）
+function wmH(x,y,z){ var n=Math.sin(x*127.1+y*311.7+z*74.7)*43758.5453; return n-Math.floor(n); }
+function wmW(i,p){ return ((i%p)+p)%p; }
+function wmV(x,y,z,P){
+  var ix=Math.floor(x),iy=Math.floor(y),iz=Math.floor(z),fx=x-ix,fy=y-iy,fz=z-iz;
+  var ux=fx*fx*(3-2*fx),uy=fy*fy*(3-2*fy),uz=fz*fz*(3-2*fz);
+  function H(a,b,c){ return wmH(wmW(a,P),wmW(b,P),wmW(c,P)); }
+  function L(a,b,t){ return a+(b-a)*t; }
+  return L(L(L(H(ix,iy,iz),H(ix+1,iy,iz),ux),L(H(ix,iy+1,iz),H(ix+1,iy+1,iz),ux),uy),
+           L(L(H(ix,iy,iz+1),H(ix+1,iy,iz+1),ux),L(H(ix,iy+1,iz+1),H(ix+1,iy+1,iz+1),ux),uy),uz);
+}
+// 2D 版云天气场：返回 [a.r, b.r, c.a, front, weather, a.a]
+function wmF2(x,y){
+  var aR=0.72*vn(x*4,y*4)+0.28*vn(x*8+3.1,y*8+1.7);
+  var aA=0.75*vn(x*4+11.3,y*4+5.9)+0.25*vn(x*8+2.7,y*8+9.4);
+  var wx=(aA-0.5)*0.24, wy=(aR-0.5)*0.24;
+  var xb=x*2.03+wx+0.31, yb=y*2.03+wy+0.67;
+  var bR=0.72*vn(xb*4,yb*4)+0.28*vn(xb*8+1.3,yb*8+7.1);
+  var xc=x*5.17+wx*1.7+0.73, yc=y*5.17+wy*1.7+0.11;
+  var cA=0.75*vn(xc*4+4.4,yc*4+2.2)+0.25*vn(xc*8+6.1,yc*8+3.3);
+  var front=0.5+0.5*Math.sin(x*8+y*13+aA*4);
+  var total=0.55*aR+0.23*bR+0.15*cA+0.07*front;
+  return [aR,bR,cA,front,total,aA];
+}
+var WM_CLEAR=[12,20,29], WM_F1=[23,50,74], WM_F2=[36,90,122], WM_F3=[74,143,181], WM_CORE=[207,227,240];
+function wmColor(s,out,o){
+  var c=s<=0.001?WM_CLEAR:s<0.34?WM_F1:s<0.67?WM_F2:s<0.999?WM_F3:WM_CORE;
+  out[o]=c[0]; out[o+1]=c[1]; out[o+2]=c[2]; out[o+3]=255;
+}
+function wmMaskColor(v,th,out,o){ wmColor(sstep(th-0.11,th+0.11,v),out,o); }
+function wmMapColor(v,th,out,o){
+  var s=sstep(th-0.11,th+0.11,v), c=s<=0.001?WM_CLEAR:s<0.999?WM_F2:WM_CORE;
+  out[o]=c[0]; out[o+1]=c[1]; out[o+2]=c[2]; out[o+3]=255;
+}
+
+/* ---- 7c-1 合成四加数 ---- */
+var wmMW=150, wmMH=82, wmComp=[];
+(function(){
+  var maps=[]; for(var k=0;k<5;k++){ maps.push(new Float32Array(wmMW*wmMH)); }
+  for(var j=0;j<wmMH;j++) for(var i=0;i<wmMW;i++){
+    var f=wmF2(0.05+i/wmMW*0.82, 0.05+j/wmMH*0.54);
+    for(var k2=0;k2<5;k2++) maps[k2][j*wmMW+i]=f[k2];
+  }
+  var palC=[[16,24,34],[30,58,80],[56,110,146],[120,178,212]], palS=[[12,20,29],[23,50,74],[36,90,122],[74,143,181],[207,227,240]];
+  for(var k3=0;k3<5;k3++){
+    var oc=document.createElement('canvas'); oc.width=wmMW; oc.height=wmMH;
+    var octx=oc.getContext('2d'), im=octx.createImageData(wmMW,wmMH), d=im.data;
+    for(var n=0;n<wmMW*wmMH;n++){
+      var v=maps[k3][n], o=n*4;
+      if(k3<4){
+        var c=palC[v<0.36?0:v<0.50?1:v<0.62?2:3]; d[o]=c[0]; d[o+1]=c[1]; d[o+2]=c[2]; d[o+3]=255;
+      } else { wmMaskColor(v,0.535,d,o); }
+    }
+    octx.putImageData(im,0,0);
+    wmComp.push(oc);
+  }
+})();
+var wmCNames=['a.r × 0.55','b.r × 0.23','c.a × 0.15','front × 0.07','weather 之和'];
+var wmCDesc=[
+  ['大尺度（≈1400 km）：一大片是晴区还是云区','权重 0.55，占一半以上，是天气的“底色”'],
+  ['中尺度（≈690 km，2.03 倍频）：把大云区打散成云团','采样坐标先被 warp 推弯，边缘被扭成卷曲的天气系统'],
+  ['小尺度（≈270 km，5.17 倍频）：云区里的细碎起伏','用 a 通道（和 r 去相关），扭曲量 ×1.7'],
+  ['锋面条带（波长 ≈2573 km）：斜着铺过行星的云带','sin(dot(direction,(8,13,3)) + a.a·4)，只占 7% 但给出方向感'],
+  ['阈值处理后：哪里有云','threshold = 1.035 − coverage；默认 0.5 → 0.535，两侧 ±0.11 是过渡带']
+];
+run('cv-weathercompose',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var MX=22, GAP=9, PW=(W-2*MX-GAP*4)/5, PH=PW*wmMH/wmMW, Y0=44;
+  var act=Math.floor(t/1.8)%5;
+  for(var k=0;k<5;k++){
+    var x=MX+k*(PW+GAP), on=(k===act);
+    txt(g,wmCNames[k],x+PW/2,Y0-10,on?C.txt:C.dim,on?12.5:11.5,on?700:500,'center');
+    g.imageSmoothingEnabled=false;
+    g.drawImage(wmComp[k],x,Y0,PW,PH);
+    g.imageSmoothingEnabled=true;
+    g.strokeStyle=on?C.am:'#22303f'; g.lineWidth=on?2.4:1;
+    g.beginPath(); g.rect(x,Y0,PW,PH); g.stroke();
+    if(k===4){ txt(g,'= Σ',x-1,Y0+PH/2+5,C.dim,12,700,'center'); }
+    else if(k>0){ txt(g,'+',x-5,Y0+PH/2+5,C.dim,13,700,'center'); }
+  }
+  var py=H-18, cyb=py-16, cyy=cyb-64;
+  box(g,MX,cyy,W-2*MX,64,8,'#0d141c','#1b2633');
+  var d=wmCDesc[act];
+  txt(g,'第 '+(act+1)+' / 5 项 · '+wmCNames[act]+'  →  '+d[0],MX+14,cyy+24,act===4?C.gr:C.cy,12.5,700);
+  txt(g,d[1],MX+14,cyy+47,C.txt,12,500);
+  var px=MX, pw=W-2*MX;
+  box(g,px,py,pw,5,3,'#131c26',null);
+  box(g,px,py,Math.max(3,pw*((act+(t%1.8)/1.8)/5)),5,3,C.cy,null);
+});
+
+/* ---- 7c-2 球面映射 ---- */
+var WM_EQW=240, WM_EQH=120, wmEq=new Float32Array(WM_EQW*WM_EQH), wmEqCv=document.createElement('canvas');
+(function(){
+  wmEqCv.width=WM_EQW; wmEqCv.height=WM_EQH;
+  var s=6371/(4*1400);
+  for(var j=0;j<WM_EQH;j++){
+    var lat=(0.5-(j+0.5)/WM_EQH)*Math.PI, cl=Math.cos(lat), sl=Math.sin(lat);
+    for(var i=0;i<WM_EQW;i++){
+      var lon=((i+0.5)/WM_EQW*2-1)*Math.PI;
+      var dx=cl*Math.cos(lon), dy=sl, dz=cl*Math.sin(lon);
+      var qx=dx*s, qy=dy*s, qz=dz*s;
+      var aR=0.72*wmV(qx*4,qy*4,qz*4,4)+0.28*wmV(qx*8,qy*8,qz*8,8);
+      var aA=0.75*wmV(qx*4+11.3,qy*4+5.9,qz*4+2.7,4)+0.25*wmV(qx*8+2.7,qy*8+9.4,qz*8+4.1,8);
+      var wx=(aA-0.5)*0.24, wy=(aR-0.5)*0.24, wz=(aA-aR)*0.24;
+      var bx=qx*2.03+wx+0.31, by=qy*2.03+wy+0.67, bz=qz*2.03+wz+0.19;
+      var bR=0.72*wmV(bx*4,by*4,bz*4,4)+0.28*wmV(bx*8+1.3,by*8+7.1,bz*8+4.6,8);
+      var cx=qx*5.17+wx*1.7+0.73, cy=qy*5.17+wy*1.7+0.11, cz=qz*5.17+wz*1.7+0.43;
+      var cA=0.75*wmV(cx*4+4.4,cy*4+2.2,cz*4,4)+0.25*wmV(cx*8+6.1,cy*8+3.3,cz*8+8.8,8);
+      var front=0.5+0.5*Math.sin(dx*8+dy*13+dz*3+aA*4);
+      wmEq[j*WM_EQW+i]=0.55*aR+0.23*bR+0.15*cA+0.07*front;
+    }
+  }
+  var oc=wmEqCv.getContext('2d'), im=oc.createImageData(WM_EQW,WM_EQH), d=im.data;
+  for(var n=0;n<WM_EQW*WM_EQH;n++) wmMapColor(wmEq[n],0.535,d,n*4);
+  oc.putImageData(im,0,0);
+})();
+var wmGlobe=document.createElement('canvas'); wmGlobe.width=196; wmGlobe.height=196;
+var wmGlobeCtx=wmGlobe.getContext('2d'), wmGlobeImg=wmGlobeCtx.createImageData(196,196);
+run('cv-weathersphere',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var ang=t*0.22, ca=Math.cos(ang), sa=Math.sin(ang);
+  var gd=wmGlobeImg.data, R2=96, C0=98, th=0.535;
+  for(var yy=0;yy<196;yy++) for(var xx=0;xx<196;xx++){
+    var nx=(xx+0.5-C0)/R2, ny=-(yy+0.5-C0)/R2, rr=nx*nx+ny*ny, o=(yy*196+xx)*4;
+    if(rr>1){ gd[o+3]=0; continue; }
+    var nz=Math.sqrt(1-rr);
+    var dx=nx*ca+nz*sa, dz=-nx*sa+nz*ca, dy=ny;
+    var lat=Math.asin(dy), lon=Math.atan2(dz,dx);
+    var ei=Math.min(WM_EQW-1,Math.floor((lon+Math.PI)/(2*Math.PI)*WM_EQW));
+    var ej=Math.min(WM_EQH-1,Math.floor((Math.PI/2-lat)/Math.PI*WM_EQH));
+    wmMapColor(wmEq[ej*WM_EQW+ei],th,gd,o);
+  }
+  wmGlobeCtx.putImageData(wmGlobeImg,0,0);
+  var gx=132, gy=H/2-2;
+  g.beginPath(); g.arc(gx,gy,R2+3,0,6.2832); g.fillStyle='#0c1219'; g.fill();
+  g.imageSmoothingEnabled=true;
+  g.drawImage(wmGlobe,gx-C0,gy-C0);
+  g.strokeStyle='#3a4c5e'; g.lineWidth=1.5; g.beginPath(); g.arc(gx,gy,R2,0,6.2832); g.stroke();
+  txt(g,'normalize(position)',26,32,C.txt,12.5,700);
+  txt(g,'→ 方向就是地址',26,50,C.dim,11.5);
+  txt(g,'q = dir × R/(4·weatherKm)',26,70,C.cy,11.5,700);
+  txt(g,'≈ dir × 1.138',26,88,C.cy,11.5,700);
+  txt(g,'球面同一处永远采到同一个值',26,gy+R2+26,C.dim,11.5);
+  txt(g,'地图固定，风旋转采样点',26,gy+R2+44,C.dim,11.5);
+  // 右侧经纬图
+  var ex=Math.max(290,W-24-Math.min(W-314,2*(H-84))), ew=Math.min(W-24-ex,2*(H-84)), eh=ew/2, ey=22;
+  g.imageSmoothingEnabled=false;
+  g.drawImage(wmEqCv,ex,ey,ew,eh);
+  g.imageSmoothingEnabled=true;
+  g.strokeStyle='#22303f'; g.lineWidth=1; g.strokeRect(ex,ey,ew,eh);
+  // 可见半球高亮带
+  var lonC=Math.PI/2-ang; var u=(lonC+Math.PI)/(2*Math.PI);
+  var bu=ex+((u+0.5)%1-0.5)*ew;
+  g.strokeStyle=C.am; g.lineWidth=1.6; g.setLineDash([5,4]);
+  g.strokeRect(bu+0.5,ey+1,ew*0.5,eh-2);
+  line(g,ex,ey+eh*0.5,ex+ew,ey+eh*0.5,'rgba(223,233,242,.25)',1,[2,4]);
+  g.setLineDash([]);
+  txt(g,'经纬摊平图（x = 经度 0°→360°，y = 纬度 +90°→−90°）',ex,ey+eh+20,C.txt,11.5,700);
+  txt(g,'橙色虚线 = 左图当前可见的半球（宽 180°）',ex,ey+eh+38,C.dim,11);
+  // 尺度条：1 纹理周期 ≈ 50.3°
+  var deg=5600/6371*180/Math.PI, perPx=ew/360*deg;
+  var bx=ex, by=ey+eh+56;
+  line(g,bx,by,bx+perPx,by,C.am,3);
+  line(g,bx,by-4,bx,by+4,C.am,1.5); line(g,bx+perPx,by-4,bx+perPx,by+4,C.am,1.5);
+  txt(g,'1 个纹理周期 ≈ 5,600 km 弧长 ≈ 50.3° 经度；主通道细胞 ≈ 1,400 km = weatherKm',bx+perPx+10,by+4,C.am,11,600);
+});
+
+/* ---- 7c-3 阈值与覆盖率分布 ---- */
+var WMFW=224, WMFH=126, wmField=new Float32Array(WMFW*WMFH), wmFMin=9, wmFMax=-9;
+(function(){
+  for(var j=0;j<WMFH;j++) for(var i=0;i<WMFW;i++){
+    var v=wmF2(0.05+i/WMFW*1.3, 0.05+j/WMFH*0.8)[4];
+    wmField[j*WMFW+i]=v; if(v<wmFMin)wmFMin=v; if(v>wmFMax)wmFMax=v;
+  }
+})();
+var wmOff=document.createElement('canvas'); wmOff.width=WMFW; wmOff.height=WMFH;
+var wmOC=wmOff.getContext('2d'), wmImg=wmOC.createImageData(WMFW,WMFH);
+var wmAuto=true, wmLastTh=-9;
+run('cv-weatherfield',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var cov;
+  if(wmAuto){ cov=0.5+0.18*Math.sin(t*0.5); $('rg-wcov').value=cov.toFixed(2); }
+  else cov=parseFloat($('rg-wcov').value);
+  $('rg-wcov-v').textContent=cov.toFixed(2);
+  var th=1.035-cov;
+  var d=wmImg.data, covered=0, band=0;
+  for(var j=0;j<WMFH;j++) for(var i=0;i<WMFW;i++){
+    var idx=j*WMFW+i, v=wmField[idx], o=idx*4;
+    var vr=i+1<WMFW?wmField[idx+1]:v, vd=j+1<WMFH?wmField[idx+WMFW]:v;
+    if((v>=th)!==(vr>=th) || (v>=th)!==(vd>=th)){ d[o]=255; d[o+1]=183; d[o+2]=77; d[o+3]=255; }
+    else wmMaskColor(v,th,d,o);
+    if(v>=th) covered++;
+    if(v>=th-0.11 && v<th+0.11) band++;
+  }
+  wmOC.putImageData(wmImg,0,0);
+  var total=WMFW*WMFH;
+  // 左：地图
+  var mx=26, my=22, mw=W*0.585, mh=mw*WMFH/WMFW;
+  g.imageSmoothingEnabled=false; g.drawImage(wmOff,mx,my,mw,mh); g.imageSmoothingEnabled=true;
+  g.strokeStyle='#22303f'; g.lineWidth=1; g.strokeRect(mx,my,mw,mh);
+  var cur=((t*0.07)%1), cx=mx+cur*mw;
+  line(g,cx,my,cx,my+mh,'rgba(255,255,255,.55)',1.2);
+  var ci=Math.min(WMFW-1,Math.floor(cur*WMFW)), cj=Math.floor(WMFH*0.5), cv=wmField[cj*WMFW+ci];
+  dot(g,cx,my+(cj+0.5)/WMFH*mh,4,cv>=th?C.am:C.txt);
+  // 图例
+  var ly=my+mh+22, lx=mx;
+  var sw=[[WM_CLEAR,'晴空'],[WM_F1,'过渡 0–0.34'],[WM_F2,'0.34–0.67'],[WM_F3,'0.67–1'],[WM_CORE,'云区'],[ [255,183,77],'阈值线']];
+  for(var q=0;q<sw.length;q++){
+    var c=sw[q][0]; g.fillStyle='rgb('+c[0]+','+c[1]+','+c[2]+')'; g.fillRect(lx,ly-9,11,11);
+    txt(g,sw[q][1],lx+15,ly,C.dim,10.5); lx+=g.measureText(sw[q][1]).width+34;
+  }
+  // 右：直方图
+  var RX=Math.max(mx+mw+42,W*0.635), RW=W-RX-28;
+  var HY0=62, HY1=my+mh-12, NB=40, lo=wmFMin-0.02, hi=wmFMax+0.02;
+  var bins=new Array(NB); for(var b=0;b<NB;b++) bins[b]=0;
+  for(var n=0;n<total;n++){ var bi=Math.floor((wmField[n]-lo)/(hi-lo)*NB); if(bi<0)bi=0; if(bi>=NB)bi=NB-1; bins[bi]++; }
+  var bmax=1; for(var b2=0;b2<NB;b2++) if(bins[b2]>bmax) bmax=bins[b2];
+  txt(g,'天气值的分布（横向 40 档，纵轴 = 像素数）',RX,26,C.txt,11.5,700);
+  var xOfV=function(v){ return RX+(v-lo)/(hi-lo)*RW; };
+  // 过渡带与覆盖区底色
+  var xA=Math.max(RX,Math.min(RX+RW,xOfV(th-0.11))), xB=Math.max(RX,Math.min(RX+RW,xOfV(th+0.11))), xT=Math.max(RX+1,Math.min(RX+RW-1,xOfV(th)));
+  g.fillStyle='rgba(255,183,77,.13)'; g.fillRect(Math.max(RX,xA),HY0,Math.min(RX+RW,xB)-Math.max(RX,xA),HY1-HY0);
+  g.fillStyle='rgba(79,195,247,.16)'; g.fillRect(Math.min(RX+RW,xB),HY0,Math.max(0,RX+RW-Math.min(RX+RW,xB)),HY1-HY0);
+  for(var b3=0;b3<NB;b3++){
+    var bx0=RX+b3/NB*RW, bh=(bins[b3]/bmax)*(HY1-HY0);
+    var center=lo+(b3+0.5)/NB*(hi-lo);
+    g.fillStyle=center>=th?C.cy:'#3a4c5e';
+    g.fillRect(bx0+0.5,HY1-bh,RW/NB-1,bh);
+  }
+  line(g,RX,HY1,RX+RW,HY1,'#2e3d4c',1);
+  line(g,xT,HY0-6,xT,HY1+4,C.am,2);
+  line(g,xA,HY0,xA,HY1,C.am,1,[4,4]); line(g,xB,HY0,xB,HY1,C.am,1,[4,4]);
+  txt(g,'threshold',Math.min(xT,RX+RW-30),HY0-16,C.am,10.5,700,'center');
+  txt(g,'th−0.11',Math.max(RX+22,Math.min(RX+RW-20,xA)),HY1+16,C.am,10,500,'center');
+  txt(g,'th+0.11',Math.max(RX+22,Math.min(RX+RW-20,xB)),HY1+30,C.am,10,500,'center');
+  // 读数
+  var ry=HY1+56;
+  txt(g,'threshold = 1.035 − '+cov.toFixed(2)+' = '+th.toFixed(3),RX,ry,C.am,12.5,700);
+  txt(g,'阈值线右侧占比 = '+(covered/total*100).toFixed(1)+'%（越过阈值，算云区）',RX,ry+20,C.cy,12,600);
+  txt(g,'落在过渡带 th±0.11 内 = '+(band/total*100).toFixed(1)+'%（边缘薄云）',RX,ry+38,C.dim,11.5);
+  txt(g,'游标处 weather = '+cv.toFixed(3)+' → coverage = '+sstep(th-0.11,th+0.11,cv).toFixed(2),RX,ry+56,C.txt,11.5,600);
+});
+
+/* ---- 7c-4 天气值去向 ---- */
+run('cv-weatherflow',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var X0=18, BW=152, BH=40;
+  var src=[[18,'cloudWeather','.x 覆盖率  .y = a.a 高度倾向'],[78,'largeCloudWeather','sea.x 覆盖面  sea.y 云顶高度'],[138,'orographicCloud','bank（峡谷地形云，条件启用）']];
+  for(var i=0;i<src.length;i++){
+    var y=src[i][0];
+    box(g,X0,y,BW,BH,7,'#111a24','#2e3d4c');
+    txt(g,src[i][1],X0+8,y+17,C.cy,11.5,700);
+    txt(g,src[i][2],X0+8,y+33,C.dim,9.8);
+  }
+  var cx0=X0+BW+30, cy0=78, cw=128, ch=48;
+  box(g,cx0,cy0,cw,ch,7,'#111a24',C.am);
+  txt(g,'weather.x',cx0+8,cy0+19,C.am,12.5,700);
+  txt(g,'= max(三源)，不相加',cx0+8,cy0+37,C.dim,10.5);
+  function arrow(x1,y1,x2,y2,col,dash){ line(g,x1,y1,x2,y2,col,1.4,dash); var a=Math.atan2(y2-y1,x2-x1); g.fillStyle=col; g.beginPath(); g.moveTo(x2,y2); g.lineTo(x2-7*Math.cos(a-0.4),y2-7*Math.sin(a-0.4)); g.lineTo(x2-7*Math.cos(a+0.4),y2-7*Math.sin(a+0.4)); g.closePath(); g.fill(); }
+  arrow(X0+BW,38,cx0,cy0+10,'#3a4c5e');
+  arrow(X0+BW,98,cx0,cy0+24,'#3a4c5e');
+  arrow(X0+BW,158,cx0+40,cy0+ch,'#3a4c5e',[4,4]);
+  var ox=cx0+cw+34, ow=W-ox-18;
+  var outs=[
+    [20,'① 早退门','if (weather.x ≤ 0.001) return 0 → 晴空样本后面的 tower / shape 全不采','#3a4c5e',C.txt],
+    [72,'② 形状阈值','amount = saturate((shape − 0.60 + weather.x·0.22)·5) → 覆盖率越高，云越实','#3a4c5e',C.cy],
+    [124,'③ 云顶 top','lerp(0.28, 1, saturate(lerp(weather.y, tower, 0.70))) → 七成听中尺度 tower','#3a4c5e',C.gr],
+    [176,'④ 云海 sheet / top','sheet = sea.x·smoothstep(0.23,0.68, 0.54·shape+0.32·sea.z+0.28·sea.w)；sea.y 改云顶','#3a4c5e',C.am]
+  ];
+  for(var k=0;k<outs.length;k++){
+    var o=outs[k];
+    box(g,ox,o[0],ow,42,7,'#0d141c',k===0?'#22303f':'#2e3d4c');
+    txt(g,o[1],ox+9,o[0]+15,o[4],11.5,700);
+    txt(g,o[2],ox+9,o[0]+32,C.dim,10.4);
+    arrow(cx0+cw,cy0+ch/2,ox,o[0]+21,o[3],k===3?[4,4]:null);
+  }
+  // 流动光点
+  var ph=(t*0.55)%1;
+  for(var k2=0;k2<4;k2++){
+    if(k2===3 && ph>0.6) continue;
+    var y0=cy0+ch/2, y1=outs[k2][0]+21, fx=(ph*(k2===3?0.6:1))%1;
+    var lx1=cx0+cw, lx2=ox;
+    dot(g,lx1+(lx2-lx1)*fx, y0+(y1-y0)*fx, 2.6, k2===2?C.gr:k2===0?C.txt:C.cy);
+  }
+  txt(g,'实线：直接使用    虚线：条件参与（sea.x 为 0 时整段跳过）',18,H-10,C.dim,10.5);
+});
+
+$('bt-wauto').addEventListener('click',function(){ wmAuto=!wmAuto; this.classList.toggle('on',wmAuto); });
+$('rg-wcov').addEventListener('input',function(){ wmAuto=false; $('bt-wauto').classList.remove('on'); });
 
 })();
 </script>
