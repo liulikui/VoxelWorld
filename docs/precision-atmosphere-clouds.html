@@ -766,12 +766,130 @@ if (weather.x &lt;= 0.001) return 0;                     <span class="c">// 晴�
   </div>
 
   <h3>7.7 合成：深度感知上采样、地面云影、曙暮光</h3>
-  <div class="grid2">
-    <div class="card"><span class="k">上采样合成</span><h3><code>compositeClouds</code></h3><p>在低分辨率缓冲上做 2×2 双线性取样，每个 tap 的权重乘 <code>exp(−|tapOpaqueDepth − 当前深度| / σ)</code>；若 tap 的云平均距离落在不透明物之后（<code>dist.x &gt; opaque + slack</code>）直接剔除。最后 <code>云.rgb + 云.a · 背景</code>（预乘 alpha）。σ 近处收紧到 ~0.4% 深度，远处 1%。<code>clouds_composite.hlsl:4</code></p></div>
-    <div class="card"><span class="k">地面云影</span><h3><code>cloudGroundShadow</code></h3><p>从地表点沿太阳方向与云层中间球面求交，取该处天气覆盖率 <code>cover</code>，<code>optical = cover·厚度·σ·0.72</code>，阴影 = <code>0.22 + 0.78·exp(−optical)</code>。乘进地形的太阳阴影（<code>deferred.hlsl:193</code>），因为用全局天气遮罩，轨道视角不会出现闪烁的“阴影麻点”。</p></div>
-    <div class="card"><span class="k">曙暮光</span><h3><code>crepuscularInscatter</code></h3><p>沿视线前 22 km 取 6 个点（u² 分布），每个点调用 <code>cloudGroundShadow</code> 求“这里是否被云遮住”，平均得到 <code>airLit</code>；云影处的空气变暗（×0.58），云缝漏光处按 <code>pow(μ,4.5)·0.62 + pow(μ,16)·0.85</code> 加暖色光束（×1.15）。只在相机低于云底附近时生效。</p></div>
-    <div class="card"><span class="k">渲染顺序</span><h3>云在光照之前画</h3><p>云 pass 读 G-Buffer 的深度与不透明距离，写两张半分辨率 RT（光 + 距离/元数据）→ 时域重建 → 延迟光照 pass 在算天空与地表时读云、合成、叠云影和曙暮光 → TAA/TSR → 色调映射。</p></div>
+  <p>7.1～7.6 算出来的云，最终只留在两张<b>半分辨率</b>纹理里，而且云 pass 不写场景深度。相机看到的最后一张图，是在延迟光照 <code>deferredPS</code> 里把三样东西拼到一起的：已有的背景辐射、云 pass 留下的“光 + 透射率”、以及云对地表和空气造成的次级影响（地面云影、曙暮光）。</p>
+  <pre><span class="c">// clouds.hlsl:46-50 / 230-256 —— 云 pass 的两个输出</span>
+SV_Target0  cloudLighting  = float4( 预乘云散射光.rgb , T )   <span class="c">// T = 透射率：1 全透，0 全遮</span>
+SV_Target1  cloudDistances = float4( 加权平均云距离 , 该低分辨率像素对应的不透明距离 , 有效/步数 )</pre>
+  <p>合成公式就一行：<code>C = cloud.rgb + cloud.a · background</code>（<code>cloud.a</code> 就是透射率 <code>T</code>，也就是预乘 alpha 的“over”）。这里的 <code>background</code> 不是纯色：天空像素是 <code>skyRadiance()</code>（星空底 + 太阳圆盘 + <code>scatter()</code> 内散射），地表像素是 <code>radiance·transmittance + inscatter</code>。云只是叠在这层已经算好大气的背景之上，不透明物前面的云则决定 <code>T</code> 衰减多少背景。</p>
+
+  <h3>7.7.1 深度感知上采样：<code>compositeClouds</code></h3>
+  <p>云是在半分辨率（<code>cloudRender.zw</code>）上 trace 的，但延迟光照是全分辨率。如果直接对低分辨率缓冲做普通双线性，1 个云 texel 会覆盖 2×2 个全分辨率像素：在山脊、树梢、近景建筑和天空的交界处，属于天空的云颜色会被平均到前景上，前景背后本来该被挡住的云也会“渗”出来，形成一圈半分辨率的模糊光晕。所谓“深度感知”，就是<b>给 2×2 里的每个 tap 再乘一个按深度差衰减的权重，并把落在前景背后的 tap 直接剔除</b>。</p>
+  <pre><span class="c">// clouds_composite.hlsl:4-27 —— 每个全分辨率像素各算一次</span>
+float3 <span class="f">compositeClouds</span>(float3 background, float2 uv, float opaqueDistance) {
+    float2 p = uv * cloudRender.zw - 0.5;              <span class="c">// 映射到低分辨率纹素空间</span>
+    int2 first = int2(floor(p));  float2 fraction = frac(p);
+    float4 total = 0;  float totalWeight = 0;
+    const float local = localCloudWeight(opaqueDistance) * (1 - smoothstep(1000, 27000, opaqueDistance));
+    const float depthSigma     = lerp(max(100, opaqueDistance * .015), max(2, opaqueDistance * .008), local);
+    const float occlusionSlack = lerp(max(100, opaqueDistance * .010), max(2, opaqueDistance * .004), local);
+    for (int y = 0; y &lt; 2; ++y) for (int x = 0; x &lt; 2; ++x) {
+        int2 pixel = clamp(first + int2(x, y), 0, int2(cloudRender.zw) - 1);
+        float2 distances = cloudDistances.Load(int3(pixel, 0)).xy;   <span class="c">// x = 云平均距离, y = 不透明距离</span>
+        float w = (x ? fraction.x : 1 - fraction.x) * (y ? fraction.y : 1 - fraction.y);  <span class="c">// 双线性</span>
+        w *= exp(-abs(distances.y - opaqueDistance) / depthSigma);    <span class="c">// 深度差越大，越不信它</span>
+        if (distances.x &gt; opaqueDistance + occlusionSlack) w = 0;     <span class="c">// 云在前景后面 → 直接剔除</span>
+        total += cloudLighting.Load(int3(pixel, 0)) * w;
+        totalWeight += w;
+    }
+    if (totalWeight &lt; 0.0001) return background;          <span class="c">// 4 个 tap 全不可信：前景不叠云</span>
+    total /= totalWeight;
+    return total.rgb + total.a * background;              <span class="c">// 归一化后再预乘合成</span>
+}</pre>
+  <ul>
+    <li><b>① 双线性权重：</b>当前全分辨率像素落在低分辨率 2×2 网格的哪个小数位置 <code>fraction=(fx, fy)</code>，四个 tap 的几何权重就是 <code>(fx 或 1−fx)·(fy 或 1−fy)</code>，加起来为 1。</li>
+    <li><b>② 深度权重：</b>每个 tap 的 <code>distances.y</code> 是它对应的不透明场景距离（记录在 <code>cloudDistances</code> 的 y 通道）。用 <code>exp(−|tap.y − 当前像素深度| / σ)</code> 衰减：深度差 0 权重 1，差一个 σ 剩 0.37，差几个 σ 基本为 0。σ 随距离变化：<code>lerp(max(100, d·1.5%), max(2, d·0.8%), local)</code> —— 远景宽容（轨道上几十公里，云和地面本来就有厚度）；近景且距离在 1～27 km 的“本地云”权重高时收紧到 0.8%（最小 2 m），保证轮廓不被糊掉。</li>
+    <li><b>③ 遮挡剔除：</b>只看深度差还不够。低分辨率 tap 的 <code>distances.x</code> 是这条云光线的“加权平均云距离”；若它已经落在当前不透明像素后面（<code>dist.x &gt; opaque + slack</code>），说明那个 tap 的云被前景挡住了，它贡献的光/透射率不能拿来给前景用，直接 <code>w = 0</code>。<code>slack</code> 同样近景收紧（<code>lerp(max(100, d·1%), max(2, d·0.4%), local)</code>）。</li>
+    <li><b>④ 归一化与兜底：</b><code>total /= totalWeight</code> 保持能量（权重和不为 1 也不会变亮/变暗）。如果四个 tap 全部被剔除或权重和 &lt; 1e-4（比如正好在前景轮廓上，周围低分辨率样本全属于天空/地面另一侧），就<b>不叠加任何云，直接返回 background</b>——宁可不画，也不把半分辨率的云抹到前景上。</li>
+    <li><b>⑤ 最终合成：</b><code>total.rgb + total.a · background</code>，其中 <code>total.a = T</code> 是透射率。云厚的地方 T 小、背景被遮住；云缝 T 大、背景透出来。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-cloudupsample" style="aspect-ratio:900/410"></canvas>
+    <div class="cap">深度感知上采样逐像素演算（数据来自公式实算）。左：8×5 的低分辨率云网格叠在场景上，青色 texel 属于远景天空（不透明距离 1200 m、有云，云平均距离 650 m），橙色 texel 属于近景前景（不透明距离 120 m、云被挡在后面）；白点 = 当前正在算的全分辨率像素，小框 = 它所在的 2×2 低分辨率邻域。右：四个 tap 的双线性权重 <code>w</code>、深度权重 <code>exp(−|Δ|/σ)</code>、遮挡剔除结果与最终权重。白点从左到右扫过前景轮廓时可以看到：在天空一侧，深度权重把前景 tap 压到 0；在前景一侧，天空 tap 被 <code>dist.x &gt; opaque + slack</code> 直接判 0；最终权重全部来自同一侧。最下面两个色块对比“朴素双线性”（前景边缘渗出一圈云色光晕）与“深度感知”（前景保持干净）。</div>
   </div>
+
+  <h3>7.7.2 地面云影：<code>cloudGroundShadow</code></h3>
+  <p>云不只挡在镜头和背景之间，也挡在地面和太阳之间。地面上的每个着色点都要问一句：“我头顶顺着太阳方向看过去，有没有云？”<code>cloudGroundShadow</code> 不步进、不做体积采样，只用<b>一个解析的球面交点 + 一张低频天气图</b>给出大尺度的云影。</p>
+  <pre><span class="c">// clouds_composite.hlsl:31-44</span>
+float <span class="f">cloudGroundShadow</span>(float3 position) {
+    float radius = 0.5 * (cloudLayer.x + cloudLayer.y);         <span class="c">// 云层中间球面：离地 10 km</span>
+    float b = dot(position, sunlight.xyz);
+    float c = dot(position, position) - radius * radius;
+    float root = sqrt(max(0, b * b - c));
+    float t = b &lt; 0 ? root - b : -c / max(1, root + b);         <span class="c">// 射线与中球面的正交点距离</span>
+    float3 p = position + sunlight.xyz * t;                     <span class="c">// 太阳光线穿到云层中间的点</span>
+    const float3 advected = p + cloudRotationOffset(p, cloudWind.xy);
+    float cover = max(orographicCloud(p),
+                      max(cloudWeather(advected, 5000).x, largeCloudWeather(advected, 5000).x));
+    float optical = cover * (cloudLayer.y - cloudLayer.x) * cloudLayer.w * 0.72;   <span class="c">// 平均云量 × 厚度 × 消光</span>
+    const float3 relative = (position - planetEyeHi.xyz) - planetEyeLo.xyz;
+    return (.22 + .78 * exp(-optical)) * stormGroundShadow(relative);
+}</pre>
+  <ul>
+    <li><b>找云层交点：</b>云底 6 km、云顶 14 km，取中间半径 <code>radius = 10 km</code> 的球面当作“平均云层”。从地面点 <code>position</code> 沿太阳方向 <code>sunlight.xyz</code> 解 <code>|position + s·sun|² = radius²</code>：<code>b=dot(p,sun)</code>、<code>c=|p|²−r²</code>，正根写成 <code>b&lt;0 ? root−b : −c/(root+b)</code>——第二种形式避免了两个大数相减（和 DF64 那节的思路一样）。</li>
+    <li><b>只采天气覆盖率：</b>交点 <code>p</code> 先按风旋转（和云本体用同一个 <code>cloudRotationOffset</code>，云影和云严格同步移动），再用<b>固定 footprint = 5000 m</b> 调 <code>cloudWeather / largeCloudWeather</code>，并和 <code>orographicCloud(p)</code> 取 max。固定的大 footprint 意味着走较高的 mip：只取大尺度云量，不采 45 km 形状与 Worley 细节。</li>
+    <li><b>光学厚度与阴影：</b><code>optical = cover × 厚度 × 消光系数 × 0.72</code>。默认厚度 8,000 m、消光 <code>cloudLayer.w = cloudDensity×0.00035</code>（密度 1 时 <code>0.00035 m⁻¹</code>），所以 <code>optical ≈ cover × 2.016</code>。<code>shadow = 0.22 + 0.78·exp(−optical)</code>：晴空 <code>cover=0</code> 时 = 1（不遮）；半遮 <code>cover=0.5</code> 时 ≈ 0.50；全遮 <code>cover=1</code> 时 ≈ 0.32 —— 底部 0.22 是留给透光/边缘散射的底，不会让直射光完全归零。</li>
+    <li><b>为什么故意用“糊”的全局遮罩：</b>若在云影里也采细节噪声，轨视角下每朵小云都会投出一块阴影麻点，随镜头移动疯狂闪烁；用固定 5000 m footprint 的平滑低频云量，阴影是一整片柔和的暗区，与云的大轮廓对齐且稳定。</li>
+    <li><b>用到哪：</b>只乘进地形的直接光阴影里（<code>deferred.hlsl:194</code>：<code>if (terrain) shadow *= cloudGroundShadow(planetEyeHi + (planetEyeLo + relative))</code>），并且再乘 <code>stormGroundShadow(relative)</code>——雷暴单体在附近时额外压暗。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-groundshadow" style="aspect-ratio:900/350"></canvas>
+    <div class="cap">地面云影动图：剖面里橙色虚线 = 云层中间球面（离地 10 km），上下两条线之间是 6～14 km 的云层，云团亮度表示该处 <code>cover</code>（由天气场实时算出，随云漂移）。地面采样点从左向右移动，橙色射线从它出发沿太阳方向打到中间球面，落点的 <code>cover</code> 决定 <code>optical = cover·8000·0.00035·0.72</code>，再代入 <code>0.22 + 0.78·exp(−optical)</code>。右上是这条曲线（横轴 cover，纵轴阴影系数），圆点跟着当前落点走；右下灰色色块是地面直接光亮度（= shadow，由白到暗）。太阳高度缓慢摆动只改变射线几何，不影响阴影系数——阴影只由云量决定。</div>
+  </div>
+
+  <h3>7.7.3 曙暮光：<code>crepuscularInscatter</code></h3>
+  <p>地面云影管的是“地面直射光”；空气里的雾、霾、气溶胶也会被云遮住——云影里的空气变暗，云缝漏光处的空气被照亮，朝着太阳看时还会透出一条条光柱。这就是 RDR2 式体积光（云隙光 / 曙暮光）。项目没有单独做屏幕空间 god rays，而是在大气内散射 <code>inscatter</code> 算完之后，用 6 次 <code>cloudGroundShadow</code> 查询给空气的内散射乘一个明暗与光束项。</p>
+  <pre><span class="c">// clouds_composite.hlsl:48-82（节选关键行）</span>
+// 只在：云开启 + 覆盖率 &gt; 0.04 + 空气路径 ≥ 250 m，且相机在云底附近或以下
+const float localMask = 1.0 - smoothstep(cloudBase - 350.0, cloudBase + 550.0, eyeAlt);
+const float day = smoothstep(-0.04, 0.14, dot(normalize(eyePos), sunlight.xyz));   <span class="c">// 太阳在地平线以上</span>
+const float maxDist = min(airDistance, 22000.0);
+const float jitter = 每像素的帧变化抖动;
+for (int i = 0; i &lt; 6; ++i) {
+    const float u = (float(i) + jitter) / 6.0;
+    const float d = maxDist * (0.08 + 0.92 * u * u);            <span class="c">// 近处密、远处疏</span>
+    const float3 p = eyePos + viewDir * d;
+    const float pAlt = length(p) - atmosphere.x;
+    const float belowCloud = 1.0 - smoothstep(cloudBase - 250.0, cloudBase + 650.0, pAlt);
+    const float w = 1.0 - 0.45 * u;                             <span class="c">// 越近权重越大</span>
+    litSum += lerp(1.0, cloudGroundShadow(p), belowCloud) * w;  <span class="c">// 云底以下才查云影</span>
+    wSum += w;
+}
+const float airLit = saturate(litSum / max(1e-4, wSum));        <span class="c">// 0=全在云影，1=全晒到</span>
+const float mu = saturate(dot(viewDir, sunlight.xyz));          <span class="c">// 越朝向太阳越大</span>
+const float shaftPhase = pow(mu, 4.5) * 0.62 + pow(mu, 16.0) * 0.85;   <span class="c">// 宽 + 窄两个前向峰</span>
+const float distFactor = smoothstep(300.0, 9500.0, maxDist);
+const float shadowMod = lerp(1.0, lerp(0.58, 1.12, airLit), localMask * distFactor * 0.85);
+const float beam = max(0.0, airLit - 0.30) * shaftPhase * distFactor * localMask * day;
+const float3 beamTint = lerp(float3(1.10, 0.86, 0.56), float3(1.04, 0.96, 0.82), smoothstep(0.06, 0.40, sunHeight));
+return inscatter * shadowMod + inscatter * beamTint * (beam * 1.15);</pre>
+  <ul>
+    <li><b>生效范围：</b>云没开、覆盖率 ≤ 0.04、空气路径短于 250 m 都直接返回；<code>localMask = 1 − smoothstep(云底−350 m, 云底+550 m, 眼高)</code>：相机在地面/云底以下 = 1，爬进云层或穿到云顶以上逐渐淡到 0（站在云上方再看空气，没有“云底下的光柱”可言）；<code>day</code> 保证太阳在地平线附近及以上才出现。</li>
+    <li><b>6 个空气样本：</b>沿视线只取前 <code>min(airDistance, 22 km)</code>，位置按 <code>d = maxDist·(0.08 + 0.92·u²)</code> 分布（离眼睛越远间隔越大），<code>u=(i+jitter)/6</code> 带每像素、每帧变化的抖动，避免 6 个样本出现条带，交给 TAA 累积平滑。<code>w = 1 − 0.45u</code>：近处空气权重更高。</li>
+    <li><b>每个样本问一次云影：</b>只有样本点海拔低于云底附近（<code>belowCloud≈1</code>）时才调用 <code>cloudGroundShadow(p)</code>，否则按 1（被照亮）算。加权平均得到 <code>airLit∈[0,1]</code>：这条视线前方的空气平均有多少被太阳晒到。云成片时 <code>airLit</code> 低；视线前方正好是云缝时 <code>airLit</code> 高。</li>
+    <li><b>空气明暗（shadowMod）：</b><code>lerp(1, lerp(0.58, 1.12, airLit), k)</code>，<code>k = localMask·distFactor·0.85</code>。全云影 <code>airLit=0</code> 时空气内散射最多压到 <b>0.58 倍</b>（雾变暗、发灰）；全照亮时到 <b>1.12 倍</b>（雾更亮、泛白）；<code>distFactor</code> 让近处短视线（&lt;9.5 km）逐渐不参与，避免看脚下也变暗。</li>
+    <li><b>云隙光（beam）：</b><code>max(0, airLit − 0.30)</code>：空气里至少要 30% 受光才起光柱——全在云影里不会有光束，云缝越多光束越强。<code>shaftPhase = 0.62·μ^4.5 + 0.85·μ^16</code>：两个前向峰的叠加，<code>μ^4.5</code> 是较宽的一圈逆光提亮，<code>μ^16</code> 是紧贴太阳方向的窄亮柱；把视线从背对太阳转到朝向太阳，<code>shaftPhase</code> 从 0 涨到 1.47，光束迅速变亮。</li>
+    <li><b>颜色：</b><code>beamTint</code> 从低太阳高度（<code>sunHeight&lt;0.06</code>）的暖金色 <code>(1.10, 0.86, 0.56)</code> 过渡到太阳升高后的近中性 <code>(1.04, 0.96, 0.82)</code>；最终光束再乘 <code>1.15</code>。整个公式只在原来的 <code>inscatter</code> 上做乘法和加法，不改变云本体，也不需要额外 RT。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-crepuscular" style="aspect-ratio:900/410"></canvas>
+    <div class="cap">曙暮光逐样本演算：相机在云底以下、贴地朝太阳方向看。上方 6～14 km 是云层（亮度/空隙由天气场实时算出），橙色是太阳光线：每个空气样本沿太阳方向投到云层中间球面，落在云上则该样本被遮（紫灰色点），落在云缝则受光（黄色点）。6 个样本按 <code>d = maxDist·(0.08+0.92u²)</code> 排在视线上，加权得到 <code>airLit</code>。右侧显示 <code>airLit</code> 条、<code>shadowMod</code>、<code>beamTint</code> 与 <code>beam</code> 强度，以及 <code>shaftPhase(μ)</code> 双峰曲线上的当前位置（太阳高度与视线方向都在缓慢摆动）。云缝下方空气被提亮并出现暖色光柱，云影下方空气变暗。</div>
+  </div>
+
+  <h3>7.7.4 每条视线的最终合成顺序与渲染顺序</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>像素类型</th><th>deferredPS 里依次发生什么</th><th>代码</th></tr></thead>
+      <tbody>
+        <tr><td>天空（depth ≤ 0）</td><td><code>skyRadiance()</code>：星空底 + 太阳圆盘 → 乘 <code>transmittance</code> → 加 <code>scatter()</code> 内散射 → <code>compositeLandscapeAir()</code>（先 <code>compositeClouds</code> 叠云，再按地形/高度叠峡谷雾、高山云纱）→ 结束</td><td><code>deferred.hlsl:132-149</code> · <code>ecology_fog.hlsli:73-80</code></td></tr>
+        <tr><td>地形（code &lt; 252）</td><td>① <code>visibility()</code> 太阳阴影 × <code>cloudGroundShadow()</code> → ② <code>pbrDirect()</code> 直接光 → ③ <code>scatter()</code> 得空气内散射与透射 → ④ <code>crepuscularInscatter()</code> 给内散射加云影/光束 → ⑤ <code>radiance·transmittance + inscatter</code> 交给 <code>compositeLandscapeAir()</code> 叠云与雾</td><td><code>deferred.hlsl:194-223</code></td></tr>
+        <tr><td>其它不透明物（草、水、动物、模型）</td><td>不走地面云影和峡谷雾，但同样经 <code>compositeLandscapeAir()</code> 叠上体积云与空气透视，所以远处物体同样会被云遮住/透出</td><td><code>deferred.hlsl:200-223</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="callout"><p><b>一个容易忽略的点：</b><code>compositeClouds</code> 的 <code>opaqueDistance</code> 传的是当前像素的原始场景距离（<code>distance</code>，或天空的 <code>projection.w</code>）；而 <code>cloudGroundShadow</code> 和 <code>crepuscularInscatter</code> 都是直接 <code>Load</code> 低分辨率缓冲、按屏幕坐标 <code>uv·cloudRender.zw</code> 取云，它们不依赖当前像素深度，所以只对“地面/空气”生效，不会在云自身上再叠一层云影。合成在 <code>deferredPS</code> 里完成之后，画面才进入 TAA/TSR 和 ACES 色调映射（见下面的渲染顺序）。</p></div>
 
   <div class="pipe">
     <div class="st"><span class="tag cy">① 几何</span><b>G-Buffer / 深度</b>顶点在 DF64 里减去相机，写相对坐标与 G-Buffer</div>
@@ -2576,6 +2694,337 @@ run('cv-weatherflow',function(g,W,H,t){
 
 $('bt-wauto').addEventListener('click',function(){ wmAuto=!wmAuto; this.classList.toggle('on',wmAuto); });
 $('rg-wcov').addEventListener('input',function(){ wmAuto=false; $('bt-wauto').classList.remove('on'); });
+
+/* ===== 7.7.1 深度感知上采样 compositeClouds ===== */
+(function(){
+  var COLS=8, ROWS=5;
+  function isFg(xn,yn){ return xn > 0.44 + 0.36*yn; }
+  var BGS=[18,34,52], BGF=[7,11,17];   // 0..255 背景色（天空 / 前景）
+  run('cv-cloudupsample', function(g,W,H,t){
+    g.clearRect(0,0,W,H);
+    var SX=22,SY=22,SW=Math.round(W*0.54),SH=H-44;
+    function css(r,r2,b,k){ function ch(v){ v=Math.max(0,Math.min(1,v*k)); return Math.round(255*v); } return 'rgb('+ch(r)+','+ch(r2)+','+ch(b)+')'; }
+    // 天空底
+    box(g,SX,SY,SW,SH,4,'#0e1b29','#243345');
+    var cw=SW/COLS, chh=SH/ROWS;
+    // 每个天空 texel 里的“低分辨率云团”
+    for(var j=0;j<ROWS;j++) for(var i=0;i<COLS;i++){
+      if(!isFg((i+0.5)/COLS,(j+0.5)/ROWS)){
+        var cx=SX+(i+0.5)*cw, cy=SY+(j+0.5)*chh;
+        dot(g,cx,cy,cw*0.44,'rgba(196,220,236,0.20)');
+        dot(g,cx-5,cy+4,cw*0.32,'rgba(196,220,236,0.20)');
+      }
+    }
+    // 前景剪影
+    g.beginPath(); g.moveTo(SX+0.44*SW,SY);
+    for(var yy=0; yy<=SH; yy+=6){ var yn=yy/SH; g.lineTo(SX+(0.44+0.36*yn)*SW, SY+yy); }
+    g.lineTo(SX+SW,SY+SH); g.lineTo(SX+SW,SY); g.closePath();
+    g.fillStyle='#070c12'; g.fill();
+    // 网格与 texel 中心
+    for(var i=0;i<=COLS;i++) line(g,SX+i*cw,SY,SX+i*cw,SY+SH,'rgba(255,255,255,0.055)',1);
+    for(var j=0;j<=ROWS;j++) line(g,SX,SY+j*chh,SX+SW,SY+j*chh,'rgba(255,255,255,0.055)',1);
+    for(var j=0;j<ROWS;j++) for(var i=0;i<COLS;i++){
+      var cx=SX+(i+0.5)*cw, cy=SY+(j+0.5)*chh, fg=isFg((i+0.5)/COLS,(j+0.5)/ROWS);
+      dot(g,cx,cy,2.4,fg?C.am:C.cy);
+      txt(g,fg?'120':'1200',cx+4,cy-4,fg?'rgba(255,183,77,.8)':'rgba(79,195,247,.8)',8.5,500);
+    }
+    // 游标
+    var xn=0.65+0.15*Math.sin(t*0.5), yn=0.62;
+    var cpx=SX+xn*SW, cpy=SY+yn*SH;
+    var pX=xn*COLS-0.5, pY=yn*ROWS-0.5;
+    var ix0=Math.floor(pX), iy0=Math.floor(pY), frx=pX-ix0, fry=pY-iy0;
+    var curFg=isFg(xn,yn), curD=curFg?120:1200;
+    var local=(1-sstep(1000,27000,curD));
+    var sigma=lerp(Math.max(100,curD*0.015), Math.max(2,curD*0.008), local);
+    var slack=lerp(Math.max(100,curD*0.010), Math.max(2,curD*0.004), local);
+    var bgc=curFg?BGF:BGS;
+    // 2x2 邻域框
+    var bx0=SX+Math.max(0,ix0)*cw, by0=SY+Math.max(0,iy0)*chh;
+    g.strokeStyle=C.txt; g.lineWidth=1.2; g.setLineDash([4,3]);
+    g.strokeRect(bx0,by0,cw*2,chh*2); g.setLineDash([]);
+    dot(g,cpx,cpy,4.2,'#ffffff'); dot(g,cpx,cpy,2,'#0b1016');
+    // 采样
+    var taps=[], naiveR=0,naiveG=0,naiveB=0, sumR=0,sumG=0,sumB=0, sumW=0;
+    for(var y=0;y<2;y++) for(var x=0;x<2;x++){
+      var ti=Math.min(COLS-1,Math.max(0,ix0+x)), tj=Math.min(ROWS-1,Math.max(0,iy0+y));
+      var tfg=isFg((ti+0.5)/COLS,(tj+0.5)/ROWS);
+      var td=tfg?120:1200;
+      var distX=tfg?0:650;                 // 前景 tap 的云被挡在 120 m 之后
+      var tr=tfg?0:0.62*0.5, tg=tfg?0:0.74*0.5, tb=tfg?0:0.84*0.5, tT=tfg?1:0.38;
+      var wb=(x?frx:1-frx)*(y?fry:1-fry);
+      var dw=Math.exp(-Math.abs(td-curD)/sigma);
+      var rej=(!tfg) && (distX > curD + slack);
+      var wf=rej?0:wb*dw;
+      naiveR+=wb*(tr+tT*bgc[0]/255); naiveG+=wb*(tg+tT*bgc[1]/255); naiveB+=wb*(tb+tT*bgc[2]/255);
+      sumR+=wf*(tr+tT*bgc[0]/255); sumG+=wf*(tg+tT*bgc[1]/255); sumB+=wf*(tb+tT*bgc[2]/255); sumW+=wf;
+      taps.push({ix:ti,iy:tj,fg:tfg,d:td,distX:distX,wb:wb,dw:dw,rej:rej,wf:wf});
+    }
+    var awareR,awareG,awareB;
+    if(sumW<1e-4){ awareR=bgc[0]/255; awareG=bgc[1]/255; awareB=bgc[2]/255; }
+    else { awareR=sumR/sumW; awareG=sumG/sumW; awareB=sumB/sumW; }
+    function norm(c){ return 'rgb('+Math.round(255*Math.max(0,Math.min(1,c[0])))+','+Math.round(255*Math.max(0,Math.min(1,c[1])))+','+Math.round(255*Math.max(0,Math.min(1,c[2])))+')'; }
+    // 高亮当前 2x2 里参与加权的 tap
+    for(var k=0;k<taps.length;k++){
+      var tp=taps[k], tx=SX+(tp.ix+0.5)*cw, ty=SY+(tp.iy+0.5)*chh;
+      if(tp.wf>1e-4){ g.strokeStyle=C.gr; g.lineWidth=1.6; g.beginPath(); g.arc(tx,ty,8,0,6.2832); g.stroke(); }
+    }
+    // 右侧演算面板
+    var x0=SX+SW+24, wW=W-x0-14, y=40;
+    txt(g,'当前全分辨率像素（白点）',x0,y,C.txt,13,700); y+=19;
+    txt(g,'p = uv·低分辨率尺寸 − 0.5 = ('+(xn*COLS).toFixed(2)+', '+(yn*ROWS).toFixed(2)+')',x0,y,C.dim,10.5); y+=16;
+    txt(g,'first = ('+Math.max(0,Math.min(COLS-1,ix0))+', '+Math.max(0,Math.min(ROWS-1,iy0))+')   fraction = ('+frx.toFixed(2)+', '+fry.toFixed(2)+')',x0,y,C.dim,10.5); y+=16;
+    txt(g,'当前不透明深度 d = '+curD+' m（'+(curFg?'前景':'天空')+'）',x0,y,curFg?C.am:C.cy,11,700); y+=21;
+    // 表头
+    txt(g,'tap',x0+26,y,C.dim,10); txt(g,'tap 深度',x0+86,y,C.dim,10);
+    txt(g,'双线性',x0+150,y,C.dim,10); txt(g,'× 深度权重',x0+202,y,C.dim,10); txt(g,'最终 w',x0+280,y,C.dim,10); y+=5;
+    line(g,x0,y,x0+wW,y,C.grid,1); y+=15;
+    var anyRej=false;
+    for(var k=0;k<taps.length;k++){
+      var tp=taps[k], tx=x0+6, ty=y+k*17;
+      dot(g,tx,ty-3.5,3.5,tp.fg?C.am:C.cy);
+      txt(g,'('+tp.ix+','+tp.iy+')',x0+26,ty,C.txt,10);
+      txt(g,String(tp.d)+' m',x0+86,ty,tp.fg?C.am:C.cy,10);
+      txt(g,tp.wb.toFixed(2),x0+150,ty,C.txt,10);
+      txt(g,'× '+tp.dw.toFixed(tp.dw<0.01?3:2),x0+202,ty,tp.rej?C.pk:(tp.dw<0.01?'#5c6b7a':C.gr),10);
+      txt(g,tp.rej?'剔除 0':tp.wf.toFixed(3),x0+280,ty,tp.rej?C.pk:C.txt,10,tp.rej?700:500);
+      if(tp.rej) anyRej=true;
+    }
+    y+=4*17+2;
+    txt(g,anyRej?'剔除条件：天空 tap 的 dist.x = 650 > d + slack = '+(curD+slack).toFixed(0)+' → 云在 120 m 前景之后':'剔除条件 dist.x > d + slack：本帧无天空 tap 满足',x0,y,C.pk,9.5); y+=18;
+    txt(g,'σ = lerp(max(100, d·1.5%), max(2, d·0.8%), local) = '+sigma.toFixed(2)+' m',x0,y,C.dim,10.5); y+=16;
+    txt(g,'slack = lerp(max(100, d·1%), max(2, d·0.4%), local) = '+slack.toFixed(2)+' m',x0,y,C.dim,10.5); y+=16;
+    txt(g,'totalWeight = '+sumW.toFixed(3)+(sumW<1e-4?'  < 1e-4 → 直接 return background':'  → 归一化再合成'),x0,y,sumW<1e-4?C.am:C.gr,11,700); y+=18;
+    txt(g,'C = total.rgb + total.a · background',x0,y,C.dim,10.5); y+=22;
+    // 对比色块
+    txt(g,'朴素双线性（不看深度）',x0,y,C.dim,10.5); txt(g,'深度感知（本算法）',x0+150,y,C.dim,10.5); y+=6;
+    g.fillStyle=norm([naiveR,naiveG,naiveB]); g.fillRect(x0,y,144,38);
+    g.strokeStyle=C.line; g.strokeRect(x0+0.5,y+0.5,143,37);
+    g.fillStyle=norm([awareR,awareG,awareB]); g.fillRect(x0+158,y,144,38);
+    g.strokeStyle=C.line; g.strokeRect(x0+158.5,y+0.5,143,37);
+    y+=50;
+    txt(g,'前景边缘被邻格云色抹出一圈光晕',x0,y,C.pk,9.5);
+    txt(g,sumW<1e-4?'全部 tap 不可信：前景保持原样':'与直视一致，没有渗色',x0+158,y,C.gr,9.5);
+  });
+})();
+
+/* ===== 7.7.2 地面云影 cloudGroundShadow ===== */
+(function(){
+  function covX(wxKm,tt){
+    var v=wmF2(0.12 + wxKm/11 + tt*0.008, 0.37)[4];
+    return sstep(0.44,0.64,v);
+  }
+  run('cv-groundshadow', function(g,W,H,t){
+    g.clearRect(0,0,W,H);
+    var SX=24,SY=20,SW=Math.round(W*0.58),SH=H-40;
+    box(g,SX,SY,SW,SH,4,'#0c141d','#243345');
+    var groundY=SY+SH-12, pxkm=(SH-46)/16;
+    var baseY=groundY-6*pxkm, midY=groundY-10*pxkm, topY=groundY-14*pxkm;
+    var pxx=SW/40;
+    // 云层团块（天气场算出的 cover）
+    for(var x=0; x<=SW; x+=7){
+      var wx=x/pxx, c=covX(wx,t);
+      if(c<0.12) continue;
+      var col = c>0.72?'rgba(225,238,248,0.42)':c>0.44?'rgba(180,208,228,0.28)':'rgba(120,150,172,0.20)';
+      var ry=(baseY-topY)*0.5*(0.55+0.35*c);
+      g.fillStyle=col; g.beginPath();
+      g.ellipse(SX+x, midY, 10, ry, 0, 0, 6.2832); g.fill();
+    }
+    line(g,SX,midY,SX+SW,midY,'rgba(255,183,77,0.55)',1,[4,3]);
+    txt(g,'云层中间球面 10 km',SX+6,midY-5,'rgba(255,183,77,0.8)',9.5);
+    line(g,SX,topY,SX+SW,topY,'rgba(207,227,240,0.25)',1,[2,4]);
+    txt(g,'云顶 14 km',SX+6,topY-4,C.dim,9);
+    line(g,SX,baseY,SX+SW,baseY,'rgba(207,227,240,0.25)',1,[2,4]);
+    txt(g,'云底 6 km',SX+6,baseY+11,C.dim,9);
+    line(g,SX,groundY,SX+SW,groundY,'#39485a',2);
+    txt(g,'地面',SX+6,groundY+15,C.dim,9.5);
+    // 移动的采样点 + 太阳射线
+    var xgKm=6+24*(0.5+0.5*Math.sin(t*0.35));
+    var xpg=SX+xgKm*pxx;
+    var el=(50+14*Math.sin(t*0.27))*Math.PI/180;
+    var dxKm=10/Math.tan(el);
+    var xh=xgKm+dxKm;
+    var cover=xh<0?0:covX(xh,t);
+    var optical=cover*8000*0.00035*0.72;
+    var shadow=0.22+0.78*Math.exp(-optical);
+    var hx=xpg+dxKm*pxx;
+    line(g,xpg,groundY,hx,midY,'rgba(255,183,77,0.85)',2);
+    // 射线继续到云顶示意
+    line(g,hx,midY,hx+(midY-topY)/Math.tan(el),topY,'rgba(255,183,77,0.28)',1,[3,3]);
+    dot(g,xpg,groundY,4.5,C.am); txt(g,'地面采样点',xpg-22,groundY+29,C.am,10);
+    dot(g,hx,midY,5,'#fff2d6');
+    txt(g,'射线打到云层：cover = '+cover.toFixed(2),Math.min(SX+SW-172,Math.max(SX+8,hx-60)),midY-10,'#ffe0b2',10);
+    // 太阳
+    var sunR=SW*0.86;
+    dot(g,SX+sunR,groundY-Math.tan(el)*sunR,9,C.am);
+    // 右侧面板
+    var RX=SX+SW+26, RW=W-RX-16, y=42;
+    txt(g,'地面云影（只看云量，不步进）',RX,y,C.txt,12.5,700); y+=22;
+    txt(g,'shadow = 0.22 + 0.78·exp(−optical)',RX,y,C.dim,10.5); y+=16;
+    txt(g,'optical = cover × 8000 × 0.00035 × 0.72 = cover × 2.016',RX,y,C.dim,10.5); y+=16;
+    txt(g,'cover = '+cover.toFixed(3)+'    optical = '+optical.toFixed(3)+'    shadow = '+shadow.toFixed(3),RX,y,C.am,11.5,700); y+=26;
+    // 曲线
+    var PX0=RX+36, PX1=RX+210, PY0=132, PY1=238;
+    line(g,PX0,PY1,PX1,PY1,C.dim,1); line(g,PX0,PY0,PX0,PY1,C.dim,1);
+    for(var k=0;k<=4;k++){
+      var gv=k/4, gy2=PY1-gv*(PY1-PY0);
+      line(g,PX0,gy2,PX1,gy2,'#151f2a',1);
+      txt(g,gv.toFixed(2),PX0-6,gy2+3,C.dim,9,500,'right');
+    }
+    txt(g,'0',PX0,PY1+14,C.dim,9,'center'); txt(g,'cover',PX1-10,PY1+14,C.dim,9.5,'center');
+    txt(g,'shadow',PX0+2,PY0-8,C.dim,9.5);
+    g.strokeStyle=C.gr; g.lineWidth=2; g.beginPath();
+    for(var k=0;k<=100;k++){ var cc=k/100, ss=0.22+0.78*Math.exp(-cc*2.016); var xx=PX0+cc*(PX1-PX0), yy=PY1-ss*(PY1-PY0); if(k===0)g.moveTo(xx,yy); else g.lineTo(xx,yy); }
+    g.stroke();
+    var sx=PX0+cover*(PX1-PX0), sy=PY1-shadow*(PY1-PY0);
+    dot(g,sx,sy,4.5,C.am);
+    line(g,sx,PY1,sx,sy,'rgba(255,183,77,0.35)',1,[2,2]);
+    // 地面亮度色块
+    var swx=RX+236, swy=140;
+    txt(g,'地面直接光 = shadow',swx,swy-8,C.dim,10);
+    var gcol=Math.round(255*shadow);
+    g.fillStyle='rgb('+gcol+','+gcol+','+gcol+')'; g.fillRect(swx,swy,86,58);
+    g.strokeStyle=C.line; g.strokeRect(swx+0.5,swy+0.5,85,57);
+    txt(g,shadow.toFixed(2)+' ×',swx+10,swy+34,'#101820',13,700);
+    txt(g,'deferred.hlsl:194',RX,PX1+40,C.dim,10);
+    txt(g,'地形太阳阴影 *= cloudGroundShadow()',RX,PX1+56,C.dim,10);
+    txt(g,'再 × stormGroundShadow()：雷暴单体额外压暗',RX,PX1+72,C.dim,10);
+    txt(g,'固定 footprint 5000 m：只取低频云量，轨道视角不闪',RX,PX1+92,C.cy,10);
+  });
+})();
+
+/* ===== 7.7.3 曙暮光 crepuscularInscatter ===== */
+(function(){
+  function crepCov(wx,tt){
+    var v=wmF2(0.12 + wx/32000*3.2 + tt*0.01, 0.62)[4];
+    return sstep(0.43,0.63,v);
+  }
+  run('cv-crepuscular', function(g,W,H,t){
+    g.clearRect(0,0,W,H);
+    var SX=22,SY=16,SW=Math.round(W*0.66),SH=H-36;
+    box(g,SX,SY,SW,SH,4,'#0d1622','#243345');
+    var groundY=SY+SH-16, sky=(SH-84)/16000;      // px / m（纵向）
+    var spanX=50000;                              // 横向展示 0~50 km
+    var pxX=SW/spanX;
+    var baseY=groundY-6000*sky, midY=groundY-10000*sky, topY=groundY-14000*sky;
+    var eyeX=SX+26, eyeY=groundY-300*sky;
+    var el=(26+8*Math.sin(t*0.33))*Math.PI/180;  // 太阳高度 18°~34°
+    var sunHeight=Math.sin(el);
+    var day=sstep(-0.04,0.14,sunHeight);
+    var offDeg=18+12*Math.sin(t*0.37);            // 视线与太阳方向的夹角 6°~30°
+    var rayEl=el + offDeg*Math.PI/180;
+    var mu=Math.max(0,Math.min(1,Math.cos(offDeg*Math.PI/180)));
+    g.save(); g.beginPath(); g.rect(SX,SY,SW,SH); g.clip();
+    // 地面
+    g.fillStyle='#131c25'; g.fillRect(SX,groundY,SW,SY+SH-groundY);
+    line(g,SX,groundY,SX+SW,groundY,'#3b4c60',1.5);
+    // 云层与云隙
+    var gaps=[];
+    for(var x=0; x<=SW; x+=9){
+      var wx=x/pxX, c=crepCov(wx,t);
+      if(c<0.22){ if(gaps.length===0 || x-gaps[gaps.length-1]>50) gaps.push(x); continue; }
+      var col = c>0.75?'rgba(225,238,248,0.55)':c>0.46?'rgba(178,206,226,0.36)':'rgba(120,150,172,0.22)';
+      var ry=(baseY-topY)*0.5*(0.55+0.35*c);
+      g.fillStyle=col; g.beginPath();
+      g.ellipse(SX+x, midY, 13, ry, 0, 0, 6.2832); g.fill();
+    }
+    // 空气样本
+    var maxDist=22000, jit=(t*0.28)%1, samples=[], litSum=0, wSum=0;
+    for(var i=0;i<6;i++){
+      var u=(i+jit)/6, d=maxDist*(0.08+0.92*u*u);
+      var dxs=d*Math.cos(rayEl), dys=d*Math.sin(rayEl);
+      var px=eyeX+dxs*pxX, py=eyeY-dys*sky;
+      var wx=dxs; // eye at world x = 0
+      var alt=300+dys;
+      var below=1-sstep(5750,6650,alt);
+      var lit=1, hitpx=-1;
+      if(below>0.001){
+        var dxCloud=(10000-alt)/Math.tan(el);
+        var hx=wx+dxCloud;
+        var cover=hx<0?0:crepCov(hx,t);
+        var sh=0.22+0.78*Math.exp(-cover*2.016);
+        lit=lerp(1,sh,below);
+        hitpx=eyeX+hx*pxX;
+        line(g,px,py,hitpx,midY,'rgba(255,183,77,0.22)',1,[2,3]);
+      }
+      var w=1-0.45*u;
+      litSum+=lit*w; wSum+=w;
+      samples.push({u:u,d:d,x:px,y:py,alt:alt,lit:lit,w:w,hitpx:hitpx});
+    }
+    var airLit=Math.max(0,Math.min(1,litSum/wSum));
+    var shaftPhase=Math.pow(mu,4.5)*0.62+Math.pow(mu,16)*0.85;
+    var distFactor=sstep(300,9500,maxDist);
+    var localMask=1;
+    var shadowMod=lerp(1, lerp(0.58,1.12,airLit), localMask*distFactor*0.85);
+    var beam=Math.max(0,airLit-0.30)*shaftPhase*distFactor*localMask*day;
+    var tintS=sstep(0.06,0.40,sunHeight);
+    var tint=[lerp(1.10,1.04,tintS),lerp(0.86,0.96,tintS),lerp(0.56,0.82,tintS)];
+    // 云隙光柱
+    for(var k=0;k<gaps.length;k++){
+      var gx=SX+gaps[k];
+      var bx=gx-(baseY-groundY)/Math.tan(el);
+      var al=0.025+0.09*Math.min(1,beam*0.8);
+      g.fillStyle='rgba(255,196,120,'+al.toFixed(3)+')';
+      g.beginPath(); g.moveTo(gx-4,baseY); g.lineTo(gx+4,baseY); g.lineTo(bx+14,groundY); g.lineTo(bx-14,groundY); g.closePath(); g.fill();
+    }
+    // 视线
+    line(g,eyeX,eyeY,eyeX+maxDist*Math.cos(rayEl)*pxX,eyeY-maxDist*Math.sin(rayEl)*sky,'rgba(255,255,255,0.45)',1.2,[5,4]);
+    // 太阳
+    var sunX=SX+SW-40, sunY=groundY-Math.tan(el)*(sunX-eyeX);
+    dot(g,sunX,sunY,15,'rgba(255,183,77,0.22)');
+    dot(g,sunX,sunY,8,C.am);
+    // 样本点
+    for(var i=0;i<samples.length;i++){
+      var s=samples[i];
+      var col2=s.lit>0.80?'#ffd27f':s.lit>0.55?'#c9a26b':'#b39ddb';
+      if(s.hitpx>0 && s.hitpx<SX+SW) dot(g,s.hitpx,midY,2.5,'rgba(255,210,140,0.8)');
+      dot(g,s.x,s.y,4.2,col2);
+      txt(g,(i+1),s.x+6,s.y-4,col2,9,700);
+    }
+    dot(g,eyeX,eyeY,4.5,C.cy);
+    txt(g,'相机（云底以下）',eyeX+2,eyeY-9,C.cy,9.5);
+    g.restore();
+    txt(g,'太阳高度 sunHeight = '+sunHeight.toFixed(2)+'   day = '+day.toFixed(2)+'   横向 0～50 km，云底 6 km / 云顶 14 km',SX+8,SY+30,C.dim,9.5);
+    // 右侧面板
+    var RX=SX+SW+20, RW=W-RX-14, y=38;
+    txt(g,'airLit：视线前 22 km 内 6 个空气样本',RX,y,C.txt,12,700); y+=17;
+    for(var i=0;i<samples.length;i++){
+      var s=samples[i], col2=s.lit>0.80?'#ffd27f':s.lit>0.55?'#c9a26b':'#8a6fa8';
+      dot(g,RX+5,y-3.5,3.5,col2);
+      txt(g,'样本'+(i+1)+'  d = '+(s.d/1000).toFixed(1)+' km  w = '+s.w.toFixed(2)+'  lit = '+s.lit.toFixed(2),RX+16,y,C.txt,10);
+      y+=14.5;
+    }
+    y+=4;
+    var bw=150;
+    txt(g,'airLit',RX,y+3,C.dim,10);
+    box(g,RX+52,y-8,bw,12,3,'#1a2532',C.line);
+    box(g,RX+52,y-8,Math.max(1,bw*airLit),12,3,C.gr,null);
+    txt(g,airLit.toFixed(2),RX+52+bw+8,y+3,C.gr,11,700);
+    y+=22;
+    txt(g,'shadowMod = lerp(1, lerp(0.58,1.12,airLit), 0.85) = '+shadowMod.toFixed(3),RX,y,C.txt,10.5); y+=15;
+    txt(g,'beam = max(0, airLit−0.30)·shaftPhase·distFactor·day',RX,y,C.dim,10); y+=15;
+    txt(g,'        = '+beam.toFixed(3)+'   (distFactor=1, localMask=1)',RX,y,C.txt,10.5); y+=15;
+    txt(g,'μ = '+mu.toFixed(3)+'   shaftPhase = 0.62μ^4.5 + 0.85μ^16 = '+shaftPhase.toFixed(3),RX,y,C.txt,10.5); y+=18;
+    // 相位曲线
+    var PX0=RX+28, PX1=RX+170, PY0=286, PY1=392;
+    line(g,PX0,PY1,PX1,PY1,C.dim,1); line(g,PX0,PY0,PX0,PY1,C.dim,1);
+    for(var k=0;k<=2;k++){ var gv=k*0.75, gy2=PY1-gv/1.5*(PY1-PY0); line(g,PX0,gy2,PX1,gy2,'#151f2a',1); txt(g,gv.toFixed(2),PX0-6,gy2+3,C.dim,8.5,500,'right'); }
+    txt(g,'0',PX0,PY1+13,C.dim,9,'center'); txt(g,'μ',PX1,PY1+13,C.dim,9.5,'center'); txt(g,'shaftPhase',PX0+2,PY0-7,C.dim,9.5);
+    g.strokeStyle=C.am; g.lineWidth=2; g.beginPath();
+    for(var k=0;k<=100;k++){ var mm=k/100, ph=Math.pow(mm,4.5)*0.62+Math.pow(mm,16)*0.85; var xx=PX0+mm*(PX1-PX0), yy=PY1-ph/1.5*(PY1-PY0); if(k===0)g.moveTo(xx,yy); else g.lineTo(xx,yy); }
+    g.stroke();
+    var mx=PX0+mu*(PX1-PX0), my=PY1-shaftPhase/1.5*(PY1-PY0);
+    dot(g,mx,my,4,C.txt);
+    // 光束颜色
+    var swx=RX+200, swy=304;
+    txt(g,'beamTint（光束颜色）',swx,swy-8,C.dim,9.5);
+    function ch(v){ return Math.round(255*Math.max(0,Math.min(1,v*0.86))); }
+    g.fillStyle='rgb('+ch(tint[0])+','+ch(tint[1])+','+ch(tint[2])+')'; g.fillRect(swx,swy,58,30);
+    g.strokeStyle=C.line; g.strokeRect(swx+0.5,swy+0.5,57,29);
+    txt(g,'('+tint[0].toFixed(2)+', '+tint[1].toFixed(2)+', '+tint[2].toFixed(2)+')',swx,swy+44,C.dim,9);
+    txt(g,'低太阳→暖金，升高→近中性',swx,swy+57,C.dim,8.5);
+    txt(g,'最终：inscatter × shadowMod + inscatter × beamTint × (beam×1.15)',SX+8,SY+12,C.dim,9.5);
+  });
+})();
 
 })();
 </script>
