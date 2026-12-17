@@ -92,6 +92,14 @@ struct GpuMemoryInfo {
 };
 // Planet-local volumetric paint; independent of triangles, LOD and camera origin.
 struct SurfaceMaterialEdit { Vec center; double radius{3}; unsigned layer{}; double strength{1}; };
+// Dynamic grass-bending interactor (Invoker, wolf, or trailing wake sphere).
+struct GrassInteractor {
+    Vec position{};
+    Vec prevPosition{};
+    Vec velocity{};
+    double radius{1.0};
+    double strength{1.0};
+};
 
 class Dx12Renderer {
 public:
@@ -110,6 +118,7 @@ public:
     // Hardware GPU skinning: upload static bind-pose LOD meshes per species (0=Wolf, 1=Bird), then update only bone palettes per frame.
     void setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVertex>, 3>& lodMeshes, std::uint32_t species = 0);
     void setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances, const std::vector<GpuSkinMatrix>& bones);
+    void setGrassInteractors(const std::vector<GrassInteractor>& interactors);
     std::optional<std::uint32_t> pickEcology(int x, int y);
     EcologyDrawStats ecologyDrawStats() const;
     bool terrainUploadsReady() const;

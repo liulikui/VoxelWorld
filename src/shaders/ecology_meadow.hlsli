@@ -178,6 +178,61 @@ void bendGrass(EcologyJoint blade, float2 bend, inout float3 p, inout float3 nor
     normal.z-=2*dot(slope,normal.xy);
 }
 
+struct GpuGrassInteractor {
+    float4 posRadius;       // xyz = current pos relative to cur camera eye, w = radius (m)
+    float4 prevPosStrength; // xyz = previous pos relative to cur camera eye, w = per-interactor strength
+    float4 velPad;          // xyz = world tangent velocity (m/s)
+};
+StructuredBuffer<GpuGrassInteractor> grassInteractors : register(t46);
+
+float2 grassInteractionPush(float3 bladeRel, float3 right, float3 forward, float3 up, float dist, bool usePrev) {
+    const uint count = (uint)grassInteract.w;
+    const float maxRange = grassInteract.y;
+    const float rangeFade = 1.0 - smoothstep(maxRange * 0.78, maxRange, dist);
+    if (rangeFade <= 0.001) return 0;
+    float2 totalPush = 0;
+    [loop] for (uint i = 0; i < count; ++i) {
+        const GpuGrassInteractor actor = grassInteractors[i];
+        const float radius = actor.posRadius.w;
+        const float3 actorPos = usePrev ? actor.prevPosStrength.xyz : actor.posRadius.xyz;
+        const float3 rel = bladeRel - actorPos;
+        const float vert = dot(rel, up);
+        const float absVert = abs(vert);
+        if (absVert > radius * 2.2) continue;
+        const float3 horiz = rel - up * vert;
+        const float d2 = dot(horiz, horiz);
+        if (d2 >= radius * radius) continue;
+        const float d = sqrt(d2);
+        const float vertFade = 1.0 - smoothstep(radius * 0.9, radius * 2.2, absVert);
+        const float t = 1.0 - d / radius;
+        const float influence = t * t * (2.0 - t) * vertFade * actor.prevPosStrength.w;
+        float3 pushDir = d > 0.03 ? (horiz / d) : normalize(right * 0.73 + forward * 0.68);
+        const float3 vel = actor.velPad.xyz - up * dot(actor.velPad.xyz, up);
+        const float3 worldPush = pushDir * 1.35 + vel * 0.09;
+        totalPush += float2(dot(worldPush, right), dot(worldPush, forward)) * influence;
+    }
+    return totalPush * (rangeFade * grassInteract.z);
+}
+
+void partGrassBlade(EcologyJoint blade, float2 push, inout float3 p, inout float3 normal) {
+    const float mag = length(push);
+    if (mag < 1e-4) return;
+    const float h = max(0.0, p.z - blade.center.z);
+    if (h < 1e-4) return;
+    const float2 dir = push / mag;
+    const float angle = min(mag, 1.38);
+    const float flex = saturate(h / max(0.28, h + 0.14));
+    const float theta = angle * flex;
+    float s, c;
+    sincos(theta, s, c);
+    const float3 axis = float3(-dir.y, dir.x, 0.0);
+    float3 q = p - blade.center;
+    q = rotateEcology(q, axis, s, c);
+    q.z = max(q.z, 0.015 * h);
+    p = blade.center + q;
+    normal = rotateEcology(normal, axis, s, c);
+}
+
 float ecologyNoise(float3 p,float seed) {
     const uint3 cell=asuint(int3(floor(p*18.7)));
     uint h=(cell.x*0x8da6b343u)^(cell.y*0xd8163841u)^(cell.z*0xcb1ab31fu)^asuint(seed);

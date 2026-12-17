@@ -7,7 +7,7 @@
 namespace voxel {
 namespace {
 
-enum Page { ShadowPage, AtmospherePage, CloudPage, TaaPage, HdrPage, TerrainPage, SurfacePage, CameraPage, PageCount };
+enum Page { ShadowPage, AtmospherePage, CloudPage, TaaPage, HdrPage, TerrainPage, SurfacePage, CameraPage, EcologyPage, PageCount };
 enum Field {
     ShadowEnabled = 1200, Resolution, ShadowMemory, AtmosphereEnabled, ToneMapper, Status, Defaults,
     Tabs = 1210, ShadowFirst = 1220, AtmosphereFirst = 1230, HdrFirst = 1240,
@@ -16,7 +16,8 @@ enum Field {
     TaaEnabled = 1280, TaaSamples, TsrEnabled, TaaFirst = 1290, TsrFirst = 1300,
     TerrainSampling=1310, TerrainAtlas, TerrainAtlasResolution, TerrainFirst=1320, VsyncEnabled=1330,
     SurfaceLayers=1340,SurfaceHeight,SurfaceMacro,SurfaceLod,SurfaceDetiling,SurfaceLimit,SurfacePaint,SurfaceFirst=1350,SurfaceEnabled=1360,
-    CameraGroundGuard=1370,CameraSurfaceMode,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView
+    CameraGroundGuard=1370,CameraSurfaceMode,CameraFirst=1380, SkyLightEnabled=1390, TallCloudsEnabled, DebugView,
+    GrassInteractionEnabled = 1400, GrassInteractionFirst = 1410
 };
 struct DialogState {
     RenderSettings* settings;
@@ -92,7 +93,9 @@ void dependencies(HWND dialog) {
     EnableWindow(GetDlgItem(dialog, TaaSamples), taa);
     EnableWindow(GetDlgItem(dialog, TsrEnabled), taa);
     for (int i = 0; i < int(taaParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, TaaFirst + i), taa);
+    const bool grassInteract = IsDlgButtonChecked(dialog, GrassInteractionEnabled) == BST_CHECKED;
     for (int i = 0; i < int(tsrParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, TsrFirst + i), tsr);
+    for (int i = 0; i < int(grassInteractionParameters.size()); ++i) EnableWindow(GetDlgItem(dialog, GrassInteractionFirst + i), grassInteract);
 }
 void updateMemory(HWND dialog) {
     const auto row = SendDlgItemMessageW(dialog, Resolution, CB_GETCURSEL, 0, 0);
@@ -106,6 +109,8 @@ void writeSettings(HWND dialog, const RenderSettings& settings) {
     CheckDlgButton(dialog,CameraGroundGuard,settings.freeCameraGroundGuard?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(dialog,CameraSurfaceMode,settings.freeCameraSurfaceMode?BST_CHECKED:BST_UNCHECKED);
     writeFields(dialog,cameraParameters,CameraFirst,settings);
+    CheckDlgButton(dialog, GrassInteractionEnabled, settings.grassInteractionEnabled ? BST_CHECKED : BST_UNCHECKED);
+    writeFields(dialog, grassInteractionParameters, GrassInteractionFirst, settings);
     CheckDlgButton(dialog, ShadowEnabled, settings.shadowsEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, AtmosphereEnabled, settings.atmosphereEnabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dialog, CloudEnabled, settings.cloudsEnabled ? BST_CHECKED : BST_UNCHECKED);
@@ -153,7 +158,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         SetWindowTextW(dialog, L"Render settings");
         addControl(dialog, WC_TABCONTROLW, L"", WS_TABSTOP, Tabs, 8, 7, 428, 242);
         int index = 0;
-        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TSR / TAA", L"HDR", L"Terrain", L"Surface", L"Camera"}) {
+        for (const auto* label : {L"CSM", L"Atmosphere", L"Clouds", L"TSR / TAA", L"HDR", L"Terrain", L"Surface", L"Camera", L"Ecology"}) {
             TCITEMW item{}; item.mask = TCIF_TEXT; item.pszText = const_cast<wchar_t*>(label);
             TabCtrl_InsertItem(GetDlgItem(dialog, Tabs), index++, &item);
         }
@@ -253,6 +258,10 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
         addControl(dialog,L"BUTTON",L"Planet-surface free camera controls [U]",WS_TABSTOP|BS_AUTOCHECKBOX,CameraSurfaceMode,18,59,380,12);
         addFields(dialog,cameraParameters,CameraFirst,18,82);
         addControl(dialog,L"STATIC",L"Ground guard prevents the free camera from entering solid terrain (checked against procedural surface and loaded mesh). Turn off or press F4 for underground inspection.\n\nPlanet-surface free camera aligns Up to the local planet normal so the horizon stays level, mouse yaw turns around planet up, WASD glides along the curved surface, and Q/E changes radial altitude. Press U or use Planet Free [U] on the toolbar.\n\nAlt (sphere) is altitude above the reference sphere; AGL (terrain) is clearance above local terrain.",0,-1,18,108,392,132);
+        state(dialog).buildingPage = EcologyPage;
+        addControl(dialog, L"BUTTON", L"Enable grass interaction (Invokers & wolves)", WS_TABSTOP | BS_AUTOCHECKBOX, GrassInteractionEnabled, 18, 40, 360, 12);
+        addFields(dialog, grassInteractionParameters, GrassInteractionFirst, 18, 64);
+        addControl(dialog, L"STATIC", L"Grass blades, wildflowers, and silvergrass plumes bend and part smoothly around moving Invokers and wolves.\n\nInteraction radius sets the distance centered around the active camera within which grass reacts (default 45 m). Smaller values reduce vertex shader work on distant meadows.\n\nTip: Left-click a wolf to select it, then press G to attach the third-person camera and control the wolf (WASD / Shift / Alt / E; G or Esc to detach).", 0, -1, 18, 114, 392, 120);
         state(dialog).buildingPage = -1;
         addControl(dialog, L"STATIC", L"", 0, Status, 10, 255, 422, 11);
         addControl(dialog, L"BUTTON", L"Defaults", WS_TABSTOP | BS_PUSHBUTTON, Defaults, 10, 273, 58, 15);
@@ -271,12 +280,13 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     if (id == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
     if (id == Defaults) { writeSettings(dialog, state(dialog).defaults); return TRUE; }
     if (id == Resolution && HIWORD(w) == CBN_SELCHANGE) { updateMemory(dialog); return TRUE; }
-    if ((id == TaaEnabled || id == TsrEnabled || id == CloudEnabled || id == CloudTemporalEnabled) && HIWORD(w) == BN_CLICKED) { dependencies(dialog); return TRUE; }
+    if ((id == TaaEnabled || id == TsrEnabled || id == CloudEnabled || id == CloudTemporalEnabled || id == GrassInteractionEnabled) && HIWORD(w) == BN_CLICKED) { dependencies(dialog); return TRUE; }
     if (id != IDOK) return FALSE;
     RenderSettings next = *state(dialog).settings;
     next.vsyncEnabled = IsDlgButtonChecked(dialog, VsyncEnabled) == BST_CHECKED;
     next.freeCameraGroundGuard=IsDlgButtonChecked(dialog,CameraGroundGuard)==BST_CHECKED;
     next.freeCameraSurfaceMode=IsDlgButtonChecked(dialog,CameraSurfaceMode)==BST_CHECKED;
+    next.grassInteractionEnabled = IsDlgButtonChecked(dialog, GrassInteractionEnabled) == BST_CHECKED;
     next.surfaceLayers=IsDlgButtonChecked(dialog,SurfaceLayers)==BST_CHECKED;
     next.surfaceEnabled=IsDlgButtonChecked(dialog,SurfaceEnabled)==BST_CHECKED;
     next.surfaceHeightBlend=IsDlgButtonChecked(dialog,SurfaceHeight)==BST_CHECKED;
@@ -314,6 +324,7 @@ INT_PTR CALLBACK renderDialog(HWND dialog, UINT message, WPARAM w, LPARAM l) {
     next.cloudSteps = cloudStepCounts[std::size_t(quality)]; next.shadowResolution = shadowResolutions[std::size_t(resolution)];
     next.taaSamples = taaSampleCounts[std::size_t(samples)]; next.cloudSampling = int(pattern); next.toneMapping = ToneMapping(tone);
     if (!readFields(dialog,cameraParameters,CameraFirst,CameraPage,next) ||
+        !readFields(dialog, grassInteractionParameters, GrassInteractionFirst, EcologyPage, next) ||
         !readFields(dialog,surfaceParameters,SurfaceFirst,SurfacePage,next) ||
         !readFields(dialog,terrainMaterialParameters,TerrainFirst,TerrainPage,next) ||
         !readFields(dialog, shadowParameters, ShadowFirst, ShadowPage, next) ||

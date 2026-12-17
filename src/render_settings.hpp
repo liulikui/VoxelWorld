@@ -74,6 +74,8 @@ struct RenderSettings {
     double exposureEV{};
     ToneMapping toneMapping{ToneMapping::Aces};
     bool ecologyWind{true}, ecologyDistanceShadows{true}, ecologyContactShadows{true}, ecologyValleyFog{true};
+    bool grassInteractionEnabled{true};
+    double grassInteractionRadiusM{45.0}, grassInteractionStrength{1.0};
 };
 
 struct AtmosphereDimensions { double thickness, rayleighScale, mieScale; };
@@ -117,6 +119,10 @@ inline constexpr std::array surfaceParameters{
 };
 inline constexpr std::array cameraParameters{
     RenderParameter{L"--camera-clearance-m",L"Ground clearance (m)",&RenderSettings::cameraClearanceM,0.05,100}
+};
+inline constexpr std::array grassInteractionParameters{
+    RenderParameter{L"--grass-interaction-radius-m", L"Interaction radius (m)", &RenderSettings::grassInteractionRadiusM, 0, 200},
+    RenderParameter{L"--grass-interaction-strength", L"Bend strength", &RenderSettings::grassInteractionStrength, 0, 2.5}
 };
 inline constexpr std::array atmosphereParameters{
     RenderParameter{L"--atmosphere-height-km", L"Thickness (km)", &RenderSettings::atmosphereHeightKm, 1, 1000},
@@ -176,14 +182,14 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
         a.renderDebug != b.renderDebug || a.cloudsEnabled != b.cloudsEnabled || a.tallCloudsEnabled != b.tallCloudsEnabled ||
         a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.tsrEnabled != b.tsrEnabled ||
         a.taaSamples != b.taaSamples || a.cloudTemporalEnabled != b.cloudTemporalEnabled ||
-        a.cloudSampling != b.cloudSampling) return false;
+        a.cloudSampling != b.cloudSampling || a.grassInteractionEnabled != b.grassInteractionEnabled) return false;
     const auto equal = [&](const auto& parameters) {
         for (const auto& parameter : parameters) if (a.*parameter.value != b.*parameter.value) return false;
         return true;
     };
     // Histories store unexposed linear HDR; exposure and tone mapping are post effects.
     return equal(terrainMaterialParameters) && equal(surfaceParameters) && equal(shadowParameters) && equal(atmosphereParameters) && equal(cloudParameters) &&
-           equal(taaParameters) && equal(tsrParameters) && equal(cloudTemporalParameters);
+           equal(taaParameters) && equal(tsrParameters) && equal(cloudTemporalParameters) && equal(grassInteractionParameters);
 }
 
 inline std::optional<double> readRenderParameter(const std::wstring& text, const RenderParameter& parameter) {

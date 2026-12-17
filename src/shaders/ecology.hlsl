@@ -183,10 +183,21 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     p.xy*=wBoost;
     float3 old=p,dummy=input.normal;
     if (grass) {
-        if (dot(record.wind.xy,record.wind.xy)>1e-10 || dot(record.previousWind.xy,record.previousWind.xy)>1e-10) {
+        const bool hasWind = dot(record.wind.xy,record.wind.xy)>1e-10 || dot(record.previousWind.xy,record.previousWind.xy)>1e-10;
+        const bool hasInteract = grassInteract.x>0.5 && grassInteract.w>0.5 && distance<grassInteract.y;
+        if (hasWind || hasInteract) {
             const EcologyJoint blade=ecologyJoints[pivot];
-            bendGrass(blade,record.wind.xy,p,n);
-            bendGrass(blade,record.previousWind.xy,old,dummy);
+            if (hasWind) {
+                bendGrass(blade,record.wind.xy,p,n);
+                bendGrass(blade,record.previousWind.xy,old,dummy);
+            }
+            if (hasInteract) {
+                const float3 bladeRel=anchor+ecologyTransform(float3(blade.center.xy*wBoost,0)*instScale,right,forward,item.up);
+                const float2 pushCur=grassInteractionPush(bladeRel,right,forward,item.up,distance,false);
+                const float2 pushPrev=grassInteractionPush(bladeRel,right,forward,item.up,distance,true);
+                partGrassBlade(blade,pushCur,p,n);
+                partGrassBlade(blade,pushPrev,old,dummy);
+            }
         }
     } else {
         bendPlant(pivot,record.wind,ecologyWind.x,p,n);

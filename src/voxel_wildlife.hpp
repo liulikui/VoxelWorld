@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace voxel {
@@ -51,6 +52,28 @@ struct WildlifeStats {
     AnimationStats animation;
 };
 
+struct WolfInfo {
+    std::uint64_t id{};
+    std::uint64_t packId{};
+    bool isAlpha{};
+    bool dormant{};
+    Vec position{};
+    Vec prevPosition{};
+    Vec forward{0, 1, 0};
+    Vec up{0, 0, 1};
+    double speed{};
+    double scale{1.0};
+    WolfBehavior behavior{WolfBehavior::Idle};
+};
+
+struct WolfPlayerControl {
+    std::uint64_t wolfId{};
+    bool active{};
+    Vec desiredWorldDir{};
+    double desiredSpeed{};
+    bool wantHowl{};
+};
+
 class WildlifeManager {
 public:
     WildlifeManager(const Planet& planet, std::uint64_t seed, int animationThreads = 0);
@@ -74,6 +97,13 @@ public:
 
     std::size_t activeWolves() const { return wolves_.size(); }
     const WolfAsset& asset() const { return asset_; }
+
+    std::vector<WolfInfo> wolfInfos() const;
+    std::optional<WolfInfo> findWolf(std::uint64_t id) const;
+    std::optional<std::uint64_t> pickWolf(Vec rayOrigin, Vec rayDir, double maxDistance = 160.0) const;
+    std::optional<std::uint64_t> nearestWolf(Vec point, double maxDistance = 220.0) const;
+    void setPlayerControl(const WolfPlayerControl& control) { playerControl_ = control; }
+    const WolfPlayerControl& playerControl() const { return playerControl_; }
 
 private:
     struct FootState {
@@ -165,6 +195,7 @@ private:
     std::vector<float> batchGating_;
     std::vector<WolfAgent> wolves_;
     std::vector<AnimatedInstance> instances_;
+    WolfPlayerControl playerControl_{};
     double spawnCheckTimer_{};
 };
 

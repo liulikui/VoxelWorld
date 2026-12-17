@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
             if (!errorMessage.empty()) throw std::runtime_error(errorMessage);
         }
         const auto noise = makeCloudNoise();
-        if (noise.size() != 7 || noise.front().edge != 64 || noise.back().edge != 1)
+        if (noise.size() != 8 || noise.front().edge != 128 || noise.back().edge != 1)
             throw std::runtime_error("Cloud noise mip chain is incomplete");
         for (unsigned channel = 0; channel < 4; ++channel) {
             double previousVariance = 1e9, baseMean = 0;
@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
                 }
                 mean /= count;
                 const double variance = square / count - mean * mean;
-                if (mip.edge == 64) baseMean = mean;
+                if (mip.edge == 128) baseMean = mean;
                 if (variance > previousVariance + 1 || std::abs(mean - baseMean) > 4)
                     throw std::runtime_error("Cloud mip filtering loses the mean or increases aliasing");
                 previousVariance = variance;
@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
         const Vec sun = unit(Vec{0.45, 0.25, 0.86});
         constexpr RenderSettings defaults;
         constexpr auto air = atmosphereDimensions(defaults);
-        float camera[340]{};
+        float camera[356]{};
         camera[11] = 1; // Atmosphere enabled, matching the viewer default.
         camera[24] = float(sun.x); camera[25] = float(sun.y); camera[26] = float(sun.z);
         camera[36] = float(planetRadius); camera[37] = float(planetRadius + air.thickness);
@@ -214,7 +214,8 @@ int main(int argc, char** argv) {
         require(device->CreateBuffer(&cbDesc, &cbData, &constants), "Create atmosphere constants");
         ID3D11Buffer* cbs[]{constants.Get()};
         context->CSSetConstantBuffers(0, 1, cbs);
-        D3D11_TEXTURE3D_DESC noiseDesc{64, 64, 64, UINT(noise.size()), DXGI_FORMAT_R8G8B8A8_UNORM,
+        const UINT edge = noise.front().edge;
+        D3D11_TEXTURE3D_DESC noiseDesc{edge, edge, edge, UINT(noise.size()), DXGI_FORMAT_R8G8B8A8_UNORM,
                                       D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
         std::vector<D3D11_SUBRESOURCE_DATA> noiseData;
         for (const auto& mip : noise) noiseData.push_back({mip.rgba.data(), mip.edge * 4, mip.edge * mip.edge * 4});

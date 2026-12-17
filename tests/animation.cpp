@@ -750,6 +750,37 @@ int main(int argc, char** argv) {
         wildlife.update({grasslandSite}, 0.25, frameVerts);
         check(length(frameVerts[0].position - firstPos) > 1e-4, "wolves animate and move over time");
 
+        // 3b. Verify ray picking, direct player control, and non-despawn protection for a controlled wolf.
+        const auto infos = wildlife.wolfInfos();
+        check(!infos.empty(), "wolfInfos exposes active wolves");
+        const auto& targetWolf = infos.front();
+        const Vec upW = unit(targetWolf.up, unit(targetWolf.position));
+        const Vec sideW = unit(cross(targetWolf.forward, upW), {1, 0, 0});
+        const Vec bodyCenter = targetWolf.position + upW * (0.35 * targetWolf.scale);
+        const Vec rayOrigin = bodyCenter + sideW * 12.0 + upW * 1.5;
+        const Vec hitDir = unit(bodyCenter - rayOrigin);
+        const Vec missDir = unit(bodyCenter + upW * 12.0 - rayOrigin);
+        const auto pickedHit = wildlife.pickWolf(rayOrigin, hitDir, 100.0);
+        const auto pickedMiss = wildlife.pickWolf(rayOrigin, missDir, 100.0);
+        check(pickedHit.has_value() && *pickedHit == targetWolf.id, "pickWolf accurately hits targeted wolf");
+        check(!pickedMiss.has_value(), "pickWolf misses off-axis ray");
+
+        const Vec startControlledPos = targetWolf.position;
+        const Vec steerDir = unit(targetWolf.forward * 0.7 + sideW * 0.7);
+        wildlife.setPlayerControl({targetWolf.id, true, steerDir, 4.2, false});
+        std::vector<GpuSkinnedInstance> gpuInst;
+        std::vector<GpuSkinMatrix> gpuBones;
+        for (int step = 0; step < 90; ++step) {
+            wildlife.updateGpu({desertSite}, {desertSite}, 1.0 / 30.0, gpuInst, gpuBones);
+        }
+        const auto afterCtrl = wildlife.findWolf(targetWolf.id);
+        check(afterCtrl.has_value() && !afterCtrl->dormant, "player-controlled wolf stays awake and never despawns");
+        const Vec movedVec = afterCtrl->position - startControlledPos;
+        const double movedDist = length(movedVec - upW * dot(movedVec, upW));
+        check(movedDist > 2.5 && dot(unit(movedVec - upW * dot(movedVec, upW)), steerDir) > 0.55,
+              "player-controlled wolf steers and runs along commanded direction");
+        wildlife.setPlayerControl({});
+
         for (int step = 0; step < 15; ++step) {
             frameVerts.clear();
             wStats = wildlife.update({desertSite}, 0.2, frameVerts);

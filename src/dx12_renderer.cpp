@@ -74,8 +74,17 @@ struct FrameConstants {
     float meadowCommunityOrigin[4]{};
     float debugLighting[4]{};
     float tsrDisplay[4]{}, tsrParams[4]{};
+    float grassInteract[4]{};
 };
-static_assert(sizeof(FrameConstants) == 352 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 356 * sizeof(float));
+
+struct GpuGrassInteractor {
+    float posRadius[4]{};
+    float prevPosStrength[4]{};
+    float velPad[4]{};
+};
+static_assert(sizeof(GpuGrassInteractor) == 48);
+constexpr std::size_t maxGrassInteractors = 32;
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -776,7 +785,7 @@ struct Dx12Renderer::Impl {
         ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
         ranges[7]=ranges[5];
         ranges[7].BaseShaderRegister=ecologyPbrSrv;ranges[7].OffsetInDescriptorsFromTableStart=ecologyPbrSrv;
-        D3D12_ROOT_PARAMETER parameters[15]{};
+        D3D12_ROOT_PARAMETER parameters[16]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -796,6 +805,7 @@ struct Dx12Renderer::Impl {
         }
         parameters[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[13].Descriptor.ShaderRegister = 44;
         parameters[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[14].Descriptor.ShaderRegister = 45;
+        parameters[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[15].Descriptor.ShaderRegister = 46;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -1934,6 +1944,7 @@ struct Dx12Renderer::Impl {
         frame.tsrParams[1] = float(settings.tsrFoliageStability);
         frame.tsrParams[2] = float(settings.tsrRcasStrength);
         frame.tsrParams[3] = float(renderScale);
+        uploadGrassInteractors(camera, frame);
         frame.scattering[0] = float(settings.rayleighStrength);
         frame.scattering[1] = float(settings.mieStrength);
         frame.scattering[2] = float(settings.mieAnisotropy);
@@ -2083,6 +2094,8 @@ struct Dx12Renderer::Impl {
             skinnedBoneUpload.resource ? skinnedBoneUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(14,
             skinnedInstanceUpload.resource ? skinnedInstanceUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(15,
+            grassInteractorUpload.resource ? grassInteractorUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRoot32BitConstant(1, 0, 0);
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
         list->SetGraphicsRoot32BitConstant(1, 0, 4);
@@ -2550,6 +2563,75 @@ struct Dx12Renderer::Impl {
         }
     }
 
+    void uploadGrassInteractors(const Camera& camera, FrameConstants& frame) {
+        const auto& settings = camera.settings;
+        const bool enabled = settings.grassInteractionEnabled && settings.grassInteractionRadiusM > 0.1 &&
+                             settings.grassInteractionStrength > 0.001 && !pendingGrassInteractors.empty();
+        if (!enabled) {
+            frame.grassInteract[0] = 0.0f;
+            frame.grassInteract[1] = float(std::max(0.0, settings.grassInteractionRadiusM));
+            frame.grassInteract[2] = float(std::max(0.0, settings.grassInteractionStrength));
+            frame.grassInteract[3] = 0.0f;
+            return;
+        }
+        const double maxRange = settings.grassInteractionRadiusM + 6.0;
+        const double maxRange2 = maxRange * maxRange;
+        std::vector<std::pair<double, std::size_t>> candidates;
+        candidates.reserve(pendingGrassInteractors.size());
+        for (std::size_t i = 0; i < pendingGrassInteractors.size(); ++i) {
+            const auto& item = pendingGrassInteractors[i];
+            if (item.radius <= 1e-4 || item.strength <= 1e-4) continue;
+            const Vec rel = item.position - camera.eye;
+            const double d2 = dot(rel, rel);
+            if (d2 <= maxRange2) candidates.emplace_back(d2, i);
+        }
+        std::sort(candidates.begin(), candidates.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const std::size_t count = std::min(candidates.size(), maxGrassInteractors);
+        frame.grassInteract[0] = count > 0 ? 1.0f : 0.0f;
+        frame.grassInteract[1] = float(settings.grassInteractionRadiusM);
+        frame.grassInteract[2] = float(settings.grassInteractionStrength);
+        frame.grassInteract[3] = float(count);
+        if (count == 0) return;
+
+        std::array<GpuGrassInteractor, maxGrassInteractors> packed{};
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& src = pendingGrassInteractors[candidates[k].second];
+            const Vec relCur = src.position - camera.eye;
+            const Vec relPrev = src.prevPosition - camera.eye;
+            auto& dst = packed[k];
+            dst.posRadius[0] = float(relCur.x);
+            dst.posRadius[1] = float(relCur.y);
+            dst.posRadius[2] = float(relCur.z);
+            dst.posRadius[3] = float(src.radius);
+            dst.prevPosStrength[0] = float(relPrev.x);
+            dst.prevPosStrength[1] = float(relPrev.y);
+            dst.prevPosStrength[2] = float(relPrev.z);
+            dst.prevPosStrength[3] = float(src.strength);
+            dst.velPad[0] = float(src.velocity.x);
+            dst.velPad[1] = float(src.velocity.y);
+            dst.velPad[2] = float(src.velocity.z);
+            dst.velPad[3] = 0.0f;
+        }
+        const UINT64 bytes = UINT64(count * sizeof(GpuGrassInteractor));
+        if (!grassInteractorUpload.resource || bytes > grassInteractorUpload.capacity) {
+            const UINT64 cap = std::max<UINT64>(UINT64(maxGrassInteractors * sizeof(GpuGrassInteractor)), bytes);
+            const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD);
+            const auto desc = buffer(cap);
+            grassInteractorUpload.resource.Reset();
+            require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&grassInteractorUpload.resource)),
+                    "Allocate grass interactor upload");
+            grassInteractorUpload.capacity = cap;
+        }
+        void* mapped = nullptr;
+        const D3D12_RANGE noReads{0, 0};
+        require(grassInteractorUpload.resource->Map(0, &noReads, &mapped), "Map grass interactor upload");
+        std::memcpy(mapped, packed.data(), SIZE_T(bytes));
+        const D3D12_RANGE written{0, SIZE_T(bytes)};
+        grassInteractorUpload.resource->Unmap(0, &written);
+    }
+
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
     ComPtr<ID3D12PipelineState> skinnedPipeline, skinnedWireframePipeline, skinnedShadowPipeline;
     struct SkinnedLodBuffer {
@@ -2563,7 +2645,8 @@ struct Dx12Renderer::Impl {
     static constexpr std::size_t maxSkinnedSpecies = 4;
     std::array<std::array<SkinnedLodBuffer, 3>, maxSkinnedSpecies> skinnedLods{};
     bool skinnedCopiesPending{};
-    Upload skinnedBoneUpload, skinnedInstanceUpload;
+    Upload skinnedBoneUpload, skinnedInstanceUpload, grassInteractorUpload;
+    std::vector<GrassInteractor> pendingGrassInteractors;
     std::vector<GpuSkinnedInstance> pendingSkinnedInstances;
     std::vector<GpuSkinMatrix> pendingSkinnedBones;
     bool skinnedInstancesDirty{};
@@ -2605,6 +2688,9 @@ void Dx12Renderer::setSkinnedMeshes(const std::array<std::vector<GpuSkinnedVerte
 void Dx12Renderer::setSkinnedInstances(const std::vector<GpuSkinnedInstance>& instances,
                                        const std::vector<GpuSkinMatrix>& bones) {
     impl_->stageSkinnedInstances(instances, bones);
+}
+void Dx12Renderer::setGrassInteractors(const std::vector<GrassInteractor>& interactors) {
+    impl_->pendingGrassInteractors = interactors;
 }
 void Dx12Renderer::setCaptureResolution(unsigned width,unsigned height) {
     if (!width || !height || width>8192 || height>8192) throw std::invalid_argument("Invalid capture resolution");

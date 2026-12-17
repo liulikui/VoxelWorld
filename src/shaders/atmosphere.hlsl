@@ -53,6 +53,7 @@ cbuffer Camera : register(b0) {
     float4 debugLighting; // Render debug view, enable sky lighting
     float4 tsrDisplay; // display width/height, TSR enabled, history sharpness
     float4 tsrParams; // anti-flicker, foliage stability, RCAS strength, render scale
+    float4 grassInteract; // enabled, radius (m), strength, interactor count
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);

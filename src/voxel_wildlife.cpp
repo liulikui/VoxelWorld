@@ -1152,6 +1152,7 @@ WildlifeManager::~WildlifeManager() = default;
 void WildlifeManager::reset() {
     wolves_.clear();
     instances_.clear();
+    playerControl_ = {};
     nextWolfId_ = 1;
     nextPackId_ = 1;
     spawnCheckTimer_ = 0.0;
@@ -1417,16 +1418,17 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
 
 void WildlifeManager::despawnFar(const std::vector<Vec>& invokers) {
     constexpr double kDespawnDist = 210.0;
-    if (invokers.empty()) {
+    if (invokers.empty() && !playerControl_.active) {
         wolves_.clear();
         instances_.clear();
         return;
     }
     std::size_t write = 0;
     for (std::size_t i = 0; i < wolves_.size(); ++i) {
+        const bool keepControlled = playerControl_.active && wolves_[i].id == playerControl_.wolfId;
         double minDist = 1e30;
         for (const Vec& inv : invokers) minDist = std::min(minDist, length(wolves_[i].position - inv));
-        if (minDist <= kDespawnDist) {
+        if (keepControlled || minDist <= kDespawnDist) {
             if (write != i) {
                 wolves_[write] = wolves_[i];
                 instances_[write] = std::move(instances_[i]);
@@ -1452,6 +1454,7 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
     for (std::size_t i = 0; i < wolves_.size(); ++i) {
         auto& w = wolves_[i];
         auto& inst = instances_[i];
+        const bool controlled = playerControl_.active && w.id == playerControl_.wolfId;
 
         // Closest observer/Invoker drives LOD and active vs dormant hibernation range.
         double closestViewDist = 1e30;
@@ -1459,13 +1462,15 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
             closestViewDist = std::min(closestViewDist, length(src - w.position));
         }
 
-        // Progressive LOD selection (LOD0 < 18m, LOD1 18..48m, LOD2 > 48m)
-        w.lod = closestViewDist < 18.0 ? 0 : (closestViewDist < 48.0 ? 1 : 2);
+        // Progressive LOD selection (LOD0 < 18m, LOD1 18..48m, LOD2 > 48m); controlled wolf stays LOD0.
+        w.lod = controlled ? 0 : (closestViewDist < 18.0 ? 0 : (closestViewDist < 48.0 ? 1 : 2));
         inst.mesh = &asset_.meshLods[std::size_t(w.lod)];
 
         // Hibernate beyond kSleepDist from all active Invokers/camera (hysteresis wake at kWakeDist):
         // automatically stops acting/moving until an Invoker returns, or despawns beyond kDespawnDist.
-        if (w.dormant) {
+        if (controlled) {
+            w.dormant = false;
+        } else if (w.dormant) {
             if (closestViewDist < kWakeDist) w.dormant = false;
         } else if (closestViewDist > kSleepDist) {
             w.dormant = true;
@@ -1502,133 +1507,149 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
             }
         }
 
-        const WolfAgent* alpha = nullptr;
-        for (const auto& other : wolves_) {
-            if (other.packId == w.packId && other.isAlpha) {
-                alpha = &other;
-                break;
-            }
-        }
-        if (!alpha) w.isAlpha = true;
-
-        if (closestInvDist < kFleeDist) {
-            w.behavior = WolfBehavior::Flee;
-            w.stateTimer = std::max(w.stateTimer, 3.0);
-        } else if (closestInvDist < kAlertDist && w.behavior != WolfBehavior::Flee) {
-            w.behavior = WolfBehavior::Alert;
-            w.stateTimer = std::max(w.stateTimer, 1.8);
-        } else if (w.behavior == WolfBehavior::Flee && closestInvDist > kSafeDist) {
-            w.behavior = w.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
-            w.stateTimer = 4.0 + nextRand() * 5.0;
-        } else if (w.behavior == WolfBehavior::Alert && closestInvDist > kAlertDist + 6.0) {
-            w.behavior = w.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
-            w.stateTimer = 3.0 + nextRand() * 5.0;
-        }
-
-        if (w.stateTimer <= 0.0 && w.behavior != WolfBehavior::Flee && w.behavior != WolfBehavior::Alert) {
-            if (w.isAlpha) {
-                const double r = nextRand();
-                if (w.howlCooldown <= 0.0 && r < 0.15) {
-                    w.behavior = WolfBehavior::Howl;
-                    w.stateTimer = asset_.howlClip.duration;
-                    w.howlCooldown = 24.0 + nextRand() * 28.0;
-                } else if (r < 0.38) {
-                    w.behavior = WolfBehavior::Idle;
-                    w.stateTimer = 2.5 + nextRand() * 4.5;
-                } else if (r < 0.78) {
-                    w.behavior = WolfBehavior::Patrol;
-                    w.waypoint = randomGrasslandPoint(w.homePos, 14.0, 44.0);
-                    w.stateTimer = 8.0 + nextRand() * 10.0;
-                } else {
-                    w.behavior = WolfBehavior::Trot;
-                    w.waypoint = randomGrasslandPoint(w.homePos, 20.0, 56.0);
-                    w.stateTimer = 6.0 + nextRand() * 7.0;
-                }
-            } else {
-                const double distAlpha = alpha ? length(alpha->position - w.position) : 0.0;
-                if (alpha && alpha->behavior == WolfBehavior::Howl && w.howlCooldown <= 0.0 && nextRand() < 0.55) {
-                    w.behavior = WolfBehavior::Howl;
-                    w.stateTimer = asset_.howlClip.duration;
-                    w.howlCooldown = 22.0 + nextRand() * 26.0;
-                } else if (distAlpha > 10.0) {
-                    w.behavior = WolfBehavior::FollowAlpha;
-                    w.stateTimer = 3.0 + nextRand() * 4.0;
-                } else if (nextRand() < 0.35) {
-                    w.behavior = WolfBehavior::Idle;
-                    w.stateTimer = 2.0 + nextRand() * 3.5;
-                } else {
-                    w.behavior = WolfBehavior::FollowAlpha;
-                    w.stateTimer = 4.0 + nextRand() * 5.0;
-                }
-            }
-        }
-
         const Vec up = unit(w.position);
         w.up = up;
         Vec desiredDir = w.forward;
         double desiredSpeed = 0.0;
 
-        switch (w.behavior) {
-            case WolfBehavior::Idle:
-            case WolfBehavior::Howl:
+        if (controlled) {
+            if (playerControl_.desiredSpeed > 0.05 && length(playerControl_.desiredWorldDir) > 1e-4) {
+                Vec proj = playerControl_.desiredWorldDir - up * dot(playerControl_.desiredWorldDir, up);
+                if (length(proj) > 1e-4) desiredDir = unit(proj);
+                desiredSpeed = std::clamp(playerControl_.desiredSpeed, 0.0, 8.2);
+                w.behavior = desiredSpeed > 5.0 ? WolfBehavior::Flee
+                           : (desiredSpeed > 2.4 ? WolfBehavior::Trot : WolfBehavior::Patrol);
+            } else if (playerControl_.wantHowl) {
+                w.behavior = WolfBehavior::Howl;
                 desiredSpeed = 0.0;
-                break;
-            case WolfBehavior::Alert: {
+            } else {
+                w.behavior = WolfBehavior::Idle;
                 desiredSpeed = 0.0;
-                Vec toThreat = closestInv - w.position;
-                toThreat = toThreat - up * dot(toThreat, up);
-                if (length(toThreat) > 0.2) desiredDir = unit(toThreat);
-                break;
             }
-            case WolfBehavior::Flee: {
-                Vec away = w.position - closestInv;
-                away = away - up * dot(away, up);
-                if (length(away) > 0.2) desiredDir = unit(away);
-                desiredSpeed = kRunSpeed;
-                break;
-            }
-            case WolfBehavior::Patrol:
-            case WolfBehavior::Trot: {
-                Vec toWp = w.waypoint - w.position;
-                toWp = toWp - up * dot(toWp, up);
-                if (length(toWp) < 3.5) {
-                    w.behavior = WolfBehavior::Idle;
-                    w.stateTimer = 2.0 + nextRand() * 4.0;
-                    desiredSpeed = 0.0;
-                } else {
-                    desiredDir = unit(toWp);
-                    desiredSpeed = (w.behavior == WolfBehavior::Trot) ? kTrotSpeed : kWalkSpeed;
+        } else {
+            const WolfAgent* alpha = nullptr;
+            for (const auto& other : wolves_) {
+                if (other.packId == w.packId && other.isAlpha) {
+                    alpha = &other;
+                    break;
                 }
-                break;
             }
-            case WolfBehavior::FollowAlpha: {
-                if (alpha) {
-                    const Vec alphaRight = unit(cross(alpha->forward, up), {1, 0, 0});
-                    const double slotAngle = double(w.id % 5) * 1.25;
-                    const Vec offset = alphaRight * (std::cos(slotAngle) * 4.2) - alpha->forward * (3.0 + std::sin(slotAngle) * 2.2);
-                    Vec toSlot = (alpha->position + offset) - w.position;
-                    toSlot = toSlot - up * dot(toSlot, up);
-                    const double d = length(toSlot);
-                    if (d > 1.8) {
-                        desiredDir = unit(toSlot);
-                        desiredSpeed = d > 14.0 ? kRunSpeed * 0.92 : (d > 6.5 ? kTrotSpeed : kWalkSpeed * 1.15);
+            if (!alpha) w.isAlpha = true;
+
+            if (closestInvDist < kFleeDist) {
+                w.behavior = WolfBehavior::Flee;
+                w.stateTimer = std::max(w.stateTimer, 3.0);
+            } else if (closestInvDist < kAlertDist && w.behavior != WolfBehavior::Flee) {
+                w.behavior = WolfBehavior::Alert;
+                w.stateTimer = std::max(w.stateTimer, 1.8);
+            } else if (w.behavior == WolfBehavior::Flee && closestInvDist > kSafeDist) {
+                w.behavior = w.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
+                w.stateTimer = 4.0 + nextRand() * 5.0;
+            } else if (w.behavior == WolfBehavior::Alert && closestInvDist > kAlertDist + 6.0) {
+                w.behavior = w.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
+                w.stateTimer = 3.0 + nextRand() * 5.0;
+            }
+
+            if (w.stateTimer <= 0.0 && w.behavior != WolfBehavior::Flee && w.behavior != WolfBehavior::Alert) {
+                if (w.isAlpha) {
+                    const double r = nextRand();
+                    if (w.howlCooldown <= 0.0 && r < 0.15) {
+                        w.behavior = WolfBehavior::Howl;
+                        w.stateTimer = asset_.howlClip.duration;
+                        w.howlCooldown = 24.0 + nextRand() * 28.0;
+                    } else if (r < 0.38) {
+                        w.behavior = WolfBehavior::Idle;
+                        w.stateTimer = 2.5 + nextRand() * 4.5;
+                    } else if (r < 0.78) {
+                        w.behavior = WolfBehavior::Patrol;
+                        w.waypoint = randomGrasslandPoint(w.homePos, 14.0, 44.0);
+                        w.stateTimer = 8.0 + nextRand() * 10.0;
+                    } else {
+                        w.behavior = WolfBehavior::Trot;
+                        w.waypoint = randomGrasslandPoint(w.homePos, 20.0, 56.0);
+                        w.stateTimer = 6.0 + nextRand() * 7.0;
+                    }
+                } else {
+                    const double distAlpha = alpha ? length(alpha->position - w.position) : 0.0;
+                    if (alpha && alpha->behavior == WolfBehavior::Howl && w.howlCooldown <= 0.0 && nextRand() < 0.55) {
+                        w.behavior = WolfBehavior::Howl;
+                        w.stateTimer = asset_.howlClip.duration;
+                        w.howlCooldown = 22.0 + nextRand() * 26.0;
+                    } else if (distAlpha > 10.0) {
+                        w.behavior = WolfBehavior::FollowAlpha;
+                        w.stateTimer = 3.0 + nextRand() * 4.0;
+                    } else if (nextRand() < 0.35) {
+                        w.behavior = WolfBehavior::Idle;
+                        w.stateTimer = 2.0 + nextRand() * 3.5;
+                    } else {
+                        w.behavior = WolfBehavior::FollowAlpha;
+                        w.stateTimer = 4.0 + nextRand() * 5.0;
                     }
                 }
-                break;
             }
-        }
 
-        // Pack separation
-        Vec sep{};
-        for (std::size_t j = 0; j < wolves_.size(); ++j) {
-            if (j == i) continue;
-            Vec diff = w.position - wolves_[j].position;
-            diff = diff - up * dot(diff, up);
-            const double d = length(diff);
-            if (d > 1e-4 && d < 2.6) sep = sep + diff * ((2.6 - d) / (2.6 * d));
-        }
-        if (length(sep) > 1e-4 && desiredSpeed > 0.1) {
-            desiredDir = unit(desiredDir + sep * 0.65);
+            switch (w.behavior) {
+                case WolfBehavior::Idle:
+                case WolfBehavior::Howl:
+                    desiredSpeed = 0.0;
+                    break;
+                case WolfBehavior::Alert: {
+                    desiredSpeed = 0.0;
+                    Vec toThreat = closestInv - w.position;
+                    toThreat = toThreat - up * dot(toThreat, up);
+                    if (length(toThreat) > 0.2) desiredDir = unit(toThreat);
+                    break;
+                }
+                case WolfBehavior::Flee: {
+                    Vec away = w.position - closestInv;
+                    away = away - up * dot(away, up);
+                    if (length(away) > 0.2) desiredDir = unit(away);
+                    desiredSpeed = kRunSpeed;
+                    break;
+                }
+                case WolfBehavior::Patrol:
+                case WolfBehavior::Trot: {
+                    Vec toWp = w.waypoint - w.position;
+                    toWp = toWp - up * dot(toWp, up);
+                    if (length(toWp) < 3.5) {
+                        w.behavior = WolfBehavior::Idle;
+                        w.stateTimer = 2.0 + nextRand() * 4.0;
+                        desiredSpeed = 0.0;
+                    } else {
+                        desiredDir = unit(toWp);
+                        desiredSpeed = (w.behavior == WolfBehavior::Trot) ? kTrotSpeed : kWalkSpeed;
+                    }
+                    break;
+                }
+                case WolfBehavior::FollowAlpha: {
+                    if (alpha) {
+                        const Vec alphaRight = unit(cross(alpha->forward, up), {1, 0, 0});
+                        const double slotAngle = double(w.id % 5) * 1.25;
+                        const Vec offset = alphaRight * (std::cos(slotAngle) * 4.2) - alpha->forward * (3.0 + std::sin(slotAngle) * 2.2);
+                        Vec toSlot = (alpha->position + offset) - w.position;
+                        toSlot = toSlot - up * dot(toSlot, up);
+                        const double d = length(toSlot);
+                        if (d > 1.8) {
+                            desiredDir = unit(toSlot);
+                            desiredSpeed = d > 14.0 ? kRunSpeed * 0.92 : (d > 6.5 ? kTrotSpeed : kWalkSpeed * 1.15);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            // Pack separation
+            Vec sep{};
+            for (std::size_t j = 0; j < wolves_.size(); ++j) {
+                if (j == i) continue;
+                Vec diff = w.position - wolves_[j].position;
+                diff = diff - up * dot(diff, up);
+                const double d = length(diff);
+                if (d > 1e-4 && d < 2.6) sep = sep + diff * ((2.6 - d) / (2.6 * d));
+            }
+            if (length(sep) > 1e-4 && desiredSpeed > 0.1) {
+                desiredDir = unit(desiredDir + sep * 0.65);
+            }
         }
 
         // Smooth heading turn with damped angular velocity
@@ -1636,9 +1657,10 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         desiredDir = unit(desiredDir - up * dot(desiredDir, up), curFwd);
         const Vec curRight = unit(cross(curFwd, up));
         const double signedTurn = std::atan2(dot(desiredDir, curRight), std::clamp(dot(desiredDir, curFwd), -1.0, 1.0));
-        const double maxTurnRate = (w.behavior == WolfBehavior::Flee) ? 3.0 : (w.behavior == WolfBehavior::Alert ? 2.6 : 1.9);
-        const double targetYawRate = std::clamp(signedTurn * 2.8, -maxTurnRate, maxTurnRate);
-        w.yawRate += (targetYawRate - w.yawRate) * (1.0 - std::exp(-7.0 * dt));
+        const double maxTurnRate = controlled ? 3.6
+            : ((w.behavior == WolfBehavior::Flee) ? 3.0 : (w.behavior == WolfBehavior::Alert ? 2.6 : 1.9));
+        const double targetYawRate = std::clamp(signedTurn * (controlled ? 3.4 : 2.8), -maxTurnRate, maxTurnRate);
+        w.yawRate += (targetYawRate - w.yawRate) * (1.0 - std::exp(-(controlled ? 10.0 : 7.0) * dt));
 
         const double stepAngle = w.yawRate * dt;
         const Vec newFwd = asset_.usingMann
@@ -1647,21 +1669,23 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         w.forward = newFwd;
         const Vec right = unit(cross(newFwd, up));
 
-        const double turnSlowdown = (w.behavior == WolfBehavior::Alert) ? 1.0 : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0);
+        const double turnSlowdown = (w.behavior == WolfBehavior::Alert) ? 1.0
+            : (controlled ? std::clamp(1.0 - std::abs(signedTurn) * 0.20, 0.48, 1.0)
+                          : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0));
         const double targetSpeed = desiredSpeed * turnSlowdown;
-        const double accel = (targetSpeed > w.speed) ? 5.2 : 7.5;
+        const double accel = (targetSpeed > w.speed) ? (controlled ? 6.8 : 5.2) : (controlled ? 9.0 : 7.5);
         w.prevSpeed = w.speed;
         w.speed += (targetSpeed - w.speed) * (1.0 - std::exp(-accel * dt));
         if (w.speed < 0.02 && targetSpeed < 0.02) w.speed = 0.0;
         const double forwardAccel = (dt > 1e-5) ? std::clamp((w.speed - w.prevSpeed) / dt, -8.0, 8.0) : 0.0;
 
         // Store MANN high-level steering commands:
-        // - Keep native speed within MANN's trained gallop manifold (<= 2.5 m/s native = ~3.75 m/s world)
-        //   using smoothed w.speed so Alert -> Flee ramps cleanly without OOD pose distortion.
+        // - Keep native speed within MANN's trained gallop manifold (<= 2.5 m/s native = ~4.88 m/s world)
+        //   using smoothed w.speed so transitions ramp cleanly without OOD pose distortion.
         // - Note: MANN style[4] ("Stand") is hind-leg rearing/begging, NOT four-legged alert! Use Idle (style[0]).
         // - When Alert and facing away from threat, step gently in Move mode so feet actually pivot around.
         double mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 2.5);
-        const double mannTurn = std::clamp(signedTurn / 1.1, -1.0, 1.0);
+        const double mannTurn = std::clamp(signedTurn / (controlled ? 0.85 : 1.1), -1.0, 1.0);
         if (w.behavior == WolfBehavior::Alert && std::abs(signedTurn) > 0.55) {
             mannSpeed = std::max(mannSpeed, 0.55);
         }
@@ -1679,7 +1703,7 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         if (!asset_.usingMann && w.speed > 1e-4 && dt > 0.0) {
             const Vec nextPos = planet_.surface(unit(w.position + newFwd * (w.speed * dt)));
             double elev = 0.0;
-            if (isGrasslandHabitat(unit(nextPos), elev)) {
+            if (controlled || isGrasslandHabitat(unit(nextPos), elev)) {
                 w.position = nextPos;
             } else {
                 w.waypoint = randomGrasslandPoint(w.position, 16.0, 44.0);
@@ -1763,11 +1787,17 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         w.earBounceVel += (80.0 * (earTarget - w.earBounce) - 10.0 * w.earBounceVel) * dt;
         w.earBounce     = std::clamp(w.earBounce + w.earBounceVel * dt, -0.26, 0.26);
 
-        // Multi-bone LookAt targeting toward nearest Invoker/player
+        // Multi-bone LookAt targeting toward nearest Invoker/player (or into turn when player-controlled)
         double desiredLookWeight = 0.0;
         double desiredLookYaw = 0.0;
         double desiredLookPitch = 0.0;
-        if (closestInvDist < 36.0 && w.behavior != WolfBehavior::Howl) {
+        if (controlled && w.behavior != WolfBehavior::Howl) {
+            if (w.speed > 0.25 && std::abs(signedTurn) > 0.04) {
+                desiredLookWeight = 0.65;
+                desiredLookYaw = std::clamp(-signedTurn * 0.45, -0.58, 0.58);
+                desiredLookPitch = 0.04;
+            }
+        } else if (closestInvDist < 36.0 && w.behavior != WolfBehavior::Howl) {
             const double eyeHeight = asset_.usingMann ? (0.45 * w.scale) : (0.95 * w.scale);
             const double eyeFwd = asset_.usingMann ? (0.38 * w.scale) : (0.65 * w.scale);
             const Vec eyeOrigin = w.position + up * eyeHeight + newFwd * eyeFwd;
@@ -1944,15 +1974,16 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                             fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
                             right = unit(cross(fwd, up));
                         }
+                        const bool controlled = playerControl_.active && w.id == playerControl_.wolfId;
                         const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
                         const double stepLen = length(disp);
                         if (stepLen > 1e-6) {
                             const Vec nextDir = unit(w.position + disp);
                             const double nextElev = planet_.elevation(nextDir);
                             const double slopeTan = std::abs(nextElev - prevElev) / std::max(stepLen, 0.02);
-                            if (slopeTan < 0.85 && isGrasslandBiomeAt(nextDir, nextElev)) {
+                            if (slopeTan < (controlled ? 1.15 : 0.85) && (controlled || isGrasslandBiomeAt(nextDir, nextElev))) {
                                 w.position = nextDir * (planetRadius + nextElev);
-                            } else {
+                            } else if (!controlled) {
                                 // Steer away from steep cliffs or biome edges instead of treading in place.
                                 w.waypoint = w.homePos;
                                 w.speed *= 0.25;
@@ -2056,6 +2087,96 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
     }
     stats.activePacks = packs.size();
     return stats;
+}
+
+std::vector<WolfInfo> WildlifeManager::wolfInfos() const {
+    std::vector<WolfInfo> out;
+    out.reserve(wolves_.size());
+    for (const auto& w : wolves_) {
+        out.push_back(WolfInfo{
+            w.id,
+            w.packId,
+            w.isAlpha,
+            w.dormant,
+            w.position,
+            w.hasPrevFrame ? w.prevOrigin : w.position,
+            w.forward,
+            w.up,
+            w.speed,
+            w.scale,
+            w.behavior
+        });
+    }
+    return out;
+}
+
+std::optional<WolfInfo> WildlifeManager::findWolf(std::uint64_t id) const {
+    if (id == 0) return {};
+    for (const auto& w : wolves_) {
+        if (w.id == id) {
+            return WolfInfo{
+                w.id,
+                w.packId,
+                w.isAlpha,
+                w.dormant,
+                w.position,
+                w.hasPrevFrame ? w.prevOrigin : w.position,
+                w.forward,
+                w.up,
+                w.speed,
+                w.scale,
+                w.behavior
+            };
+        }
+    }
+    return {};
+}
+
+std::optional<std::uint64_t> WildlifeManager::pickWolf(Vec rayOrigin, Vec rayDir, double maxDistance) const {
+    const double dirLen = length(rayDir);
+    if (dirLen < 1e-9 || wolves_.empty()) return {};
+    const Vec dir = rayDir * (1.0 / dirLen);
+
+    double bestT = maxDistance;
+    std::optional<std::uint64_t> bestId;
+    const double hFactor = asset_.usingMann ? 0.30 : 0.65;
+    const double rFactor = asset_.usingMann ? 0.44 : 0.54;
+    constexpr std::array<double, 4> kAlongOffsets{-0.42, -0.10, 0.22, 0.50};
+
+    for (const auto& w : wolves_) {
+        const Vec up = unit(w.up, unit(w.position));
+        const Vec fwd = unit(w.forward - up * dot(w.forward, up), w.forward);
+        const double radius = std::max(0.55, rFactor * w.scale);
+        const double r2 = radius * radius;
+        const Vec base = w.position + up * (hFactor * w.scale);
+        for (const double along : kAlongOffsets) {
+            const Vec center = base + fwd * (along * w.scale);
+            const Vec oc = center - rayOrigin;
+            const double proj = dot(oc, dir);
+            if (proj < -radius || proj > bestT + radius) continue;
+            const double d2 = dot(oc, oc) - proj * proj;
+            if (d2 > r2) continue;
+            const double hitT = std::max(0.0, proj - std::sqrt(std::max(0.0, r2 - d2)));
+            if (hitT < bestT) {
+                bestT = hitT;
+                bestId = w.id;
+            }
+        }
+    }
+    return bestId;
+}
+
+std::optional<std::uint64_t> WildlifeManager::nearestWolf(Vec point, double maxDistance) const {
+    double bestDist = maxDistance;
+    std::optional<std::uint64_t> bestId;
+    for (const auto& w : wolves_) {
+        const double d = length(w.position - point);
+        if (d < bestDist) {
+            bestDist = d;
+            bestId = w.id;
+        }
+    }
+    return bestId;
 }
 
 }  // namespace voxel

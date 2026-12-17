@@ -201,6 +201,8 @@ Options readOptions() {
         else if (option == L"--no-free-camera-ground") result.render.freeCameraGroundGuard=false;
         else if (option == L"--free-camera-surface") result.render.freeCameraSurfaceMode=true;
         else if (option == L"--no-free-camera-surface") result.render.freeCameraSurfaceMode=false;
+        else if (option == L"--grass-interaction") result.render.grassInteractionEnabled = true;
+        else if (option == L"--no-grass-interaction") result.render.grassInteractionEnabled = false;
         else if (option == L"--surface") result.render.surfaceEnabled=true;
         else if (option == L"--no-surface") result.render.surfaceEnabled=false;
         else if (option == L"--surface-layers") result.render.surfaceLayers=true;
@@ -428,7 +430,7 @@ Options readOptions() {
             const auto value=integer();
             if(value!=1024 && value!=2048 && value!=4096)throw std::invalid_argument("Atlas resolution must be 1024, 2048 or 4096");
             result.render.materialAtlasResolution=int(value);
-        } else if (!renderOption(cameraParameters) && !renderOption(surfaceParameters) && !renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
+        } else if (!renderOption(cameraParameters) && !renderOption(grassInteractionParameters) && !renderOption(surfaceParameters) && !renderOption(terrainMaterialParameters) && !renderOption(shadowParameters) && !renderOption(atmosphereParameters) &&
                    !renderOption(cloudParameters) && !renderOption(taaParameters) && !renderOption(tsrParameters) &&
                    !renderOption(cloudTemporalParameters) && !renderOption(hdrParameters))
             throw std::invalid_argument("Unknown viewer option");
@@ -839,8 +841,9 @@ public:
             const auto buildObjStart = Clock::now();
             buildObjects(elapsed);
             const double buildObjMs = milliseconds(buildObjStart);
+            const Camera drawCamera = controllingWolf_ ? camera() : frameCamera;
             const auto drawStart = Clock::now();
-            drawTerrain(frameCamera, objects_);
+            drawTerrain(drawCamera, objects_);
             const double drawMs = milliseconds(drawStart);
             const double wallFrameMs = milliseconds(frameStart);
             const auto rCpu = renderer_->cpuTiming();
@@ -983,7 +986,75 @@ private:
         manualControl_ = false;
     }
 
+    void detachWolf(bool enterFreeAtWolf = false) {
+        if (!controllingWolf_) return;
+        if (enterFreeAtWolf) {
+            const Camera current = camera();
+            controllingWolf_ = false;
+            if (wildlife_) wildlife_->setPlayerControl({});
+            freeView_ = true;
+            flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
+            flight_.reset(current.eye, current.forward, current.up);
+            flightSpeed_ = 12.0;
+            constrainFreeCamera();
+            return;
+        }
+        controllingWolf_ = false;
+        if (wildlife_) wildlife_->setPlayerControl({});
+    }
+
+    bool attachToWolf(std::uint64_t wolfId) {
+        if (!wildlife_ || wolfId == 0) return false;
+        const auto wolf = wildlife_->findWolf(wolfId);
+        if (!wolf) return false;
+        trajectory_.active = false;
+        trajectory_.paused = false;
+        detachInvoker();
+        freeView_ = false;
+        surface_ = true;
+        selectedWolf_ = wolf->id;
+        controllingWolf_ = true;
+        const Vec radial = unit(wolf->position);
+        const auto basis = frameAt(radial);
+        const Vec behind = unit(wolf->forward * -1.0 - radial * dot(wolf->forward * -1.0, radial), basis[0]);
+        wolfCamBearing_ = std::atan2(dot(behind, basis[1]), dot(behind, basis[0]));
+        wolfCamElevation_ = 0.24;
+        wolfCamDistance_ = std::clamp(wolfCamDistance_, 2.2, 16.0);
+        wildlife_->setPlayerControl({wolf->id, true, {}, 0.0, false});
+        modelStatus_ = L"Controlling Wolf #" + std::to_wstring(wolf->id) +
+            (wolf->isAlpha ? L" (Alpha)" : L"") +
+            L" | WASD: move | Shift: gallop | Alt: walk | E: howl | G/Esc: detach";
+        syncCameraTarget();
+        repaintButtons();
+        updateFooter();
+        return true;
+    }
+
+    void toggleWolfControl() {
+        if (controllingWolf_) {
+            const std::uint64_t id = selectedWolf_;
+            detachWolf(true);
+            modelStatus_ = L"Detached from Wolf #" + std::to_wstring(id) + L" | Press G to re-attach";
+            repaintButtons();
+            updateFooter();
+            return;
+        }
+        if (!wildlife_) {
+            modelStatus_ = L"Switch Terrain to Ecology to select and control wolves";
+            updateFooter();
+            return;
+        }
+        std::uint64_t targetId = selectedWolf_;
+        if (targetId == 0 || !wildlife_->findWolf(targetId)) {
+            if (const auto nearest = wildlife_->nearestWolf(camera().eye, 260.0)) targetId = *nearest;
+        }
+        if (targetId != 0 && attachToWolf(targetId)) return;
+        modelStatus_ = L"No wolf nearby to attach (move to Grassland/Forest or press Ctrl+1/2/6)";
+        updateFooter();
+    }
+
     void selectCameraTarget(std::size_t item) {
+        detachWolf(false);
         if (item == 0) {
             if (controlling_) {
                 detachInvoker();
@@ -1049,12 +1120,18 @@ private:
 
     void rebuild() {
         cameraTerrain_={};++cameraTerrainRevision_;
-        if (selectedEcology_) modelStatus_.clear();
+        if (selectedEcology_ || selectedWolf_) modelStatus_.clear();
         selectedEcology_ = 0;
+        selectedWolf_ = 0;
+        controllingWolf_ = false;
+        prevInvokerPos_.clear();
+        invokerWakePos_.clear();
+        grassInteractors_.clear();
         ecology_.reset();
         wildlife_.reset();
         birds_.reset();
         renderer_->setEcology(nullptr);
+        renderer_->setGrassInteractors({});
         if (opts_.terrain == TerrainPreset::Ecology && opts_.ecologyObjects) {
             ecology_ = std::make_unique<EcologyStream>(planet_, opts_.seed);
             wildlife_ = std::make_unique<WildlifeManager>(planet_, opts_.seed);
@@ -1145,6 +1222,36 @@ private:
     void moveControlled(double elapsed) {
         // Poll current state so held keys move smoothly and focus changes cannot
         // leave a movement key stuck.
+        if (controllingWolf_ && wildlife_) {
+            const auto wolf = wildlife_->findWolf(selectedWolf_);
+            if (!wolf) {
+                detachWolf(true);
+                updateFooter();
+                return;
+            }
+            if (GetForegroundWindow() != window_ || GetFocus() != viewport_) {
+                wildlife_->setPlayerControl({selectedWolf_, true, {}, 0.0, false});
+                return;
+            }
+            auto down = [](int keyCode) { return (GetAsyncKeyState(keyCode) & 0x8000) != 0; };
+            const double ahead = double(down('W')) - double(down('S'));
+            const double sideways = double(down('D')) - double(down('A'));
+            const bool sprint = down(VK_SHIFT);
+            const bool walk = down(VK_MENU);
+            const bool wantHowl = down('E');
+            const Vec up = unit(wolf->position);
+            const Camera view = camera();
+            const Vec camFwd = unit(view.forward - up * dot(view.forward, up), wolf->forward);
+            const Vec camRight = unit(cross(camFwd, up));
+            Vec moveDir = camFwd * ahead + camRight * sideways;
+            double speed = 0.0;
+            if (length(moveDir) > 1e-4) {
+                moveDir = unit(moveDir);
+                speed = sprint ? 5.6 : (walk ? 1.65 : 3.75);
+            }
+            wildlife_->setPlayerControl({selectedWolf_, true, moveDir, speed, wantHowl && speed < 0.05});
+            return;
+        }
         if ((!freeView_ && !controlling_) || GetForegroundWindow() != window_ || GetFocus() != viewport_) return;
         auto down = [](int keyCode) { return (GetAsyncKeyState(keyCode) & 0x8000) != 0; };
         const double ahead = double(down('W')) - double(down('S'));
@@ -1567,14 +1674,22 @@ private:
             }
             std::vector<Vec> spawnSources = invokers_;
             if (freeView_) spawnSources.push_back(flight_.position());
+            if (controllingWolf_ && wildlife_) {
+                if (const auto w = wildlife_->findWolf(selectedWolf_)) spawnSources.push_back(w->position);
+            }
             skinnedInstances_.clear();
             skinnedBones_.clear();
             if (wildlife_) {
                 const auto wStart = Clock::now();
                 // GPU Hardware Skinning (species 0 = Wolf): CPU computes only compact bone palettes!
-                wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, paused_ ? 0.0 : wildlifeDt,
+                const double wStep = (paused_ && !controllingWolf_) ? 0.0 : wildlifeDt;
+                wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, wStep,
                                                       skinnedInstances_, skinnedBones_);
                 lastWildlifeMs_ = milliseconds(wStart);
+                if (selectedWolf_ && !wildlife_->findWolf(selectedWolf_)) {
+                    selectedWolf_ = 0;
+                    if (controllingWolf_) detachWolf(true);
+                }
             } else {
                 wildlifeStats_ = {};
             }
@@ -1594,17 +1709,114 @@ private:
             birdStats_ = {};
             renderer_->setSkinnedInstances({}, {});
         }
+        // Gather dynamic grass interactors (all Invokers + awake wolves) with smooth trailing wakes.
+        grassInteractors_.clear();
+        if (opts_.terrain == TerrainPreset::Ecology && opts_.render.grassInteractionEnabled &&
+            opts_.render.grassInteractionRadiusM > 0.1 && (surface_ || freeView_)) {
+            const double safeDt = std::max(wildlifeDt, 1.0 / 120.0);
+            const double wakeAlpha = 1.0 - std::exp(-5.5 * std::max(wildlifeDt, 0.0));
+            if (prevInvokerPos_.size() != invokers_.size()) {
+                prevInvokerPos_ = invokers_;
+                invokerWakePos_ = invokers_;
+            }
+            for (std::size_t i = 0; i < invokers_.size(); ++i) {
+                if (!invokerGround_[i].ready) {
+                    prevInvokerPos_[i] = invokers_[i];
+                    invokerWakePos_[i] = invokers_[i];
+                    continue;
+                }
+                const Vec up = unit(invokers_[i]);
+                const Vec curPos = invokers_[i] + up * 0.45;
+                const Vec prevPos = prevInvokerPos_[i] + up * 0.45;
+                const Vec delta = invokers_[i] - prevInvokerPos_[i];
+                const Vec vel = (wildlifeDt > 1e-5) ? (delta * (1.0 / safeDt)) : Vec{};
+                grassInteractors_.push_back({curPos, prevPos, vel, 1.45, 1.18});
+                if (wakeAlpha > 0.0) {
+                    const Vec prevWake = invokerWakePos_[i] + up * 0.45;
+                    invokerWakePos_[i] = invokerWakePos_[i] + (invokers_[i] - invokerWakePos_[i]) * wakeAlpha;
+                    const Vec curWake = invokerWakePos_[i] + up * 0.45;
+                    if (length(invokers_[i] - invokerWakePos_[i]) > 0.18) {
+                        grassInteractors_.push_back({curWake, prevWake, vel * 0.5, 1.15, 0.58});
+                    }
+                }
+                prevInvokerPos_[i] = invokers_[i];
+            }
+            if (wildlife_) {
+                const auto wolves = wildlife_->wolfInfos();
+                for (const auto& w : wolves) {
+                    if (w.dormant) continue;
+                    const Vec up = unit(w.up, unit(w.position));
+                    const Vec fwd = unit(w.forward - up * dot(w.forward, up), w.forward);
+                    const Vec vel = fwd * w.speed;
+                    const Vec heightOff = up * (0.32 * w.scale);
+                    const Vec frontOff = fwd * (0.28 * w.scale);
+                    const Vec backOff = fwd * (-0.26 * w.scale);
+                    const double chestR = std::max(0.75, 0.58 * w.scale);
+                    const double hipR = std::max(0.70, 0.54 * w.scale);
+                    grassInteractors_.push_back({w.position + heightOff + frontOff,
+                                                 w.prevPosition + heightOff + frontOff,
+                                                 vel, chestR, 1.18});
+                    grassInteractors_.push_back({w.position + heightOff + backOff,
+                                                 w.prevPosition + heightOff + backOff,
+                                                 vel, hipR, 1.02});
+                    if (w.speed > 0.75) {
+                        const Vec wakeOff = fwd * (-0.68 * w.scale);
+                        grassInteractors_.push_back({w.position + heightOff + wakeOff,
+                                                     w.prevPosition + heightOff + wakeOff,
+                                                     vel * 0.5, hipR * 0.88, 0.52});
+                    }
+                }
+            }
+        }
+        renderer_->setGrassInteractors(grassInteractors_);
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             const auto first = objects_.size();
             if (!invokerGround_[i].ready) continue;
             appendBeacon(objects_, invokers_[i], 1.0, i == selected_);
             for (auto j = first; j < objects_.size(); ++j) objects_[j].motionId = (1ull << 63) | (i + 1);
         }
+        if (selectedWolf_ != 0 && !controllingWolf_ && wildlife_) {
+            if (const auto w = wildlife_->findWolf(selectedWolf_)) {
+                const auto first = objects_.size();
+                appendBeacon(objects_, w->position + w->up * (0.95 * w->scale), 0.36, false);
+                for (auto j = first; j < objects_.size(); ++j) objects_[j].motionId = (1ull << 62) | w->id;
+            }
+        }
     }
 
     Camera camera() const {
         const auto textureSeed = std::uint32_t((opts_.seed ^ (opts_.seed >> 32)) % 1021);
         const auto cloudSeed=opts_.cloudWeatherSeed.value_or(opts_.seed);
+        if (controllingWolf_ && wildlife_) {
+            if (const auto wolf = wildlife_->findWolf(selectedWolf_)) {
+                const Vec radial = unit(wolf->position);
+                const auto basis = frameAt(radial);
+                const Vec tangent = basis[0] * std::cos(wolfCamBearing_) + basis[1] * std::sin(wolfCamBearing_);
+                const Vec offset = radial * std::sin(wolfCamElevation_) + tangent * std::cos(wolfCamElevation_);
+                const Vec center = wolf->position + radial * (0.58 * wolf->scale);
+                Vec eye = center + offset * wolfCamDistance_;
+                if (world_ && wolfCamDistance_ > 0.8) {
+                    const Shape probe{ShapeKind::Sphere, {0.28, 0.28, 0.28}, basis};
+                    const Hit hit = world_->physics.sweep(probe, center, eye);
+                    if (hit.state == Hit::State::Contact && !hit.initial && hit.fraction < 1.0) {
+                        eye = center + offset * std::max(0.75, wolfCamDistance_ * hit.fraction - 0.12);
+                    }
+                }
+                Vec ground = eye;
+                const bool visibleGround = world_ && groundOnTerrain(ground, cameraGround_);
+                const double clearance = visibleGround ? length(ground) + 0.35 - invokerGroundClearance - length(eye)
+                                                       : length(planet_.surface(unit(eye))) + 0.35 - length(eye);
+                if (clearance > 0) eye = eye + unit(eye) * clearance;
+                const Vec forward = unit(center - eye);
+                const Vec right = unit(cross(forward, radial), basis[0]);
+                const double nearPlane = std::max(0.05, std::min(wolfCamDistance_, length(eye - center)) * 0.004);
+                Camera view{eye, right, unit(cross(right, forward)), forward, nearPlane, 20 * planetRadius,
+                        lodTint_, wireframe_, {}, opts_.render, opts_.terrain, textureSeed, simulationTime_, sunlightAt(eye)};
+                view.cloudWeatherSeed = cloudSeed;
+                view.meadowSeed = meadowCommunitySeed(opts_.seed);
+                return view;
+            }
+        }
         if (freeView_) {
             const double freeAlt = std::max(0.0, length(flight_.position()) - planetRadius);
             const double freeNear = trajectory_.active ? std::clamp(freeAlt * 0.0004, 0.15, 500.0) : 0.05;
@@ -1759,6 +1971,7 @@ private:
     }
 
     void moveEcologyView(const Camera& view,Vec ground) {
+        detachWolf(false);
         detachInvoker();
         invokers_[selected_]=invokerLodSources_[selected_]=ground;
         invokerGround_[selected_]={};
@@ -2480,6 +2693,7 @@ private:
     void startTrajectory(std::vector<FlightPose> poses, Vec anchorGround, std::wstring name = {}) {
         if (poses.empty()) return;
         if (recorder_.active) recorder_.active = false;
+        detachWolf(false);
         detachInvoker();
         invokers_[selected_] = invokerLodSources_[selected_] = anchorGround;
         invokerGround_[selected_] = {};
@@ -4500,12 +4714,14 @@ private:
                 }
             }
         } else if (command == View) {
+            detachWolf(false);
             freeView_ = false;
             detachInvoker();
             surface_ = !surface_;
         } else if (command == FreeView) {
             if (!freeView_) {
                 const Camera current = camera();
+                detachWolf(false);
                 detachInvoker();
                 flight_.setSurfaceMode(opts_.render.freeCameraSurfaceMode);
                 flight_.reset(current.eye, current.forward, current.up);
@@ -4528,10 +4744,13 @@ private:
         }
         else if (command == Pause) paused_ = !paused_;
         else if (command == Drop) {
+            detachWolf(false);
             freeView_ = false;
             surface_ = true;
             spawn(int(selected_));
         } else if (command == Reset) {
+            detachWolf(false);
+            selectedWolf_ = 0;
             freeView_ = false;
             selected_ = 0;
             yaw_ = 0.13;
@@ -4571,7 +4790,38 @@ private:
     }
 
     void pickEcologyAt(POINT point) {
-        if (!ecology_ || !ecology_->snapshot()) return;
+        if (wildlife_) {
+            RECT rect{};
+            GetClientRect(viewport_, &rect);
+            const double w = std::max(1.0, double(rect.right - rect.left));
+            const double h = std::max(1.0, double(rect.bottom - rect.top));
+            const double yScale = 1.92;
+            const double xScale = 1.92 * h / w;
+            const double ndcX = (2.0 * (double(point.x) + 0.5) / w) - 1.0;
+            const double ndcY = 1.0 - (2.0 * (double(point.y) + 0.5) / h);
+            const Camera view = camera();
+            const Vec rayDir = unit(view.forward + view.right * (ndcX / xScale) + view.up * (ndcY / yScale));
+            if (const auto wolfId = wildlife_->pickWolf(view.eye, rayDir, 160.0)) {
+                selectedModel_ = selectedEcology_ = 0;
+                selectedWolf_ = *wolfId;
+                if (controllingWolf_) {
+                    attachToWolf(*wolfId);
+                } else {
+                    const auto info = wildlife_->findWolf(*wolfId);
+                    modelStatus_ = L"Selected Wolf #" + std::to_wstring(*wolfId) +
+                        (info && info->isAlpha ? L" (Alpha)" : L"") +
+                        L" | Press G to attach camera & control";
+                    updateFooter();
+                }
+                return;
+            }
+            if (!controllingWolf_ && selectedWolf_ != 0) {
+                selectedWolf_ = 0;
+                modelStatus_.clear();
+                updateFooter();
+            }
+        }
+        if (!freeView_ || !ecology_ || !ecology_->snapshot()) return;
         const auto& snapshot = *ecology_->snapshot();
         const auto index = renderer_->pickEcology(point.x, point.y);
         selectedModel_ = selectedEcology_ = 0;
@@ -4749,7 +4999,14 @@ private:
                     trajectory_.active = false;
                     trajectory_.paused = false;
                     updateFooter();
-                } else if (selectedModel_ || selectedEcology_) {
+                } else if (controllingWolf_) {
+                    const std::uint64_t id = selectedWolf_;
+                    detachWolf(true);
+                    modelStatus_ = L"Detached from Wolf #" + std::to_wstring(id) + L" | Press G to re-attach";
+                    repaintButtons();
+                    updateFooter();
+                } else if (selectedWolf_ || selectedModel_ || selectedEcology_) {
+                    selectedWolf_ = 0;
                     selectedModel_ = selectedEcology_ = 0;
                     modelStatus_.clear();
                     updateFooter();
@@ -4759,8 +5016,8 @@ private:
             }
             return true;
         }
-        if ((freeView_ || controlling_) && (code == 'W' || code == 'A' || code == 'S' || code == 'D' || code == VK_SHIFT)) return true;
-        if (freeView_ && (code == 'Q' || code == 'E')) return true;
+        if ((freeView_ || controlling_ || controllingWolf_) && (code == 'W' || code == 'A' || code == 'S' || code == 'D' || code == VK_SHIFT)) return true;
+        if ((freeView_ || controllingWolf_) && (code == 'Q' || code == 'E')) return true;
         if (!first) return false;
         if (controlling_ && (code == VK_ADD || code == VK_SUBTRACT)) {
             opts_.invoker.controlSpeed = adjustedInvokerControlSpeed(opts_.invoker.controlSpeed, code == VK_ADD);
@@ -4808,6 +5065,9 @@ private:
                 opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
                 updateFooter();
             }
+        }
+        else if (code == 'G') {
+            toggleWolfControl();
         }
         else if (code == 'O' && (GetKeyState(VK_CONTROL)&0x8000)) {
             opts_.render.renderDebug=opts_.render.renderDebug==RenderDebug::Overdraw?RenderDebug::Off:RenderDebug::Overdraw;
@@ -5052,7 +5312,8 @@ private:
         overview << L" | " << terrainLabels[std::size_t(opts_.terrain)]
                  << (paused_ ? L" | Paused" : L" | Running") << (renderer_->isWarp() ? L" | WARP" : L"") << L"\r\n"
                  << L"Invoker " << selected_ + 1 << L"/" << opts_.invoker.count;
-        if (freeView_) overview << (opts_.render.freeCameraSurfaceMode ? L" | Free camera (planet surface) " : L" | Free camera ")
+        if (controllingWolf_) overview << L" | Controlling Wolf #" << selectedWolf_;
+        else if (freeView_) overview << (opts_.render.freeCameraSurfaceMode ? L" | Free camera (planet surface) " : L" | Free camera ")
                                 << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
         else if (controlling_) overview << (manualControl_ ? L" (manual)" : L" (following cruise)");
         else overview << L" | Camera detached";
@@ -5204,17 +5465,19 @@ private:
         footerPages_[FooterRendering] = rendering.str();
 
         std::wostringstream controls;
-        if (freeView_) controls << (opts_.render.freeCameraSurfaceMode
+        if (controllingWolf_) controls << L"Wolf #" << selectedWolf_ << L" control: WASD move | Shift gallop | Alt walk | E howl\r\n"
+                                       << L"Drag: orbit camera | Wheel: zoom | Left click: switch wolf | G / Esc: detach";
+        else if (freeView_) controls << (opts_.render.freeCameraSurfaceMode
                                     ? L"WASD: move along surface | Q/E: radial down/up | Shift: x5 | Wheel: speed\r\n"
                                     : L"WASD: move | Q/E: down/up | Shift: x5 | Wheel: speed\r\n")
                                 << L"Drag: look | C: free camera | U: planet surface " << (opts_.render.freeCameraSurfaceMode?L"On":L"Off")
                                 << L" | F4: terrain guard " << (opts_.render.freeCameraGroundGuard?L"On":L"Off")
-                                << L"\r\nLeft click: select tree or stone | Esc: clear selection";
+                                << L"\r\nLeft click: select wolf, tree or stone | G: attach & control wolf | Esc: clear";
         else if (controlling_)
             controls << (manualControl_ ? L"Manual: " : L"Cruise follow; WASD takes control: ")
                      << std::setprecision(5) << opts_.invoker.controlSpeed << L" m/s | Numpad +/-: speed | Shift: x3\r\n"
-                     << L"WASD: move | Drag: look | Wheel: zoom | Tab: next Invoker | Esc: detach | C: free camera";
-        else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera";
+                     << L"WASD: move | Drag: look | Wheel: zoom | Left click: select wolf | G: control wolf | Tab: next Invoker";
+        else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera | G: control wolf";
         if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
             << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits | Ctrl+0: Orbit -> Ctrl+6 (60s descent)";
         controls << L"\r\nTrajectories: Ctrl+T manager UI | Ctrl+R start/stop & save recording | Space pause | Esc stop";
@@ -5272,8 +5535,10 @@ private:
         constrainFreeCamera();
     }
     void updateCameraInfo(const Camera& view) {
-        const auto mode = freeView_ ? std::wstring(opts_.render.freeCameraSurfaceMode ? L"Free (Surface)" : L"Free") : controlling_
-            ? L"Invoker " + std::to_wstring(selected_ + 1) : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
+        const auto mode = controllingWolf_ ? (L"Wolf #" + std::to_wstring(selectedWolf_))
+            : freeView_ ? std::wstring(opts_.render.freeCameraSurfaceMode ? L"Free (Surface)" : L"Free")
+            : controlling_ ? L"Invoker " + std::to_wstring(selected_ + 1)
+            : surface_ ? std::wstring(L"Surface") : std::wstring(L"Orbit");
         const Vec localEye=view.eye-view.planetCenter;
         const double agl=length(localEye)-cameraTerrainRadius(localEye);
         const auto title = agl < -0.01 ? L"Camera (m) | "+mode+L" | BELOW TERRAIN" : L"Camera world (m) | " + mode;
@@ -5424,7 +5689,7 @@ private:
                 SetCapture(window);
                 SetFocus(window);
                 app->dragging_ = true;
-                app->clickEcology_ = message == WM_LBUTTONDOWN && app->freeView_ && app->ecology_;
+                app->clickEcology_ = message == WM_LBUTTONDOWN && (app->wildlife_ || (app->freeView_ && app->ecology_));
                 app->mouse_ = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
                 return 0;
             case WM_MOUSEMOVE:
@@ -5435,7 +5700,10 @@ private:
                         app->clickEcology_ = false;
                     }
                     const double dx = (next.x - app->mouse_.x) * 0.006, dy = (next.y - app->mouse_.y) * 0.006;
-                    if (app->freeView_) {
+                    if (app->controllingWolf_) {
+                        app->wolfCamBearing_ = std::remainder(app->wolfCamBearing_ - dx, 2 * pi);
+                        app->wolfCamElevation_ = std::clamp(app->wolfCamElevation_ + dy, -0.15, 1.35);
+                    } else if (app->freeView_) {
                         app->flight_.look(dx, -dy);
                     } else if (app->surface_) {
                         app->bearing_ = std::remainder(app->bearing_ - dx, 2 * pi);
@@ -5463,7 +5731,8 @@ private:
             case WM_CAPTURECHANGED: app->dragging_ = app->clickEcology_ = false; return 0;
             case WM_MOUSEWHEEL: {
                 const double factor = std::pow(0.84, double(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA);
-                if (app->freeView_) app->flightSpeed_ = std::clamp(app->flightSpeed_ / factor, 1.0, 10000000.0);
+                if (app->controllingWolf_) app->wolfCamDistance_ = std::clamp(app->wolfCamDistance_ * factor, 2.0, 18.0);
+                else if (app->freeView_) app->flightSpeed_ = std::clamp(app->flightSpeed_ / factor, 1.0, 10000000.0);
                 else if (app->controlling_) app->followDistance_ = std::clamp(app->followDistance_ * factor, 1.5, 10500.0);
                 else if (app->surface_) app->surfaceDistance_ = std::clamp(app->surfaceDistance_ * factor, 2.5, 10500.0);
                 else app->orbitDistance_ = std::clamp(app->orbitDistance_ * factor, 1.02 * planetRadius, 8 * planetRadius);
@@ -5542,6 +5811,11 @@ private:
     ModelInstances modelInstances_;
     std::shared_ptr<const ModelAsset> modelAsset_;
     InstanceId nextModelId_{1}, selectedModel_{}, selectedEcology_{};
+    std::uint64_t selectedWolf_{};
+    bool controllingWolf_{};
+    double wolfCamBearing_{}, wolfCamElevation_{0.24}, wolfCamDistance_{5.2};
+    std::vector<Vec> prevInvokerPos_, invokerWakePos_;
+    std::vector<GrassInteractor> grassInteractors_;
     std::wstring modelStatus_;
     std::optional<Vec> navStart_;
     std::vector<Vec> navPreview_;
