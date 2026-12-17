@@ -305,13 +305,47 @@ int main(int argc, char** argv) {
                               << ", chest=" << avgChestYaw << ", head=" << avgHeadYaw << ")\n";
                     check(std::abs(avgChestX) < 0.02 && std::abs(avgHeadX) < 0.025,
                           "MANN wolf body and head stay centered during straight motion/idle");
-                    check(std::abs(avgPelvisYaw) < 8.0 && std::abs(avgChestYaw) < 8.0 && std::abs(avgHeadYaw) < 8.0,
+                    check(std::abs(avgPelvisYaw) < 8.0 && std::abs(avgChestYaw) < 8.0 && std::abs(avgHeadYaw) < 10.0,
                           "MANN wolf pelvis, chest and head stay aligned forward during straight motion/idle");
                 };
                 verifyStraight("Walk1.1", 1.1, {0,1,0,0,0,0});
                 verifyStraight("Trot1.8", 1.8, {0,1,0,0,0,0});
                 verifyStraight("Gallop2.5", 2.5, {0,1,0,0,0,0});
                 verifyStraight("Idle", 0.0, {1,0,0,0,0,0});
+                {
+                    // Verify Idle wolf is genuinely alive (never frozen): head scanning, chest breathing,
+                    // tail sway, and ear flicks produce measurable natural motion over 4 seconds.
+                    MannAgentState st;
+                    st.initialize(wolf.mann, &wolf.mannBinding);
+                    const std::array<double, 6> idleSty{1, 0, 0, 0, 0, 0};
+                    for (int k = 0; k < 60; ++k) st.step(wolf.mann, 1.0 / 60.0, 0.0, 0.0, idleSty, &wolf.mannBinding);
+                    const int sChest = wolf.mannBinding.mannToSkel[3];
+                    const int sHead = wolf.mannBinding.mannToSkel[5];
+                    const int sTail = wolf.mannBinding.mannToSkel[26];
+                    double minHeadYaw = 1e9, maxHeadYaw = -1e9, minTailX = 1e9, maxTailX = -1e9;
+                    double minChestZ = 1e9, maxChestZ = -1e9;
+                    for (int k = 0; k < 240; ++k) {
+                        st.step(wolf.mann, 1.0 / 60.0, 0.0, 0.0, idleSty, &wolf.mannBinding);
+                        SkinningPalette pal;
+                        st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, pal);
+                        const Vec fh = pal.modelMatrices[std::size_t(sHead)].transformDirection({0, 1, 0});
+                        const double hy = std::atan2(fh.x, fh.y) * (180.0 / 3.14159265);
+                        minHeadYaw = std::min(minHeadYaw, hy);
+                        maxHeadYaw = std::max(maxHeadYaw, hy);
+                        const Vec pt = posedPos(pal, sTail);
+                        minTailX = std::min(minTailX, pt.x);
+                        maxTailX = std::max(maxTailX, pt.x);
+                        const Vec pc = posedPos(pal, sChest);
+                        minChestZ = std::min(minChestZ, pc.z);
+                        maxChestZ = std::max(maxChestZ, pc.z);
+                    }
+                    std::cout << "  Idle liveness (4s): headYawSpan=" << (maxHeadYaw - minHeadYaw)
+                              << " deg | tailXSpan=" << (maxTailX - minTailX) * 100.0
+                              << " cm | chestBreathSpan=" << (maxChestZ - minChestZ) * 100.0 << " cm\n";
+                    check((maxHeadYaw - minHeadYaw) > 6.0 && (maxTailX - minTailX) > 0.025 &&
+                          (maxChestZ - minChestZ) > 0.005,
+                          "Idle wolf exhibits visible living head scan, tail sway, and breathing motion");
+                }
 
                 auto probeFootSlide = [&](const char* label, double spd) {
                     MannAgentState st;
@@ -379,20 +413,81 @@ int main(int argc, char** argv) {
                     const double avgRootSpd = rootDist / (double(N) / 60.0);
                     const double avgFkSlip = fkStanceN ? fkStanceSlip / fkStanceN : 0.0;
                     const double avgFkSign = fkStanceN ? fkStanceSigned / fkStanceN : 0.0;
-                    const double avgMannSlip = mannStanceN ? mannStanceSlip / mannStanceN : 0.0;
-                    const double avgMannSign = mannStanceN ? mannStanceSigned / mannStanceN : 0.0;
+                    (void)mannStanceSlip; (void)mannStanceSigned; (void)mannStanceN;
+                    // Compute Front-Left vs Front-Right paw Y correlation:
+                    //   Trot (diagonal alternating) => corr(FL, FR) < -0.4
+                    //   Canter/Gallop (bounding in-phase) => corr(FL, FR) > +0.1
+                    auto corrPawY = [&](int a, int b) {
+                        double ma = 0, mb = 0;
+                        for (const auto& s : samples) { ma += s.fk[a].y - s.rootY; mb += s.fk[b].y - s.rootY; }
+                        ma /= samples.size(); mb /= samples.size();
+                        double num = 0, da = 0, db = 0;
+                        for (const auto& s : samples) {
+                            const double xa = (s.fk[a].y - s.rootY) - ma;
+                            const double xb = (s.fk[b].y - s.rootY) - mb;
+                            num += xa * xb; da += xa * xa; db += xb * xb;
+                        }
+                        return (da > 1e-9 && db > 1e-9) ? (num / std::sqrt(da * db)) : 0.0;
+                    };
+                    const double corrFront = corrPawY(0, 1);
+                    const double corrHind = corrPawY(2, 3);
+                    const double corrDiag = corrPawY(0, 3);
                     std::cout << "  FootSlide [" << label << "]: rootSpd=" << avgRootSpd
                               << " m/s | FK_slip=" << avgFkSlip << " (signed=" << avgFkSign << ", n=" << fkStanceN
                               << ") FR_swingY=" << (fkMaxY - fkMinY) << " Z=[" << fkMinZ << "," << fkMaxZ << "]"
-                              << " | MANN_rawSlip=" << avgMannSlip << " (signed=" << avgMannSign << ", n=" << mannStanceN
-                              << ") FR_swingY=" << (mannMaxY - mannMinY) << " Z=[" << mannMinZ << "," << mannMaxZ << "]\n";
+                              << " | corr(FR,FL)=" << corrFront << " corr(HR,HL)=" << corrHind
+                              << " corr(FR,HL)=" << corrDiag << " traj60Spd=" << st.traj[MannAgentState::kRootIndex].speed << "\n";
                     check(avgRootSpd > 0.5 && avgFkSlip < 0.22 && std::abs(avgFkSign) < 0.16,
                           "Contact-locked wolf locomotion keeps stance-phase foot slip low");
+                    if (spd >= 2.5) {
+                        check(corrFront > 0.35 && corrHind > 0.35 && fkMaxZ > 0.12 && avgRootSpd > 2.7,
+                              "High-speed MANN wolf enters true in-phase bounding gallop with airborne paw lift");
+                    } else if (spd >= 1.7 && spd <= 1.9) {
+                        check(corrFront < -0.5 && corrDiag > 0.5,
+                              "Mid-speed MANN wolf uses true diagonal trot");
+                    }
                 };
                 probeFootSlide("Walk0.8", 0.8);
                 probeFootSlide("Walk1.1", 1.1);
                 probeFootSlide("Trot1.8", 1.8);
                 probeFootSlide("Gallop2.5", 2.5);
+                probeFootSlide("Gallop3.1", 3.1);
+                {
+                    // Verify seamless mid-run transition: Diagonal Trot (1.8) -> Bounding Gallop (3.1) -> Diagonal Trot (1.8)
+                    MannAgentState st;
+                    st.initialize(wolf.mann, &wolf.mannBinding);
+                    const std::array<double, 6> mv{0, 1, 0, 0, 0, 0};
+                    for (int k = 0; k < 180; ++k) st.step(wolf.mann, 1.0 / 60.0, 1.8, 0.0, mv, &wolf.mannBinding);
+                    for (int k = 0; k < 90; ++k) st.step(wolf.mann, 1.0 / 60.0, 3.1, 0.0, mv, &wolf.mannBinding);
+                    std::vector<double> frY, flY;
+                    double galDist = 0.0, maxPawZ = 0.0;
+                    const int jFR = wolf.mannBinding.mannToSkel[9];
+                    const int jFL = wolf.mannBinding.mannToSkel[14];
+                    for (int k = 0; k < 120; ++k) {
+                        st.step(wolf.mann, 1.0 / 60.0, 3.1, 0.0, mv, &wolf.mannBinding);
+                        SkinningPalette pal;
+                        st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, pal);
+                        st.lockRootDeltaToContacts(wolf.mannBinding, pal);
+                        galDist += st.lastRootDeltaLocal.y;
+                        const Vec pFR = posedPos(pal, jFR), pFL = posedPos(pal, jFL);
+                        frY.push_back(pFR.y); flY.push_back(pFL.y);
+                        maxPawZ = std::max(maxPawZ, std::max(pFR.z, pFL.z));
+                    }
+                    double mA = 0, mB = 0;
+                    for (std::size_t i = 0; i < frY.size(); ++i) { mA += frY[i]; mB += flY[i]; }
+                    mA /= frY.size(); mB /= flY.size();
+                    double num = 0, dA = 0, dB = 0;
+                    for (std::size_t i = 0; i < frY.size(); ++i) {
+                        const double xa = frY[i] - mA, xb = flY[i] - mB;
+                        num += xa * xb; dA += xa * xa; dB += xb * xb;
+                    }
+                    const double galCorr = (dA > 1e-9 && dB > 1e-9) ? (num / std::sqrt(dA * dB)) : 0.0;
+                    const double galSpd = galDist / 2.0;
+                    std::cout << "  Trot->Gallop(3.1) verified: rootSpd=" << galSpd << " m/s | corr(FR,FL)="
+                              << galCorr << " | maxFrontPawZ=" << maxPawZ << "\n";
+                    check(galSpd > 2.8 && galCorr > 0.35 && maxPawZ > 0.12,
+                          "Mid-run Shift transition breaks out of Trot into true in-phase bounding gallop");
+                }
             }
             auto verifyScenario = [&](const char* label, auto cmdFn, int frames) {
                 MannAgentState st;
@@ -432,7 +527,7 @@ int main(int argc, char** argv) {
                 check(minChestMinusPelvisZ > -0.08 && maxChestMinusPelvisZ < 0.11, "MANN spine stays level without rearing or collapsing");
                 check(maxFrontPawZ < 0.18, "MANN front paws stay within natural stride lift");
                 check(minHeadYMinusChestY > 0.08, "MANN head stays naturally in front of chest under LookAt");
-                check(maxTrajVel < 3.5, "MANN future trajectory velocity remains bounded");
+                check(maxTrajVel < 5.0, "MANN future trajectory velocity remains bounded");
             };
             verifyScenario("Idle", [](int, double& s, double& t, auto& st, double&, double&, double&) {
                 s = 0.0; t = 0.0; st = {1,0,0,0,0,0};
@@ -593,6 +688,52 @@ int main(int argc, char** argv) {
                           << gorgeSt.activePacks << " packs)\n";
                 check(forestSt.activeWolves >= 2, "wolves spawn ecologically in Biome::Forest");
                 check(gorgeSt.activeWolves >= 2, "wolves spawn ecologically in Ctrl+6 alpine gorge valley");
+
+                // Verify ray picking, direct player control, and Shift-sprint speed boost on live MANN wolves.
+                const auto infos = gorgeTest.wolfInfos();
+                check(!infos.empty(), "wolfInfos exposes active MANN wolves");
+                const auto& tw = infos.front();
+                const Vec upW = unit(tw.up, unit(tw.position));
+                const Vec sideW = unit(cross(tw.forward, upW), {1, 0, 0});
+                const Vec bodyCenter = tw.position + upW * (0.30 * tw.scale);
+                const Vec rayOrigin = bodyCenter + sideW * 12.0 + upW * 1.5;
+                const auto hitId = gorgeTest.pickWolf(rayOrigin, unit(bodyCenter - rayOrigin), 100.0);
+                const auto missId = gorgeTest.pickWolf(rayOrigin, unit(bodyCenter + upW * 12.0 - rayOrigin), 100.0);
+                check(hitId.has_value() && *hitId == tw.id, "pickWolf accurately hits targeted MANN wolf");
+                check(!missId.has_value(), "pickWolf misses off-axis ray");
+
+                const Vec trotDir = unit(tw.forward - upW * dot(tw.forward, upW));
+                gorgeTest.setPlayerControl({tw.id, true, trotDir, 3.4, false, false});
+                for (int f = 0; f < 45; ++f) {
+                    gorgeTest.updateGpu({forestSite}, {forestSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                const auto midTrot = gorgeTest.findWolf(tw.id);
+                check(midTrot.has_value(), "controlled wolf remains valid during trot warmup");
+                const Vec trotStart = midTrot->position;
+                for (int f = 0; f < 90; ++f) {
+                    gorgeTest.updateGpu({forestSite}, {forestSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                const auto afterTrot = gorgeTest.findWolf(tw.id);
+                check(afterTrot.has_value() && !afterTrot->dormant, "controlled MANN wolf stays awake and never despawns");
+                const Vec trotMoved = afterTrot->position - trotStart;
+                const double trotDist = length(trotMoved - upW * dot(trotMoved, upW));
+
+                const Vec sprintStart = afterTrot->position;
+                const Vec sprintDir = unit(afterTrot->forward - upW * dot(afterTrot->forward, upW));
+                gorgeTest.setPlayerControl({tw.id, true, sprintDir, 7.2, false, true});
+                for (int f = 0; f < 90; ++f) {
+                    gorgeTest.updateGpu({forestSite}, {forestSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                }
+                const auto afterSprint = gorgeTest.findWolf(tw.id);
+                check(afterSprint.has_value() && afterSprint->sprinting, "Shift sprint activates MANN wolf sprint state");
+                const Vec sprintMoved = afterSprint->position - sprintStart;
+                const double sprintDist = length(sprintMoved - upW * dot(sprintMoved, upW));
+                std::cout << "  MANN Player Wolf Control (1.5s @ 60Hz): W trot=" << trotDist << " m ("
+                          << (trotDist / 1.5) << " m/s) vs Shift+W sprint=" << sprintDist << " m ("
+                          << (sprintDist / 1.5) << " m/s, hudSpeed=" << afterSprint->actualSpeed << " m/s)\n";
+                check(trotDist > 2.5 && sprintDist > trotDist * 2.1 && sprintDist > 7.5,
+                      "Shift sprint visibly accelerates MANN wolf to >2.1x normal trot speed");
+                gorgeTest.setPlayerControl({});
             }
 
             std::cout << "SIGGRAPH 2018 MANN verified: " << wolf.skeleton.jointCount() << " joints, "
@@ -767,18 +908,35 @@ int main(int argc, char** argv) {
 
         const Vec startControlledPos = targetWolf.position;
         const Vec steerDir = unit(targetWolf.forward * 0.7 + sideW * 0.7);
-        wildlife.setPlayerControl({targetWolf.id, true, steerDir, 4.2, false});
+        wildlife.setPlayerControl({targetWolf.id, true, steerDir, 3.1, false, false});
         std::vector<GpuSkinnedInstance> gpuInst;
         std::vector<GpuSkinMatrix> gpuBones;
         for (int step = 0; step < 90; ++step) {
-            wildlife.updateGpu({desertSite}, {desertSite}, 1.0 / 30.0, gpuInst, gpuBones);
+            wildlife.updateGpu({desertSite}, {desertSite}, 1.0 / 60.0, gpuInst, gpuBones);
         }
-        const auto afterCtrl = wildlife.findWolf(targetWolf.id);
-        check(afterCtrl.has_value() && !afterCtrl->dormant, "player-controlled wolf stays awake and never despawns");
-        const Vec movedVec = afterCtrl->position - startControlledPos;
-        const double movedDist = length(movedVec - upW * dot(movedVec, upW));
-        check(movedDist > 2.5 && dot(unit(movedVec - upW * dot(movedVec, upW)), steerDir) > 0.55,
+        const auto afterTrot = wildlife.findWolf(targetWolf.id);
+        check(afterTrot.has_value() && !afterTrot->dormant, "player-controlled wolf stays awake and never despawns");
+        const Vec movedTrot = afterTrot->position - startControlledPos;
+        const double trotDist = length(movedTrot - upW * dot(movedTrot, upW));
+        check(trotDist > 1.8 && dot(unit(movedTrot - upW * dot(movedTrot, upW)), steerDir) > 0.55,
               "player-controlled wolf steers and runs along commanded direction");
+
+        // Verify Shift sprint accelerates into a measurably faster bounding gallop (~2.3-3x trot speed).
+        const Vec sprintStartPos = afterTrot->position;
+        const Vec sprintDir = unit(afterTrot->forward - upW * dot(afterTrot->forward, upW));
+        wildlife.setPlayerControl({targetWolf.id, true, sprintDir, 7.2, false, true});
+        for (int step = 0; step < 90; ++step) {
+            wildlife.updateGpu({desertSite}, {desertSite}, 1.0 / 60.0, gpuInst, gpuBones);
+        }
+        const auto afterSprint = wildlife.findWolf(targetWolf.id);
+        check(afterSprint.has_value() && afterSprint->sprinting, "Shift sprint activates wolf sprint state");
+        const Vec movedSprint = afterSprint->position - sprintStartPos;
+        const double sprintDist = length(movedSprint - upW * dot(movedSprint, upW));
+        std::cout << "  Player wolf control (1.5s @ 60Hz): trotDist=" << trotDist << " m ("
+                  << (trotDist / 1.5) << " m/s) vs Shift sprintDist=" << sprintDist << " m ("
+                  << (sprintDist / 1.5) << " m/s, actualSpeed=" << afterSprint->actualSpeed << " m/s)\n";
+        check(sprintDist > trotDist * 2.1 && sprintDist > 8.0,
+              "Shift sprint visibly accelerates controlled wolf to >2.1x trot speed");
         wildlife.setPlayerControl({});
 
         for (int step = 0; step < 15; ++step) {

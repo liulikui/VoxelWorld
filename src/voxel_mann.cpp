@@ -376,7 +376,8 @@ bool MannNetwork::load(const std::string& binPath, std::string* outError) {
     return true;
 }
 
-void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights) const {
+void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights,
+                          float gallopLogitBias) const {
     if (!loaded_) return;
 
     // 1. Normalize input X
@@ -393,6 +394,8 @@ void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights
     matVecElu(wc0_w_.data.data(), wc0_b_.data.data(), bx, g0, kGatingHidden, kGatingIn);
     matVecElu(wc1_w_.data.data(), wc1_b_.data.data(), g0, g1, kGatingHidden, kGatingHidden);
     matVecAccum(wc2_w_.data.data(), wc2_b_.data.data(), g1, gLogits, kNumExperts, kGatingHidden, 1.0f);
+    gLogits[5] += gallopLogitBias;
+    gLogits[1] -= gallopLogitBias * 0.6f;
 
     float maxLogit = gLogits[0];
     for (int e = 1; e < kNumExperts; ++e) maxLogit = std::max(maxLogit, gLogits[e]);
@@ -439,10 +442,10 @@ void MannNetwork::predict(const float* xIn, float* yOut, float* outGatingWeights
 }
 
 void MannNetwork::predictBatch(std::size_t count, const float* xInBatch, float* yOutBatch,
-                               float* outGatingBatch) const {
+                               float* outGatingBatch, const float* gallopLogitBiases) const {
     if (!loaded_ || count == 0) return;
     if (count == 1) {
-        predict(xInBatch, yOutBatch, outGatingBatch);
+        predict(xInBatch, yOutBatch, outGatingBatch, gallopLogitBiases ? gallopLogitBiases[0] : 0.0f);
         return;
     }
 
@@ -465,6 +468,10 @@ void MannNetwork::predictBatch(std::size_t count, const float* xInBatch, float* 
         matVecElu(wc0_w_.data.data(), wc0_b_.data.data(), bx, g0, kGatingHidden, kGatingIn);
         matVecElu(wc1_w_.data.data(), wc1_b_.data.data(), g0, g1, kGatingHidden, kGatingHidden);
         matVecAccum(wc2_w_.data.data(), wc2_b_.data.data(), g1, gLogits, kNumExperts, kGatingHidden, 1.0f);
+        if (gallopLogitBiases) {
+            gLogits[5] += gallopLogitBiases[a];
+            gLogits[1] -= gallopLogitBiases[a] * 0.6f;
+        }
 
         float maxLogit = gLogits[0];
         for (int e = 1; e < kNumExperts; ++e) maxLogit = std::max(maxLogit, gLogits[e]);
@@ -663,6 +670,11 @@ MannSkeletonBinding buildMannSkeletonBinding(const Skeleton& skeleton, const Man
     // Propagate tail tip alignment from Schwanz.001 -> Schwanz.002 so the whole tail forms one smooth arc.
     b.meanRotInv[26] = idleRotInv[26] * alignInv[25];
 
+    b.earLSkel = skeleton.findJoint("Ohr_L");
+    b.earRSkel = skeleton.findJoint("Ohr_R");
+    b.jawSkel = skeleton.findJoint("Unterkiefer");
+    b.tailTipSkel = skeleton.findJoint("Schwanz.003");
+
     b.valid = (matched >= 24);
     return b;
 }
@@ -715,16 +727,23 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
 
     lastRootDeltaLocal = {};
     lastYawDeltaRad = 0.0;
-    if (dt <= 0.0) return false;
+    if (dt < 0.0) return false;
+    if (dt > 0.0) {
+        idleClock += dt;
+        const double curSpd = length(traj[kRootIndex].vel);
+        const double targetIdle = (desiredSpeed < 0.20 && curSpd < 0.30) ? 1.0 : 0.0;
+        idleBlend += (targetIdle - idleBlend) * (1.0 - std::exp(-5.5 * dt));
+    }
 
     constexpr double kStepDt = 1.0 / double(kFramerate);
-    timeAccum = std::min(timeAccum + dt, kStepDt * 1.5);
-    if (timeAccum < kStepDt) return false;
-    timeAccum -= kStepDt;
+    constexpr double kStepEps = 0.0005;
+    timeAccum = std::min(timeAccum + dt, kStepDt * 3.5);
+    if (timeAccum + kStepEps < kStepDt) return false;
+    timeAccum = std::max(0.0, timeAccum - kStepDt);
 
     const double turn = std::clamp(turnCmd, -1.0, 1.0);
-    const double clampedReqSpeed = std::clamp(desiredSpeed, 0.0, 2.55);
-    const double speedFrac = std::clamp(clampedReqSpeed / 2.4, 0.0, 1.0);
+    const double clampedReqSpeed = std::clamp(desiredSpeed, 0.0, 3.35);
+    const double speedFrac = std::clamp(clampedReqSpeed / 3.0, 0.0, 1.0);
     const double turnSlowdown = 1.0 - 0.48 * std::abs(turn) * speedFrac;
     const double targetSpeedMag = clampedReqSpeed * turnSlowdown;
     const bool stationaryIdle = (targetSpeedMag <= 0.05) && (desiredStyles[0] > 0.5) && (desiredStyles[1] <= 0.05);
@@ -733,7 +752,7 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
 
     const bool control = (std::abs(effectiveTurn) > 0.01) || (targetSpeedMag > 0.05) || (desiredStyles[1] > 0.05);
     const double dirGain = control ? 0.25 : 0.08;
-    const double velGain = control ? 0.25 : 0.20;
+    const double velGain = (targetSpeedMag > 2.25) ? 0.38 : (control ? 0.25 : 0.20);
 
     const Vec rootDir = unit(traj[kRootIndex].dir, {0, 0, 1});
     const Vec goalDir = rotateYUnity(rootDir, effectiveTurn * maxTurnDeg);
@@ -741,7 +760,8 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
     const Vec goalVel = targetDir * targetSpeedMag;
     targetVel = targetVel + (goalVel - targetVel) * velGain;
     const double targetVelMag = length(targetVel);
-    trajCorrection += ((control ? 0.85 : 1.0) - trajCorrection) * 0.25;
+    const double targetTc = (targetSpeedMag > 2.25) ? 0.08 : (control ? 0.30 : 0.85);
+    trajCorrection += (targetTc - trajCorrection) * 0.35;
 
     std::array<double, MannNetwork::kNumStyles> effStyles = desiredStyles;
     const double curMoveSpeed = std::max(targetVelMag, length(traj[kRootIndex].vel));
@@ -751,19 +771,34 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
         effStyles[0] -= shift;
         effStyles[1] += shift;
     }
+    // Smooth closed-loop Expert-5 (bounding gallop) gating assist ONLY when trapped in diagonal Trot
+    // hysteresis (speed 1.10..2.85 m/s AND E5 < 0.45) while commanding full gallop (> 2.40 m/s):
+    // never over-boosts E5 once E5 >= 0.45 (no jump spikes!), and turns off completely once galloping!
+    const double actualRootSpd = length(traj[kRootIndex].vel);
+    const double e5Weight = double(lastGating[5]);
+    float gallopBias = 0.0f;
+    if (targetSpeedMag > 2.40 && actualRootSpd > 1.10 && actualRootSpd < 2.85 &&
+        e5Weight < 0.45 && std::abs(turn) < 0.45 && effStyles[1] > 0.75) {
+        const double gap = std::clamp((2.85 - actualRootSpd) / 0.65, 0.0, 1.0);
+        const double e5Need = std::clamp((0.45 - e5Weight) / 0.20, 0.0, 1.0);
+        const double straight = std::clamp((0.45 - std::abs(turn)) / 0.25, 0.0, 1.0);
+        gallopBias = float(2.6 * gap * e5Need * straight);
+    }
 
     std::array<Vec, kPoints> blendPos;
     blendPos[kRootIndex] = traj[kRootIndex].pos;
     const double invFuture = 1.0 / double(kFuturePoints);
+    // In mann_weights.bin, the 5 future trajectory samples (10 points apart) span 1.0 s (0.20 s per sample).
+    constexpr double kFuturePointDt = 1.0 / double(kFuturePoints);
     for (int i = kRootIndex + 1; i < kPoints; ++i) {
         const double w = double(i - kRootIndex) * invFuture;
-        const double scalePos = 1.0 - std::pow(1.0 - w, 0.75);
-        const double scaleDir = 1.0 - std::pow(1.0 - w, 1.25);
-        const double scaleVel = 1.0 - std::pow(1.0 - w, 1.00);
+        const double scalePos = 1.0 - std::pow(1.0 - w, 1.85);
+        const double scaleDir = 1.0 - std::pow(1.0 - w, 1.50);
+        const double scaleVel = 1.0 - std::pow(1.0 - w, 1.85);
         const Vec nextDir = unit(traj[std::size_t(i)].dir + (targetDir - traj[std::size_t(i)].dir) * scaleDir, {0, 0, 1});
         const Vec desVelAtI = nextDir * targetVelMag;
         const Vec prevStep = traj[std::size_t(i)].pos - traj[std::size_t(i - 1)].pos;
-        const Vec desStep = desVelAtI * kStepDt;
+        const Vec desStep = desVelAtI * kFuturePointDt;
         blendPos[std::size_t(i)] = blendPos[std::size_t(i - 1)] + (prevStep + (desStep - prevStep) * scalePos);
         traj[std::size_t(i)].dir = nextDir;
         traj[std::size_t(i)].vel = traj[std::size_t(i)].vel + (desVelAtI - traj[std::size_t(i)].vel) * scaleVel;
@@ -814,7 +849,7 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
         cursor += kJointDimIn;
     }
 
-    outCtx = StepContext{curRoot.pos, curRoot.fwd, curRoot.right, effectiveTurn, stationaryIdle, desiredStyles, binding};
+    outCtx = StepContext{curRoot.pos, curRoot.fwd, curRoot.right, effectiveTurn, stationaryIdle, gallopBias, desiredStyles, binding};
     return true;
 }
 
@@ -846,7 +881,8 @@ void MannAgentState::finishStep(const float* yOut, const StepContext& ctx) {
     traj[kRootIndex].pos = curRoot.fromLocalPos(localTrans);
     traj[kRootIndex].dir = unit(rotateYUnity(traj[kRootIndex].dir, rmAngleDeg), {0, 0, 1});
     traj[kRootIndex].vel = curRoot.fromLocalDir(localTrans) * double(kFramerate);
-    traj[kRootIndex].speed = length(traj[kRootIndex].vel);
+    // Keep traj[kRootIndex].speed driven by the commanded speed (neuron 84 in Gating Network)
+    // instead of clobbering it back down to Trot speed every frame!
     const RootFrame2D nextRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
 
     const Vec worldStep = curRoot.fromLocalDir(localTrans);
@@ -983,7 +1019,7 @@ void MannAgentState::step(const MannNetwork& network, double dt, double desiredS
     StepContext ctx{};
     if (!beginStep(network, dt, desiredSpeed, turnCmd, desiredStyles, binding, xIn, ctx)) return;
     float yOut[MannNetwork::kYDim]{};
-    network.predict(xIn, yOut, lastGating.data());
+    network.predict(xIn, yOut, lastGating.data(), ctx.gallopLogitBias);
     finishStep(yOut, ctx);
 }
 
@@ -1001,6 +1037,21 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
         return;
     }
 
+    // Lifelike procedural Idle micro-animation (breathing ribcage, dwell-and-glance head scanning,
+    // fluid 4-segment tail sway, independent alert ear flicks, and subtle jaw breathing).
+    // Smoothly weighted by idleBlend -> fades cleanly to 0 during Walk/Trot/Gallop locomotion.
+    const double idleW = std::clamp(idleBlend, 0.0, 1.0);
+    const double tIdle = idleClock;
+    const double phi = idleSeed;
+    const double breath = std::sin(tIdle * 2.10 + phi) + 0.28 * std::sin(tIdle * 4.20 + phi * 1.7);
+    const double swayWave = std::sin(tIdle * 0.52 + phi * 1.3);
+    const double rawScan = 0.62 * std::sin(tIdle * 0.92 + phi) + 0.38 * std::sin(tIdle * 1.85 + phi * 2.1);
+    const double headScanYaw = std::tanh(rawScan * 1.45) * 0.24;
+    const double headScanPitch = 0.085 * std::sin(tIdle * 0.80 + phi * 0.8) + 0.050 * std::sin(tIdle * 1.70 + phi * 1.4);
+    const double headScanRoll = 0.075 * std::sin(tIdle * 0.68 + phi * 1.9);
+    const double scanW = idleW * (1.0 - 0.80 * std::clamp(lookAtWeight, 0.0, 1.0));
+    const double tailEnv = 0.65 + 0.35 * std::sin(tIdle * 0.37 + phi * 0.6);
+
     // bonePos/Fwd/Up were unpacked in the pre-step root frame (now stored at kRootIndex - 1).
     // Use rigid hierarchical FK for all child joint positions so wolf_mann.glb's exact bone lengths
     // are strictly preserved (zero joint dislocation, leg bowing, or limb stretching across retargeted proportions).
@@ -1017,6 +1068,44 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             Mat4 rCur = basisFromFwdUpVoxel(unityToVoxel(fU), unityToVoxel(uU));
             Mat4 rDelta = rCur * binding.meanRotInv[mi];
 
+            if (idleW > 1e-3) {
+                double dPitch = 0.0, dRoll = 0.0, dYaw = 0.0;
+                if (mannIdx == 0) { // Becken: subtle standing weight shift
+                    dRoll = 0.018 * swayWave * idleW;
+                } else if (mannIdx == 1) { // Bauch: lower spine breathing
+                    dPitch = 0.022 * breath * idleW;
+                } else if (mannIdx == 2) { // Bauch.001: mid spine breathing + sway
+                    dPitch = 0.030 * breath * idleW;
+                    dYaw = 0.025 * swayWave * idleW;
+                } else if (mannIdx == 3) { // Brust: ribcage expansion
+                    dPitch = 0.036 * breath * idleW;
+                    dYaw = 0.032 * swayWave * idleW;
+                } else if (mannIdx == 4) { // Hals: neck curiosity scan (world-space angle, cumulative with spine)
+                    dPitch = (-0.016 * breath * idleW) + headScanPitch * 0.55 * scanW;
+                    dRoll = headScanRoll * 0.45 * scanW;
+                    dYaw = (0.032 * swayWave * idleW) + headScanYaw * 0.55 * scanW;
+                } else if (mannIdx == 5) { // Kopf: head dwell-and-glance curiosity (full cumulative world angle)
+                    dPitch = headScanPitch * 1.15 * scanW;
+                    dRoll = headScanRoll * 1.10 * scanW;
+                    dYaw = (0.032 * swayWave * idleW) + headScanYaw * 1.25 * scanW;
+                } else if (mannIdx >= 24 && mannIdx <= 26) { // Schwanz..Schwanz.002: cumulative fluid S-wave tail sway
+                    const int seg = mannIdx - 24;
+                    const double w0 = std::sin(tIdle * 2.25 + phi * 1.4);
+                    const double w1 = std::sin(tIdle * 2.25 + phi * 1.4 - 0.65);
+                    const double w2 = std::sin(tIdle * 2.25 + phi * 1.4 - 1.30);
+                    const double cumYaw = (seg == 0) ? (0.16 * w0)
+                                        : (seg == 1) ? (0.16 * w0 + 0.18 * w1)
+                                                     : (0.16 * w0 + 0.18 * w1 + 0.20 * w2);
+                    const double cumPitch = (0.045 + 0.030 * double(seg)) * std::cos(tIdle * 1.65 + phi * 1.4 - double(seg) * 0.55);
+                    dYaw = cumYaw * tailEnv * idleW;
+                    dPitch = cumPitch * idleW;
+                }
+                if (std::abs(dPitch) + std::abs(dRoll) + std::abs(dYaw) > 1e-6) {
+                    const Mat4 idleRot = Mat4::fromTransform({{}, Quat::fromEuler(dPitch, dRoll, dYaw), {1, 1, 1}});
+                    rDelta = idleRot * rDelta;
+                }
+            }
+
             // Optional smooth additive LookAt on Neck (4) and Head (5), clamped to anatomical canine range
             if (lookAtWeight > 1e-4 && (mannIdx == 4 || mannIdx == 5)) {
                 const double clampedYaw = std::clamp(lookAtYaw, -0.68, 0.68);
@@ -1028,9 +1117,13 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
 
             // Root bone (Becken) takes MANN's pelvic translation delta; all child bones attach
             // rigidly to their parent joint's FK endpoint so bone lengths never stretch or dislocate.
-            const Vec pV = (joint.parent >= 0)
+            Vec pV = (joint.parent >= 0)
                 ? outPalette.modelMatrices[std::size_t(joint.parent)].transformPoint(joint.bindLocal.translation)
                 : (binding.bindPosVoxel[mi] + (unityToVoxel(pU) - binding.meanPosVoxel[mi]));
+            if (mannIdx == 0 && idleW > 1e-3) {
+                pV.z += 0.0045 * breath * idleW;
+                pV.x += 0.0055 * swayWave * idleW;
+            }
 
             // Front & hind paws (Vorderpfote_R/L, Vorderpfote_R/L_end, Pfote2_R/L):
             // In wolf_mann.glb these bones are horizontal paw pads (+Y forward), whereas in MANN mocap
@@ -1056,8 +1149,29 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             model.m[2][3] = pV.z;
             outPalette.modelMatrices[i] = model;
         } else {
-            // Secondary child bones (Kopf.002, Bauch.003, ears, jaw, eyes, claws, tail tip) follow parent rigidly.
-            const Mat4 local = Mat4::fromTransform(joint.bindLocal);
+            // Secondary child bones (ears, jaw, tail tip, eyes, claws) follow parent with subtle Idle life.
+            Transform localT = joint.bindLocal;
+            if (idleW > 1e-3) {
+                const int idx = int(i);
+                if (idx == binding.earLSkel || idx == binding.earRSkel) {
+                    const bool isLeft = (idx == binding.earLSkel);
+                    const double flickFreq = isLeft ? 1.37 : 1.79;
+                    const double flickRaw = std::max(0.0, std::sin(tIdle * flickFreq + phi * (isLeft ? 1.1 : 2.3)));
+                    const double flick = std::pow(flickRaw, 8.0) * 0.24 * idleW;
+                    const double listen = std::sin(tIdle * (isLeft ? 0.83 : 0.91) + phi) * 0.07 * idleW;
+                    const double sign = isLeft ? 1.0 : -1.0;
+                    localT.rotation = localT.rotation * Quat::fromEuler(-flick * 0.65, sign * (flick + listen), sign * listen * 0.5);
+                } else if (idx == binding.jawSkel) {
+                    const double pant = (0.025 + 0.028 * (0.5 + 0.5 * std::sin(tIdle * 2.10 + phi - 0.55))) * idleW;
+                    localT.rotation = localT.rotation * Quat::fromEuler(pant, 0.0, 0.0);
+                } else if (idx == binding.tailTipSkel) {
+                    const double tipPhase = tIdle * 2.25 + phi * 1.4 - 1.86;
+                    const double tipYaw = std::sin(tipPhase) * 0.20 * tailEnv * idleW;
+                    const double tipPitch = std::cos(tipPhase * 0.72) * 0.07 * idleW;
+                    localT.rotation = localT.rotation * Quat::fromEuler(tipPitch, 0.0, tipYaw);
+                }
+            }
+            const Mat4 local = Mat4::fromTransform(localT);
             outPalette.modelMatrices[i] = joint.parent >= 0
                 ? (outPalette.modelMatrices[std::size_t(joint.parent)] * local)
                 : local;

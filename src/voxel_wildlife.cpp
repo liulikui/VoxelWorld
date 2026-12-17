@@ -1378,7 +1378,11 @@ void WildlifeManager::spawnPacksNear(const std::vector<Vec>& invokers) {
             // dimensions (~0.75-0.88 m shoulder height, ~1.05-1.25 m ear height, ~1.85-2.15 m nose-to-tail).
             const double baseScale = asset_.usingMann ? 1.95 : 1.0;
             agent.scale = baseScale * (agent.isAlpha ? (1.05 + randUnit(tileRng) * 0.07) : (0.92 + randUnit(tileRng) * 0.12));
-            if (asset_.usingMann) agent.mann.initialize(asset_.mann, &asset_.mannBinding);
+            if (asset_.usingMann) {
+                agent.mann.initialize(asset_.mann, &asset_.mannBinding);
+                agent.mann.idleClock = randUnit(tileRng) * 120.0;
+                agent.mann.idleSeed = randUnit(tileRng) * kTau;
+            }
             agent.stateTimer = 2.0 + randUnit(tileRng) * 6.0;
             agent.howlCooldown = 12.0 + randUnit(tileRng) * 25.0;
             agent.behavior = agent.isAlpha ? WolfBehavior::Patrol : WolfBehavior::FollowAlpha;
@@ -1669,22 +1673,34 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         w.forward = newFwd;
         const Vec right = unit(cross(newFwd, up));
 
-        const double turnSlowdown = (w.behavior == WolfBehavior::Alert) ? 1.0
-            : (controlled ? std::clamp(1.0 - std::abs(signedTurn) * 0.20, 0.48, 1.0)
-                          : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0));
+        const double turnSlowdown = (w.behavior == WolfBehavior::Alert || controlled) ? 1.0
+            : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0);
         const double targetSpeed = desiredSpeed * turnSlowdown;
-        const double accel = (targetSpeed > w.speed) ? (controlled ? 6.8 : 5.2) : (controlled ? 9.0 : 7.5);
+        const double accel = (targetSpeed > w.speed) ? (controlled ? 8.5 : 5.2) : (controlled ? 9.5 : 7.5);
         w.prevSpeed = w.speed;
         w.speed += (targetSpeed - w.speed) * (1.0 - std::exp(-accel * dt));
         if (w.speed < 0.02 && targetSpeed < 0.02) w.speed = 0.0;
         const double forwardAccel = (dt > 1e-5) ? std::clamp((w.speed - w.prevSpeed) / dt, -8.0, 8.0) : 0.0;
 
-        // Store MANN high-level steering commands:
-        // - Keep native speed within MANN's trained gallop manifold (<= 2.5 m/s native = ~4.88 m/s world)
-        //   using smoothed w.speed so transitions ramp cleanly without OOD pose distortion.
+        // Natural cadence multiplier: MANN now enters its true in-phase bounding gallop natively
+        // around desiredSpeed >= 2.5 (~6.7 m/s world at 1.0x), so only a subtle 1.12x athletic boost is needed.
+        const double targetCadence = controlled
+            ? ((playerControl_.sprint && desiredSpeed > 4.0) ? 1.12 : 1.0)
+            : 1.0;
+        w.sprintCadence += (targetCadence - w.sprintCadence) * (1.0 - std::exp(-7.0 * dt));
+
+        // Store MANN high-level steering commands across all 4 native quadruped gaits:
+        //   0.0 = Idle | ~0.85 = Walk/Pace | ~1.75 = Diagonal Trot | 2.6..3.25 = True Bounding Gallop!
         // - Note: MANN style[4] ("Stand") is hind-leg rearing/begging, NOT four-legged alert! Use Idle (style[0]).
         // - When Alert and facing away from threat, step gently in Move mode so feet actually pivot around.
-        double mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 2.5);
+        double mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 3.25);
+        if (controlled && playerControl_.sprint && desiredSpeed > 4.0) {
+            mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 3.25);
+        } else if (controlled && !playerControl_.sprint) {
+            // Keep non-sprint player movement cleanly in Walk/Trot (<= 1.85 native) so Shift unmistakably
+            // triggers the transition from Diagonal Trot into True Bounding Gallop!
+            mannSpeed = std::min(mannSpeed, 1.85);
+        }
         const double mannTurn = std::clamp(signedTurn / (controlled ? 0.85 : 1.1), -1.0, 1.0);
         if (w.behavior == WolfBehavior::Alert && std::abs(signedTurn) > 0.55) {
             mannSpeed = std::max(mannSpeed, 0.55);
@@ -1936,7 +1952,8 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
             const std::size_t slot = batchWolfIdx_.size();
             batchXIn_.resize((slot + 1) * std::size_t(MannNetwork::kXDim));
             MannAgentState::StepContext ctx{};
-            if (w.mann.beginStep(asset_.mann, clampedDt, w.desiredSpeed, w.desiredTurnCmd,
+            const double scaledDt = clampedDt * std::clamp(w.sprintCadence, 1.0, 2.3);
+            if (w.mann.beginStep(asset_.mann, scaledDt, w.desiredSpeed, w.desiredTurnCmd,
                                  w.desiredStyles, &asset_.mannBinding,
                                  batchXIn_.data() + slot * std::size_t(MannNetwork::kXDim), ctx)) {
                 batchWolfIdx_.push_back(i);
@@ -1949,50 +1966,72 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
             if (batchCount > 0) {
                 batchYOut_.resize(batchCount * std::size_t(MannNetwork::kYDim));
                 batchGating_.resize(batchCount * std::size_t(MannNetwork::kNumExperts));
-                asset_.mann.predictBatch(batchCount, batchXIn_.data(), batchYOut_.data(), batchGating_.data());
+                std::vector<float> batchGallopBias(batchCount);
+                for (std::size_t b = 0; b < batchCount; ++b) batchGallopBias[b] = batchCtx_[b].gallopLogitBias;
+                asset_.mann.predictBatch(batchCount, batchXIn_.data(), batchYOut_.data(), batchGating_.data(),
+                                         batchGallopBias.data());
 
                 tbb::parallel_for(tbb::blocked_range<std::size_t>(0, batchCount, 1), [&](const auto& range) {
+                    constexpr double kStepDt = 1.0 / double(MannAgentState::kFramerate);
                     for (std::size_t b = range.begin(); b != range.end(); ++b) {
                         const std::size_t i = batchWolfIdx_[b];
                         auto& w = wolves_[i];
                         auto& inst = instances_[i];
+                        const bool controlled = playerControl_.active && w.id == playerControl_.wolfId;
+                        const Vec frameStartPos = w.position;
+
+                        auto applyCurrentMannStep = [&]() {
+                            w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
+                                                        w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
+                            w.mann.lockRootDeltaToContacts(asset_.mannBinding, inst.palette);
+
+                            // Apply contact-locked MANN root motion onto the planet surface (1 single elevation eval!)
+                            const Vec up = unit(w.position);
+                            const double prevElev = length(w.position) - planetRadius;
+                            Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
+                            Vec right = unit(cross(fwd, up));
+                            const double dyaw = w.mann.lastYawDeltaRad;
+                            if (std::abs(dyaw) > 1e-6) {
+                                fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
+                                right = unit(cross(fwd, up));
+                            }
+                            const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
+                            const double stepLen = length(disp);
+                            if (stepLen > 1e-6) {
+                                const Vec nextDir = unit(w.position + disp);
+                                const double nextElev = planet_.elevation(nextDir);
+                                const double slopeTan = std::abs(nextElev - prevElev) / std::max(stepLen, 0.02);
+                                if (slopeTan < (controlled ? 1.15 : 0.85) && (controlled || isGrasslandBiomeAt(nextDir, nextElev))) {
+                                    w.position = nextDir * (planetRadius + nextElev);
+                                } else if (!controlled) {
+                                    // Steer away from steep cliffs or biome edges instead of treading in place.
+                                    w.waypoint = w.homePos;
+                                    w.speed *= 0.25;
+                                }
+                            }
+                            w.up = unit(w.position);
+                            w.forward = unit(fwd - w.up * dot(fwd, w.up), fwd);
+                        };
+
                         std::copy_n(batchGating_.data() + b * std::size_t(MannNetwork::kNumExperts),
                                     std::size_t(MannNetwork::kNumExperts), w.mann.lastGating.data());
                         w.mann.finishStep(batchYOut_.data() + b * std::size_t(MannNetwork::kYDim), batchCtx_[b]);
+                        applyCurrentMannStep();
 
-                        w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
-                                                    w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
-                        w.mann.lockRootDeltaToContacts(asset_.mannBinding, inst.palette);
-
-                        // Apply contact-locked MANN root motion onto the planet surface (1 single elevation eval!)
-                        const Vec up = unit(w.position);
-                        const double prevElev = length(w.position) - planetRadius;
-                        Vec fwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
-                        Vec right = unit(cross(fwd, up));
-                        const double dyaw = w.mann.lastYawDeltaRad;
-                        if (std::abs(dyaw) > 1e-6) {
-                            fwd = unit(fwd * std::cos(dyaw) + right * std::sin(dyaw));
-                            right = unit(cross(fwd, up));
-                        }
-                        const bool controlled = playerControl_.active && w.id == playerControl_.wolfId;
-                        const Vec disp = (right * w.mann.lastRootDeltaLocal.x + fwd * w.mann.lastRootDeltaLocal.y) * w.scale;
-                        const double stepLen = length(disp);
-                        if (stepLen > 1e-6) {
-                            const Vec nextDir = unit(w.position + disp);
-                            const double nextElev = planet_.elevation(nextDir);
-                            const double slopeTan = std::abs(nextElev - prevElev) / std::max(stepLen, 0.02);
-                            if (slopeTan < (controlled ? 1.15 : 0.85) && (controlled || isGrasslandBiomeAt(nextDir, nextElev))) {
-                                w.position = nextDir * (planetRadius + nextElev);
-                            } else if (!controlled) {
-                                // Steer away from steep cliffs or biome edges instead of treading in place.
-                                w.waypoint = w.homePos;
-                                w.speed *= 0.25;
+                        // Drain up to 2 extra MANN substeps when sprinting (cadence > 1.0x) so both leg
+                        // pumping cadence and contact-locked ground velocity scale together with zero foot slip.
+                        if (clampedDt > 0.0) {
+                            for (int extra = 0; extra < 2 && w.mann.timeAccum + 0.0005 >= kStepDt; ++extra) {
+                                w.mann.step(asset_.mann, 0.0, w.desiredSpeed, w.desiredTurnCmd,
+                                            w.desiredStyles, &asset_.mannBinding);
+                                applyCurrentMannStep();
                             }
+                            const Vec moved = w.position - frameStartPos;
+                            const double instSpd = length(moved - w.up * dot(moved, w.up)) / std::max(clampedDt, 1e-4);
+                            w.actualWorldSpeed += (instSpd - w.actualWorldSpeed) * (1.0 - std::exp(-10.0 * clampedDt));
                         }
-                        w.up = unit(w.position);
-                        w.forward = unit(fwd - w.up * dot(fwd, w.up), fwd);
-                        const Vec finalRight = unit(cross(w.forward, w.up));
 
+                        const Vec finalRight = unit(cross(w.forward, w.up));
                         inst.worldOrigin = w.position;
                         inst.worldRight = finalRight;
                         inst.worldForward = w.forward;
@@ -2002,10 +2041,14 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
                 });
             }
             // Ensure any awake wolf that didn't step this tick still has a valid palette (e.g. dt==0 or >60Hz)
+            // and receives silky-smooth native-refresh Idle breathing/head-scanning/tail-sway updates.
             for (std::size_t i = 0; i < wolves_.size(); ++i) {
                 auto& w = wolves_[i];
                 auto& inst = instances_[i];
-                if (!w.dormant && inst.palette.skinMatrices.size() != jCount) {
+                if (w.dormant) continue;
+                const bool needInit = inst.palette.skinMatrices.size() != jCount;
+                const bool needIdleRefresh = clampedDt > 0.0 && w.mann.idleBlend > 0.01;
+                if (needInit || needIdleRefresh) {
                     w.mann.buildSkinningPalette(asset_.skeleton, asset_.mannBinding,
                                                 w.lookAtYaw, w.lookAtPitch, w.lookAtWeight, inst.palette);
                 }
@@ -2103,7 +2146,9 @@ std::vector<WolfInfo> WildlifeManager::wolfInfos() const {
             w.forward,
             w.up,
             w.speed,
+            asset_.usingMann ? w.actualWorldSpeed : w.speed,
             w.scale,
+            w.desiredSpeed >= 2.45,
             w.behavior
         });
     }
@@ -2124,7 +2169,9 @@ std::optional<WolfInfo> WildlifeManager::findWolf(std::uint64_t id) const {
                 w.forward,
                 w.up,
                 w.speed,
+                asset_.usingMann ? w.actualWorldSpeed : w.speed,
                 w.scale,
+                w.desiredSpeed >= 2.45,
                 w.behavior
             };
         }

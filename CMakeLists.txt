@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(VoxelWorld VERSION 0.4.0 LANGUAGES CXX)
+project(VoxelWorld VERSION 0.5.0 LANGUAGES CXX)
 
 set(VOXEL_GIT_SHA "dev")
 find_package(Git QUIET)

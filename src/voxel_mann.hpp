@@ -29,12 +29,13 @@ public:
     bool loaded() const { return loaded_; }
 
     // Thread-safe const forward pass (zero heap allocation; safe inside tbb::parallel_for).
-    void predict(const float* xIn, float* yOut, float* outGatingWeights = nullptr) const;
+    void predict(const float* xIn, float* yOut, float* outGatingWeights = nullptr,
+                 float gallopLogitBias = 0.0f) const;
 
     // Cache-optimal batched forward pass across `count` agents simultaneously: streams each
     // expert weight matrix from RAM once and dots each L1-hot row against all active agents via AVX2+FMA.
     void predictBatch(std::size_t count, const float* xInBatch, float* yOutBatch,
-                      float* outGatingBatch = nullptr) const;
+                      float* outGatingBatch = nullptr, const float* gallopLogitBiases = nullptr) const;
 
     const std::vector<float>& xMean() const { return xMean_; }
     const std::vector<float>& yMean() const { return yMean_; }
@@ -62,6 +63,11 @@ struct MannSkeletonBinding {
     std::array<Mat4, MannNetwork::kNumJoints> meanRotInv;
     std::array<Vec, MannNetwork::kNumJoints> meanPosVoxel;
     std::array<Vec, MannNetwork::kNumJoints> bindPosVoxel;
+    // Secondary anatomical joint indices (for lifelike Idle ear flicks, breathing jaw, and tail tip wave)
+    int earLSkel{-1};
+    int earRSkel{-1};
+    int jawSkel{-1};
+    int tailTipSkel{-1};
     // Converged neutral four-legged standing Idle pose (Unity root-local frame) for glitch-free
     // spawn initialization and gentle OOD/collapse recovery.
     std::array<Vec, MannNetwork::kNumJoints> idleBonePosUnity;
@@ -107,6 +113,9 @@ struct MannAgentState {
     std::array<float, MannNetwork::kNumExperts> lastGating{};
     std::array<Vec, 4> prevPawLocal{};
     bool hasPrevPaws{false};
+    double idleClock{};
+    double idleSeed{};
+    double idleBlend{1.0};
 
     void initialize(const MannNetwork& network, const MannSkeletonBinding* binding = nullptr);
 
@@ -117,6 +126,7 @@ struct MannAgentState {
         Vec curRootRight{1, 0, 0};
         double effectiveTurn{};
         bool stationaryIdle{};
+        float gallopLogitBias{};
         std::array<double, MannNetwork::kNumStyles> desiredStyles{};
         const MannSkeletonBinding* binding{};
     };

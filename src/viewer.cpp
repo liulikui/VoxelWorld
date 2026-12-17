@@ -1020,13 +1020,14 @@ private:
         wolfCamBearing_ = std::atan2(dot(behind, basis[1]), dot(behind, basis[0]));
         wolfCamElevation_ = 0.24;
         wolfCamDistance_ = std::clamp(wolfCamDistance_, 2.2, 16.0);
-        wildlife_->setPlayerControl({wolf->id, true, {}, 0.0, false});
+        wildlife_->setPlayerControl({wolf->id, true, {}, 0.0, false, false});
         modelStatus_ = L"Controlling Wolf #" + std::to_wstring(wolf->id) +
             (wolf->isAlpha ? L" (Alpha)" : L"") +
             L" | WASD: move | Shift: gallop | Alt: walk | E: howl | G/Esc: detach";
         syncCameraTarget();
         repaintButtons();
         updateFooter();
+        SetFocus(viewport_);
         return true;
     }
 
@@ -1230,14 +1231,14 @@ private:
                 return;
             }
             if (GetForegroundWindow() != window_ || GetFocus() != viewport_) {
-                wildlife_->setPlayerControl({selectedWolf_, true, {}, 0.0, false});
+                wildlife_->setPlayerControl({selectedWolf_, true, {}, 0.0, false, false});
                 return;
             }
             auto down = [](int keyCode) { return (GetAsyncKeyState(keyCode) & 0x8000) != 0; };
             const double ahead = double(down('W')) - double(down('S'));
             const double sideways = double(down('D')) - double(down('A'));
-            const bool sprint = down(VK_SHIFT);
-            const bool walk = down(VK_MENU);
+            const bool sprint = down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT);
+            const bool walk = down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU);
             const bool wantHowl = down('E');
             const Vec up = unit(wolf->position);
             const Camera view = camera();
@@ -1247,9 +1248,9 @@ private:
             double speed = 0.0;
             if (length(moveDir) > 1e-4) {
                 moveDir = unit(moveDir);
-                speed = sprint ? 5.6 : (walk ? 1.65 : 3.75);
+                speed = sprint ? 7.2 : (walk ? 1.65 : 3.4);
             }
-            wildlife_->setPlayerControl({selectedWolf_, true, moveDir, speed, wantHowl && speed < 0.05});
+            wildlife_->setPlayerControl({selectedWolf_, true, moveDir, speed, wantHowl && speed < 0.05, sprint && speed > 0.05});
             return;
         }
         if ((!freeView_ && !controlling_) || GetForegroundWindow() != window_ || GetFocus() != viewport_) return;
@@ -5312,7 +5313,13 @@ private:
         overview << L" | " << terrainLabels[std::size_t(opts_.terrain)]
                  << (paused_ ? L" | Paused" : L" | Running") << (renderer_->isWarp() ? L" | WARP" : L"") << L"\r\n"
                  << L"Invoker " << selected_ + 1 << L"/" << opts_.invoker.count;
-        if (controllingWolf_) overview << L" | Controlling Wolf #" << selectedWolf_;
+        if (controllingWolf_) {
+            overview << L" | Controlling Wolf #" << selectedWolf_;
+            if (wildlife_) if (const auto w = wildlife_->findWolf(selectedWolf_)) {
+                overview << L" (" << (w->sprinting ? L"Gallop " : (w->actualSpeed > 0.3 ? L"Trot " : L"Idle "))
+                         << std::fixed << std::setprecision(1) << w->actualSpeed << L" m/s)";
+            }
+        }
         else if (freeView_) overview << (opts_.render.freeCameraSurfaceMode ? L" | Free camera (planet surface) " : L" | Free camera ")
                                 << std::fixed << std::setprecision(0) << flightSpeed_ << L" m/s";
         else if (controlling_) overview << (manualControl_ ? L" (manual)" : L" (following cruise)");

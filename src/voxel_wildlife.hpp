@@ -62,7 +62,9 @@ struct WolfInfo {
     Vec forward{0, 1, 0};
     Vec up{0, 0, 1};
     double speed{};
+    double actualSpeed{};
     double scale{1.0};
+    bool sprinting{};
     WolfBehavior behavior{WolfBehavior::Idle};
 };
 
@@ -72,6 +74,7 @@ struct WolfPlayerControl {
     Vec desiredWorldDir{};
     double desiredSpeed{};
     bool wantHowl{};
+    bool sprint{};
 };
 
 class WildlifeManager {
@@ -166,6 +169,8 @@ private:
         MannAgentState mann{};
         double desiredSpeed{};
         double desiredTurnCmd{};
+        double sprintCadence{1.0};
+        double actualWorldSpeed{};
         std::array<double, MannNetwork::kNumStyles> desiredStyles{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         std::array<FootState, 4> feet{};
         WolfBehavior behavior{WolfBehavior::Idle};
