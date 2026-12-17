@@ -75,6 +75,7 @@ struct RenderSettings {
     ToneMapping toneMapping{ToneMapping::Aces};
     bool ecologyWind{true}, ecologyDistanceShadows{true}, ecologyContactShadows{true}, ecologyValleyFog{true};
     bool grassInteractionEnabled{true};
+    bool ecologyDeformationCache{true};
     double grassInteractionRadiusM{45.0}, grassInteractionStrength{1.0};
 };
 

@@ -128,8 +128,8 @@ struct EcologyJoint {
     uint parent; float phase, flutter; uint level;
 };
 struct VisiblePlant {
-    float3 wind; uint index;
-    float3 previousWind; uint pad;
+    float2 wind; uint pose; uint index;
+    float2 previousWind; uint pivotFirst; uint pad;
     float4 sub; // xy = local tangent offset (m), z = yaw offset (rad), w = scale multiplier (0 => 1)
 };
 
@@ -224,13 +224,13 @@ float2 grassFieldPick(float4 value, bool usePrev) {
     return usePrev ? value.zw : value.xy;
 }
 
-float2 grassInteractionPushField(float3 bladeRel, float3 right, float3 forward, bool usePrev) {
+float3 grassFieldForward() {
     const float3 fieldUp = normalize(planetEyeHi.xyz + planetEyeLo.xyz);
-    float3 fieldForward = cross(fieldUp, cameraRight.xyz);
-    const float fieldForwardLength = length(fieldForward);
-    if (fieldForwardLength < 1e-5) return 0;
-    fieldForward /= fieldForwardLength;
+    const float3 axis=cross(fieldUp,cameraRight.xyz);
+    return axis/max(length(axis),1e-5);
+}
 
+float4 grassFieldSample(float3 bladeRel, float3 fieldForward) {
     const float2 p = float2(dot(bladeRel, cameraRight.xyz), dot(bladeRel, fieldForward));
     const float extent = grassField.y;
     const float cellSize = grassField.z;
@@ -246,10 +246,13 @@ float2 grassInteractionPushField(float3 bladeRel, float3 right, float3 forward, 
     const float4 n10 = grassFieldNodes[grassFieldIndex(i1.x, i0.y)];
     const float4 n01 = grassFieldNodes[grassFieldIndex(i0.x, i1.y)];
     const float4 n11 = grassFieldNodes[grassFieldIndex(i1.x, i1.y)];
-    const float2 lowerX = lerp(grassFieldPick(n00, usePrev), grassFieldPick(n10, usePrev), f.x);
-    const float2 upperX = lerp(grassFieldPick(n01, usePrev), grassFieldPick(n11, usePrev), f.x);
-    const float2 cameraPush = lerp(lowerX, upperX, f.y);
+    return lerp(lerp(n00,n10,f.x),lerp(n01,n11,f.x),f.y);
+}
 
+float2 grassInteractionPushField(float3 bladeRel, float3 right, float3 forward, bool usePrev) {
+    const float3 fieldForward=grassFieldForward();
+    if (dot(fieldForward,fieldForward)<.5) return 0;
+    const float2 cameraPush=grassFieldPick(grassFieldSample(bladeRel,fieldForward),usePrev);
     const float3 worldPush = cameraRight.xyz * cameraPush.x + fieldForward * cameraPush.y;
     return float2(dot(worldPush, right), dot(worldPush, forward));
 }

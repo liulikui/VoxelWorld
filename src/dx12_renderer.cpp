@@ -22,6 +22,7 @@
 #include <wrl/client.h>
 
 #include <cstring>
+#include <cstddef>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -82,8 +83,9 @@ struct FrameConstants {
     float tsrDisplay[4]{}, tsrParams[4]{};
     float grassInteract[4]{};
     float grassField[4]{};
+    float grassFieldBounds[4]{};
 };
-static_assert(sizeof(FrameConstants) == 360 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 364 * sizeof(float));
 
 struct GpuGrassInteractor {
     float posRadius[4]{};
@@ -93,6 +95,7 @@ struct GpuGrassInteractor {
 static_assert(sizeof(GpuGrassInteractor) == 48);
 constexpr std::size_t maxGrassInteractors = 32;
 constexpr UINT grassFieldCells = 96;
+constexpr UINT grassFieldTiles = 32;
 constexpr UINT grassFieldSrv = 47;
 
 struct EcologyDrawCommand {
@@ -104,6 +107,15 @@ constexpr UINT ecologyMeshTiers = ecologyTiers + 1;
 constexpr UINT ecologyCommandCount = (2 * ecologyMeshTiers + 4) * plantKinds;
 constexpr UINT ecologyArgsBytes = ecologyCommandCount * (sizeof(EcologyDrawCommand) + sizeof(UINT));
 constexpr UINT ecologyVisibleStride = 12 * sizeof(float);
+constexpr UINT ecologyPoseWorkBytes = 8192u * 32u + 12u * 1024u * 1024u;
+constexpr UINT ecologyArgsReadBytes = ecologyArgsBytes + (3u + 1u) * sizeof(UINT);
+struct EcologyPoseRange {
+    UINT first{}, count{};
+    float rootRadius{};
+    UINT pad{};
+};
+static_assert(sizeof(EcologyPoseRange) == 16);
+constexpr UINT ecologyArgsPayloadBytes=ecologyArgsReadBytes+ecologyMeshTiers*plantKinds*sizeof(EcologyPoseRange);
 
 struct RelativeBounds {
     Vec center, extent;
@@ -808,7 +820,7 @@ struct Dx12Renderer::Impl {
         ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
         ranges[7]=ranges[5];
         ranges[7].BaseShaderRegister=ecologyPbrSrv;ranges[7].OffsetInDescriptorsFromTableStart=ecologyPbrSrv;
-        D3D12_ROOT_PARAMETER parameters[17]{};
+        D3D12_ROOT_PARAMETER parameters[19]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -830,6 +842,8 @@ struct Dx12Renderer::Impl {
         parameters[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[14].Descriptor.ShaderRegister = 45;
         parameters[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[15].Descriptor.ShaderRegister = 46;
         parameters[16].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[16].Descriptor.ShaderRegister = grassFieldSrv;
+        parameters[17].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; parameters[17].Descriptor.ShaderRegister = 4;
+        parameters[18].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[18].Descriptor.ShaderRegister = 48;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -1036,6 +1050,14 @@ struct Dx12Renderer::Impl {
         compute.pRootSignature = root.Get();
         compute.CS = cs.bytecode();
         require(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&ecologyCull)), "Create ecology culling pipeline");
+        const auto deform=compile("ecologyDeformCS","cs_5_0");
+        compute.CS=deform.bytecode();
+        require(device->CreateComputePipelineState(&compute,IID_PPV_ARGS(&ecologyDeform)),"Create ecology pose pipeline");
+        D3D12_INDIRECT_ARGUMENT_DESC dispatchArgument{};
+        dispatchArgument.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+        D3D12_COMMAND_SIGNATURE_DESC dispatchSignature{sizeof(D3D12_DISPATCH_ARGUMENTS),1,&dispatchArgument,0};
+        require(device->CreateCommandSignature(&dispatchSignature,nullptr,IID_PPV_ARGS(&ecologyDeformSignature)),
+                "Create ecology pose dispatch signature");
         const auto build = [&](D3D12_GRAPHICS_PIPELINE_STATE_DESC desc, const ShaderBlob& vs, const char* pixel,
                                ComPtr<ID3D12PipelineState>& pipeline) {
             const auto ps = compile(pixel, "ps_5_0");
@@ -1125,8 +1147,11 @@ struct Dx12Renderer::Impl {
             auto mesh=tier<ecologyTiers ? makeEcologyMesh(PlantKind(kind),tier) : makeEcologyImpostorMesh(PlantKind(kind));
             const auto offset=std::uint32_t(pivots.size()-1);
             if (offset+mesh.pivots.size()>65536) throw std::runtime_error("Ecology pivot buffer exceeds 16-bit indexing");
+            auto& poseRange=ecologyPoseRanges[tier*plantKinds+kind];
+            poseRange={offset+1,UINT(mesh.pivots.size()-1)};
             for (std::size_t i=1;i<mesh.pivots.size();++i) {
                 auto pivot=mesh.pivots[i];
+                poseRange.rootRadius=std::max(poseRange.rootRadius,std::hypot(pivot.center[0],pivot.center[1]));
                 if (pivot.parent) pivot.parent+=offset;
                 pivots.push_back(pivot);
             }
@@ -1178,7 +1203,7 @@ struct Dx12Renderer::Impl {
             ecologyUploadPending = false;
             ecologyReadStats = {};
             ecologyInput.Reset(); ecologyStaging.Reset(); ecologyVisible.Reset();
-            ecologyArgs.Reset(); ecologyTemplate.Reset();
+            ecologyArgs.Reset(); ecologyTemplate.Reset(); ecologyPoseWork.Reset();
             std::vector<EcologyGpuInstance>().swap(ecologyCasters);
             ecologyField = {};
             for (auto& buffer : ecologyFieldBuffers) buffer.Reset();
@@ -1197,8 +1222,14 @@ struct Dx12Renderer::Impl {
         struct EcologyArgsPayload {
             std::array<EcologyDrawCommand, ecologyCommandCount> commands{};
             std::array<UINT, ecologyCommandCount> capacities{};
+            D3D12_DISPATCH_ARGUMENTS deform{0,1,1};
+            UINT poseBytes{};
+            std::array<EcologyPoseRange, ecologyMeshTiers*plantKinds> poseRanges{};
         } payload{};
-        static_assert(sizeof(EcologyArgsPayload) == ecologyArgsBytes);
+        static_assert(offsetof(EcologyArgsPayload,deform)==ecologyArgsBytes);
+        static_assert(offsetof(EcologyArgsPayload,poseRanges)==ecologyArgsReadBytes);
+        static_assert(sizeof(EcologyArgsPayload)==ecologyArgsPayloadBytes);
+        payload.poseRanges=ecologyPoseRanges;
         const auto capFor = [](UINT count, UINT num, UINT den, UINT floorCap) -> UINT {
             if (!count) return 0;
             return std::min(count, std::max(floorCap, UINT((UINT64(count) * num + den - 1) / den)));
@@ -1268,6 +1299,8 @@ struct Dx12Renderer::Impl {
         writeEcologyUpload(ecologyTemplate, &payload, sizeof(payload));
         ecologyBuffer(ecologyArgs, sizeof(payload), D3D12_HEAP_TYPE_DEFAULT,
                       D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ecologyBuffer(ecologyPoseWork,ecologyPoseWorkBytes,D3D12_HEAP_TYPE_DEFAULT,
+                      D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ecologyUploadPending = true;
     }
 
@@ -1303,7 +1336,7 @@ struct Dx12Renderer::Impl {
             ecologyUploadPending = false;
         }
         if (drawPlants) {
-            copyList->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyArgsBytes);
+            copyList->CopyBufferRegion(ecologyArgs.Get(),0,ecologyTemplate.Get(),0,ecologyArgsPayloadBytes);
         }
 #if VOXEL_PROFILING
         if (copyTimestamps) {
@@ -1325,7 +1358,7 @@ struct Dx12Renderer::Impl {
         return true;
     }
 
-    bool submitComputeQueue(bool drawPlants, bool waitForCopy) {
+    bool submitComputeQueue(bool drawPlants, bool waitForCopy, bool cachePoses) {
         if (!drawPlants) return false;
 #if VOXEL_PROFILING
         if (waitForCopy) perfWait(perf::Compute,perf::Copy,copyFenceValue);
@@ -1341,6 +1374,14 @@ struct Dx12Renderer::Impl {
         computeList->SetComputeRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         computeList->SetComputeRootUnorderedAccessView(7, ecologyArgs->GetGPUVirtualAddress());
         computeList->SetComputeRootUnorderedAccessView(8, ecologyVisible->GetGPUVirtualAddress());
+        computeList->SetComputeRootUnorderedAccessView(17,ecologyPoseWork->GetGPUVirtualAddress());
+        computeList->SetComputeRootShaderResourceView(9,ecologyPivots->GetGPUVirtualAddress());
+        computeList->SetComputeRootShaderResourceView(16,grassFieldUpload.resource ?
+            grassFieldUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
+        if (cachePoses) {
+            transition(*computeList.Get(),ecologyArgs.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(*computeList.Get(),ecologyPoseWork.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
         computeList->SetPipelineState(ecologyCull.Get());
 #if VOXEL_PROFILING
         if (trace) {
@@ -1351,6 +1392,28 @@ struct Dx12Renderer::Impl {
         computeList->Dispatch((ecologyCount + 127) / 128, 1, 1);
 #if VOXEL_PROFILING
         if (trace && (trace->flags & 1)) computeList->EndEvent();
+#endif
+        if (cachePoses) {
+            // Publish the job list and indirect count before filling the poses.
+            // Direct consumes the resulting buffer after the Compute fence.
+            D3D12_RESOURCE_BARRIER poseBarrier{};
+            poseBarrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            poseBarrier.UAV.pResource=ecologyPoseWork.Get();
+            computeList->ResourceBarrier(1,&poseBarrier);
+            transition(*computeList.Get(),ecologyArgs.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            computeList->SetPipelineState(ecologyDeform.Get());
+#if VOXEL_PROFILING
+            constexpr char poseMarker[]="Ecology pose cache";
+            if (trace && (trace->flags & 1)) computeList->BeginEvent(1,poseMarker,sizeof(poseMarker));
+#endif
+            computeList->ExecuteIndirect(ecologyDeformSignature.Get(),1,ecologyArgs.Get(),ecologyArgsBytes,nullptr,0);
+#if VOXEL_PROFILING
+            if (trace && (trace->flags & 1)) computeList->EndEvent();
+#endif
+            transition(*computeList.Get(),ecologyArgs.Get(),D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COMMON);
+            transition(*computeList.Get(),ecologyPoseWork.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COMMON);
+        }
+#if VOXEL_PROFILING
         computeList->EndQuery(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         computeList->ResolveQueryData(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, computeTimestampReadback.Get(), 0);
 #endif
@@ -1398,6 +1461,7 @@ struct Dx12Renderer::Impl {
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(18,ecologyPoseWork->GetGPUVirtualAddress());
         list->IASetVertexBuffers(0, 1, &ecologyVertexView);
         list->IASetIndexBuffer(&ecologyIndexView);
         if (shadowPass) {
@@ -2002,6 +2066,7 @@ struct Dx12Renderer::Impl {
             frame.ecologySelection[0] = ecologyPixelTag | *camera.selectedEcologyIndex;
         if (camera.ecologyPreviewLod && *camera.ecologyPreviewLod < ecologyTiers)
             frame.ecologySelection[1]=1+*camera.ecologyPreviewLod;
+        frame.ecologySelection[2]=settings.ecologyDeformationCache;
         const bool drawPlants = camera.terrain == TerrainPreset::Ecology && ecologyCount != 0;
         if (camera.terrain == TerrainPreset::Ecology) {
             frame.ecology[0] = ecologyTime();
@@ -2265,7 +2330,7 @@ struct Dx12Renderer::Impl {
         }
 #endif
         const bool copyQueueUsed = submitCopyQueue(copiedTerrain, drawPlants, copiedSkinned);
-        const bool computeQueueUsed = submitComputeQueue(drawPlants, copyQueueUsed);
+        const bool computeQueueUsed=submitComputeQueue(drawPlants,copyQueueUsed,frame.ecologySelection[2]!=0);
         require(allocator->Reset(), "Reset command allocator");
         require(list->Reset(allocator.Get(), nullptr), "Reset command list");
         // Queries 6/7 bracket the full Direct queue frame; 8 separates setup from CSM.
@@ -2550,7 +2615,7 @@ struct Dx12Renderer::Impl {
         ComPtr<ID3D12Resource> ecologyReadback;
         if (!capture.empty()) screenshot = copyReadback(back[index].Get(), 0, D3D12_RESOURCE_STATE_RENDER_TARGET);
         if (!capture.empty() && drawPlants) {
-            constexpr auto bytes = ecologyCommandCount * sizeof(EcologyDrawCommand);
+            constexpr auto bytes=ecologyArgsReadBytes;
             ecologyBuffer(ecologyReadback, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             transition(*list.Get(), ecologyArgs.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->CopyBufferRegion(ecologyReadback.Get(), 0, ecologyArgs.Get(), 0, bytes);
@@ -2640,11 +2705,14 @@ struct Dx12Renderer::Impl {
             const D3D12_RANGE noWrites{0,0}; screenshot.resource->Unmap(0, &noWrites);
         }
         if (ecologyReadback) {
-            const D3D12_RANGE range{0, ecologyCommandCount * sizeof(EcologyDrawCommand)}, noWrites{0,0};
+            const D3D12_RANGE range{0,ecologyArgsReadBytes}, noWrites{0,0};
             void* data = nullptr;
             require(ecologyReadback->Map(0, &range, &data), "Read ecology draw counts");
             const auto* draws = static_cast<const EcologyDrawCommand*>(data);
             ecologyReadStats = {ecologyCount};
+            const auto* cacheCounters=reinterpret_cast<const UINT*>(static_cast<const std::byte*>(data)+ecologyArgsBytes);
+            ecologyReadStats.poseJobs=cacheCounters[0];
+            ecologyReadStats.poseBytes=cacheCounters[3];
             ecologyReadStats.distanceCasters = frame.ecologyField[0] > 0 ? ecologyField.proxies.size() : 0;
             for (unsigned i = 0; i < plantKinds; ++i) {
                 ecologyReadStats.nearInstances += draws[i].draw.InstanceCount +
@@ -2747,9 +2815,13 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyDrawOpaque, ecologyWireframe, ecologyWireframeOpaque, ecologyShadow, ecologyShadowOpaque;
+    ComPtr<ID3D12PipelineState> ecologyDeform;
     ComPtr<ID3D12PipelineState> renderDebugPipeline, surfaceOverdraw, ecologyOverdraw;
     ComPtr<ID3D12CommandSignature> ecologySignature;
+    ComPtr<ID3D12CommandSignature> ecologyDeformSignature;
     ComPtr<ID3D12Resource> ecologyInput, ecologyStaging, ecologyVisible, ecologyArgs, ecologyTemplate;
+    ComPtr<ID3D12Resource> ecologyPoseWork;
+    std::array<EcologyPoseRange,ecologyMeshTiers*plantKinds> ecologyPoseRanges{};
     ComPtr<ID3D12Resource> ecologyPickReadback;
     bool ecologyPickReady{};
     ComPtr<ID3D12Resource> ecologyAlbedo, ecologyPbr, ecologyPivots;
@@ -2952,10 +3024,23 @@ struct Dx12Renderer::Impl {
         const double fieldExtent = settings.grassInteractionRadiusM + 10.0;
         const double fieldCellSize = 2.0 * fieldExtent / grassFieldCells;
         grassFieldPixels.assign(grassFieldCells * grassFieldCells * 4, 0.0f);
+        std::array<UINT,grassFieldTiles> grassTiles{};
+        double minX=fieldExtent,minY=fieldExtent,maxX=-fieldExtent,maxY=-fieldExtent;
+        const auto tileAt=[&](double coordinate) {
+            return std::clamp(int(std::floor((coordinate+fieldExtent)*(grassFieldTiles/(2*fieldExtent)))),
+                              0,int(grassFieldTiles)-1);
+        };
         const auto splatGrassField = [&](const Vec& position, const Vec& velocity, float radius,
                                          float strength, bool previous) {
             const double ax = dot(position, fieldRight);
             const double ay = dot(position, fieldForward);
+            const double reach=radius+fieldCellSize+.001;
+            minX=std::min(minX,ax-reach);
+            minY=std::min(minY,ay-reach);
+            maxX=std::max(maxX,ax+reach);
+            maxY=std::max(maxY,ay+reach);
+            const UINT columns=(~0u<<tileAt(ax-reach)) & (~0u>>(31-tileAt(ax+reach)));
+            for (int row=tileAt(ay-reach);row<=tileAt(ay+reach);++row) grassTiles[row]|=columns;
             const double vx = dot(velocity, fieldRight);
             const double vy = dot(velocity, fieldForward);
             const int ix0 = std::clamp(static_cast<int>(std::floor((ax - radius + fieldExtent) / fieldCellSize - 0.5)),
@@ -3006,24 +3091,30 @@ struct Dx12Renderer::Impl {
                             velocity, radius, strength, true);
         }
         const UINT64 fieldBytes = UINT64(grassFieldPixels.size() * sizeof(float));
-        if (!grassFieldUpload.resource || fieldBytes > grassFieldUpload.capacity) {
+        const UINT64 bytesWithTiles=fieldBytes+sizeof(grassTiles);
+        if (!grassFieldUpload.resource || bytesWithTiles > grassFieldUpload.capacity) {
             const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD);
-            const auto desc = buffer(fieldBytes);
+            const auto desc = buffer(bytesWithTiles);
             grassFieldUpload.resource.Reset();
             require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&grassFieldUpload.resource)),
                     "Allocate grass interaction field upload");
-            grassFieldUpload.capacity = fieldBytes;
+            grassFieldUpload.capacity = bytesWithTiles;
         }
         void* fieldMapped = nullptr;
         require(grassFieldUpload.resource->Map(0, &noReads, &fieldMapped), "Map grass interaction field");
         std::memcpy(fieldMapped, grassFieldPixels.data(), SIZE_T(fieldBytes));
-        const D3D12_RANGE fieldWritten{0, SIZE_T(fieldBytes)};
+        std::memcpy(static_cast<std::byte*>(fieldMapped)+fieldBytes,grassTiles.data(),sizeof(grassTiles));
+        const D3D12_RANGE fieldWritten{0,SIZE_T(bytesWithTiles)};
         grassFieldUpload.resource->Unmap(0, &fieldWritten);
         frame.grassField[0] = 1.0f;
         frame.grassField[1] = float(fieldExtent);
         frame.grassField[2] = float(fieldCellSize);
         frame.grassField[3] = float(grassFieldCells);
+        frame.grassFieldBounds[0]=float(minX);
+        frame.grassFieldBounds[1]=float(minY);
+        frame.grassFieldBounds[2]=float(maxX);
+        frame.grassFieldBounds[3]=float(maxY);
     }
 
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;

@@ -115,7 +115,7 @@ struct Options {
     bool cloudFlight{}, cloudFlightCaptures{}, invokerCaptures{}, clipmapCaptures{}, clipmapLoadingCaptures{}, invokerStressCaptures{}, invokerContractCaptures{}, invokerMovingLoadCaptures{};
     bool cloudSeaCaptures{}, renderDebugCaptures{};
     bool invokerLod0Captures{};
-    bool ecologyCaptures{}, meadowCaptures{}, snowCapture{}, invokerSnowCapture{};
+    bool ecologyCaptures{}, meadowCaptures{}, snowCapture{}, invokerSnowCapture{}, ecologyPoseCapture{};
     bool alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
     bool ecologyPickCaptures{};
     int clipmapCaptureCount{};
@@ -227,6 +227,7 @@ Options readOptions() {
         else if (option == L"--no-free-camera-surface") result.render.freeCameraSurfaceMode=false;
         else if (option == L"--grass-interaction") result.render.grassInteractionEnabled = true;
         else if (option == L"--no-grass-interaction") result.render.grassInteractionEnabled = false;
+        else if (option == L"--no-ecology-deformation-cache") result.render.ecologyDeformationCache = false;
         else if (option == L"--surface") result.render.surfaceEnabled=true;
         else if (option == L"--no-surface") result.render.surfaceEnabled=false;
         else if (option == L"--surface-layers") result.render.surfaceLayers=true;
@@ -355,6 +356,7 @@ Options readOptions() {
         else if (option == L"--capture-ecology-pick") { result.captures = next(); result.ecologyPickCaptures = true; }
         else if (option == L"--capture-snow") { result.captures=next(); result.snowCapture=true; }
         else if (option == L"--capture-invoker-snow") { result.captures=next(); result.invokerSnowCapture=true; }
+        else if (option == L"--capture-ecology-deformation") { result.captures=next(); result.ecologyPoseCapture=true; }
         else if (option == L"--capture-meadow") {
             result.captures = next();
             result.meadowCaptures = true;
@@ -490,7 +492,7 @@ Options readOptions() {
     }
     if (result.alpineCaptures || result.alpineFlightCaptures || result.alpineCliffCapture || !result.saveOrbitToCtrl6.empty())
         result.terrain=TerrainPreset::Ecology;
-    if (result.snowCapture || result.invokerSnowCapture) {
+    if (result.snowCapture || result.invokerSnowCapture || result.ecologyPoseCapture) {
         result.terrain=TerrainPreset::Ecology;
         result.warp=true;
         result.render.cloudsEnabled=false;
@@ -711,7 +713,7 @@ public:
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
         showRanges_ = opts_.showRanges;
-        if (opts_.snowCapture || opts_.invokerSnowCapture) return;
+        if (opts_.snowCapture || opts_.invokerSnowCapture || opts_.ecologyPoseCapture) return;
         rebuild();
     }
 
@@ -765,6 +767,7 @@ private:
         if (opts_.meadowCaptures) return captureMeadow();
         if (opts_.snowCapture) return captureSnow();
         if (opts_.invokerSnowCapture) return captureInvokerSnow();
+        if (opts_.ecologyPoseCapture) return captureEcologyDeformation();
         if (opts_.renderDebugCaptures) return captureRenderDebug();
         if (opts_.ecologyPickCaptures) return captureEcologyPick();
         if (opts_.ecologyCaptures) return captureEcology();
@@ -2850,6 +2853,103 @@ private:
         }
         if (!peakPowder || left>-.02 || right<.02)
             throw std::runtime_error("The snow sequence did not exercise powder and both turns.");
+        return 0;
+    }
+
+    int captureEcologyDeformation() {
+        renderer_->setCaptureResolution(576,324);
+        renderer_->setShadowResolution(1024);
+        const Vec up=planet_.ecologySite(Biome::Grassland);
+        const Vec origin=planet_.surface(up);
+        const auto axes=frameAt(up);
+        const auto position=[&](double x,double y) { return origin+axes[0]*x+axes[1]*y; };
+        const auto groundColor=color({.58,.67,.12},0);
+        const Vec lo=position(-18,-8),left=position(-18,30),right=position(18,-8),hi=position(18,30);
+        const std::vector<GpuVertex> ground{packVertex(vertex(lo,up,groundColor)),packVertex(vertex(right,up,groundColor)),
+            packVertex(vertex(left,up,groundColor)),packVertex(vertex(left,up,groundColor)),
+            packVertex(vertex(right,up,groundColor)),packVertex(vertex(hi,up,groundColor))};
+        Box bounds{origin,origin};
+        for (const Vec point:{lo,left,right,hi}) {
+            bounds.lo=min(bounds.lo,point);
+            bounds.hi=max(bounds.hi,point);
+        }
+        renderer_->stageTerrainPage({0,0,0,1,-1},bounds.expanded(splat(.3)),ground);
+        renderer_->publishTerrainPages({},false);
+
+        EcologySnapshot plants;
+        const auto plant=[&](PlantKind kind,double x,double y,float scale,float yaw) {
+            EcologyGpuInstance item{};
+            const Vec anchor=position(x,y);
+            for (int axis=0;axis<3;++axis) {
+                item.hi[axis]=float(anchor[axis]);
+                item.lo[axis]=float(anchor[axis]-double(item.hi[axis]));
+                item.up[axis]=float(up[axis]);
+            }
+            item.scale=scale;
+            item.yaw=yaw;
+            item.shade=item.from=item.to=1;
+            item.kind=unsigned(kind);
+            ++plants.counts[item.kind];
+            plants.instances.push_back(item);
+        };
+        constexpr PlantKind kinds[]{PlantKind::Carpet,PlantKind::Grass,PlantKind::Silvergrass,PlantKind::Meadow};
+        for (int y=0;y<29;++y) for (int x=-13;x<=13;++x) {
+            const float phase=float(2.39996*x+3.18357*y);
+            plant(kinds[unsigned(x+y)&3],x*.44+.10*std::sin(phase),y*.43+.10*std::cos(phase),.64f,phase);
+        }
+        plant(PlantKind::Broadleaf,-4.5,10.6,.69f,1.7f);
+        plant(PlantKind::Birch,4.2,13.7,.72f,3.1f);
+        plant(PlantKind::Fern,2.5,4.9,.75f,.4f);
+        renderer_->setEcology(&plants);
+        renderer_->setGrassInteractors({{position(-.6,4.6)+up*.25,position(-1.3,4.4)+up*.25,axes[0]*1.1,2.5,1.3},
+                                        {position(2.1,8.1)+up*.4,position(2.4,7.3)+up*.4,axes[1]*.9,2.1,1.05}});
+
+        Camera view{};
+        view.settings=opts_.render;
+        view.settings.taaEnabled=false;
+        view.settings.cloudsEnabled=false;
+        view.settings.vsyncEnabled=false;
+        view.settings.shadowResolution=1024;
+        view.settings.shadowDistanceKm=.09;
+        view.settings.shadowNearDistanceM=14;
+        view.terrain=TerrainPreset::Ecology;
+        view.nearPlane=.06;
+        view.farPlane=70;
+        view.sunDirection=unit(up*.77-axes[0]*.45-axes[1]*.38);
+        view.eye=position(.5,-3)+up*2.1;
+        view.forward=unit(position(0,6)+up*.7-view.eye);
+        view.right=unit(cross(view.forward,up));
+        view.up=cross(view.right,view.forward);
+        view.foliageTime=2.85f;
+        std::ofstream report(opts_.captures/"deformation.csv");
+        report << "case,cache,grass_interaction,near,mid,far,shadow,pose_jobs,pose_bytes,compute_ms,direct_ms,ecology_ms,shadow_ms\n";
+        const auto sample=[&](const char* label,Camera shot) {
+            renderer_->resetTemporalHistory();
+            for (int n=0;n<3;++n) renderer_->draw(shot,{});
+            renderer_->draw(shot,{},opts_.captures/(std::string(label)+".bmp"),true);
+            const auto stats=renderer_->ecologyDrawStats();
+            const auto timing=renderer_->materialGpuTiming();
+            report << label << ',' << shot.settings.ecologyDeformationCache << ',' << shot.settings.grassInteractionEnabled
+                   << ',' << stats.nearInstances << ',' << stats.middleInstances << ',' << stats.farInstances
+                   << ',' << stats.shadowInstances << ',' << stats.poseJobs << ',' << stats.poseBytes
+                   << ',' << timing.computeQueueMs << ',' << timing.directQueueMs << ',' << timing.ecologyMs
+                   << ',' << timing.shadowMs << std::endl;
+            if (shot.settings.ecologyDeformationCache != (stats.poseJobs>0) || !stats.shadowInstances)
+                throw std::runtime_error("Ecology pose fixture did not exercise the intended cache or shadow path.");
+            return std::array{stats.nearInstances,stats.middleInstances,stats.farInstances,stats.shadowInstances};
+        };
+        view.settings.ecologyDeformationCache=false;
+        const auto reference=sample("reference",view);
+        view.settings.ecologyDeformationCache=true;
+        if (sample("cached",view)!=reference) throw std::runtime_error("Ecology cache changed the draw counts.");
+        view.settings.grassInteractionEnabled=false;
+        sample("no-interaction",view);
+        view.settings.grassInteractionEnabled=true;
+        view.ecologyPreviewLod=2;
+        view.settings.ecologyDeformationCache=false;
+        const auto tier2=sample("tier2-reference",view);
+        view.settings.ecologyDeformationCache=true;
+        if (sample("tier2-cached",view)!=tier2) throw std::runtime_error("Shared tier-2 poses changed the draw counts.");
         return 0;
     }
 
@@ -6534,7 +6634,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             errorPath += L".error.txt";
 #endif
         }
-        const bool offline=options.flightExport.enabled || options.snowCapture || options.invokerSnowCapture;
+        const bool offline=options.flightExport.enabled || options.snowCapture || options.invokerSnowCapture || options.ecologyPoseCapture;
         voxel::App app(std::move(options));
         app.create(instance, offline ? SW_HIDE : show==SW_HIDE ? SW_SHOWNORMAL : show);
         return app.run();

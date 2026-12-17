@@ -35,7 +35,7 @@ struct ShaderSpec {
 };
 
 // Ordered heaviest-first so parallel compilation avoids a long single-shader tail.
-constexpr std::array<ShaderSpec, 50> kProductionShaders{{
+constexpr std::array<ShaderSpec, 51> kProductionShaders{{
     {"cloudResolvePS", "ps_5_0"},
     {"cloudPS", "ps_5_0"},
     {"atlasResolvePS", "ps_5_0"},
@@ -54,6 +54,7 @@ constexpr std::array<ShaderSpec, 50> kProductionShaders{{
     {"temporalPS", "ps_5_0"},
     {"atlasBucketOffsetsCS", "cs_5_0"},
     {"ecologyCullCS", "cs_5_0"},
+    {"ecologyDeformCS", "cs_5_0"},
     {"atlasConnectCS", "cs_5_0"},
     {"atlasOrderCS", "cs_5_0"},
     {"shadowVS", "vs_5_0"},

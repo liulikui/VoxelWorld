@@ -42,6 +42,7 @@ struct Camera {
 
 struct EcologyDrawStats {
     std::size_t candidates{}, nearInstances{}, middleInstances{}, farInstances{}, shadowInstances{}, distanceCasters{};
+    std::size_t poseJobs{}, poseBytes{};
 };
 
 struct RenderDiagnostics {

@@ -9,7 +9,9 @@ EcoShadow ecologyShadowVS(PlantInput input,uint instanceId : SV_InstanceID) {
     float3 right,forward;
     ecologyFrame(item,right,forward);
     float3 p=input.position,n=input.normal;
-    bendPlant(input.keys&65535,record.wind,ecologyWind.x,p,n);
+    const uint pivot=input.keys&65535;
+    if (record.pose!=0 && pivot!=0) applyEcologyJointPose(record.pose+64*(pivot-record.pivotFirst),p,n);
+    else bendPlant(pivot,record.wind,ecologyWind.x,p,n);
     EcoShadow result;
     result.local=input.position*item.scale;
     const float3 anchor=ecologyRelative(item);

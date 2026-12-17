@@ -46,7 +46,7 @@ cbuffer Camera : register(b0) {
     float4 stormCenter[3]; // camera-relative tower base and core radius
     float4 stormAxis[3]; // local up and tower rise
     float4 stormState[3]; // visibility and shape phase
-    uint4 ecologySelection; // tagged index for the outline, preview LOD plus one
+    uint4 ecologySelection; // outline index, preview LOD plus one, deformation cache enabled
     float4 cloudSea; // strength after weather texture publication
     int3 meadowCommunityCell; uint meadowSeed;
     float4 meadowCommunityOrigin;
@@ -55,6 +55,7 @@ cbuffer Camera : register(b0) {
     float4 tsrParams; // anti-flicker, foliage stability, RCAS strength, render scale
     float4 grassInteract; // enabled, radius (m), strength, interactor count
     float4 grassField;    // enabled, half extent (m), cell size (m), cell count
+    float4 grassFieldBounds; // min and max XY of the nonzero push field, including bilinear support
 };
 cbuffer DrawPass : register(b1) { uint cascadeIndex; uint objectPass; uint primitiveBase; uint primitiveCount; uint terrainTransition; };
 StructuredBuffer<float4> previousObjectPositions : register(t17);
