@@ -15,7 +15,7 @@ void reject(const fs::path& file) {
 }
 
 void test() {
-    const fs::path raw="test-perf.vperf", enhanced="test-enhanced.vperf", table="test-perf.csv";
+    const fs::path raw="test-perf.vperf", enhanced="test-enhanced.vperf", table="test-perf.csv", legacy="test-v1.vperf";
     Header h{};
     h.hz=1000;
     Frame f{};
@@ -26,6 +26,15 @@ void test() {
     f.queue[Compute]={104,105,7,103,Copy,4,3000,330,110,{327,339}};
     f.queue[Direct]={107,141,25,106,Compute,7,1000,100,100,{114,135}};
     f.pass[Plants]={115,125};
+    f.pass[Shadows]={114,123};
+    f.pass[Cascade0]={118,123};
+    f.csm.recorded=1;
+    f.csm.toDepth={114,115};
+    f.csm.cascades[0].clear={116,118};
+    f.csm.cascades[0].terrain={118,122};
+    f.csm.cascades[0].reasons=CsmNear;
+    f.csm.cascades[0].terrainLod[3]=420;
+    f.csm.pagesByCascadeCount[1]=2;
     check(gpuSpan(f,h.hz)==30,"GPU span includes idle gaps and uses signed clock differences");
     check(duration(f.queue[Compute].ticks,3000)==4,"Compute frequency");
     check(passMs(f,Plants)==10,"Pass duration");
@@ -43,6 +52,20 @@ void test() {
     file.finish();
     const auto t=load(raw);
     check(t.complete && t.frames.size()==20 && t.frames.back().queue[Direct].fence==25,"Serialized fence");
+    const auto& csm=t.frames.front().csm;
+    check(t.header.version==2 && csm.recorded==1 && csm.toDepth.end==115 &&
+          csm.cascades[0].terrainLod[3]==420 && csm.pagesByCascadeCount[1]==2,"Serialized CSM data");
+    check(csmBeforeDrawMs(t.frames.front(),0)==4 && csmBeforeDrawMs(t.frames.front(),1)<0,"Derived cascade gaps");
+    check(csmReasonText(CsmTerrainUpload|CsmCameraMove)=="Terrain upload / Camera movement","CSM reasons");
+    Header old=h;
+    old.version=1;
+    Writer oldFile;
+    oldFile.open(legacy,old);
+    oldFile.append(t.frames.front());
+    oldFile.finish();
+    const auto oldTrace=load(legacy);
+    check(oldTrace.complete && oldTrace.header.frameBytes==v1FrameBytes &&
+          !oldTrace.frames.front().csm.recorded && csmBeforeDrawMs(oldTrace.frames.front(),0)==4,"V1 without CSM details");
     const auto stats=summarize(t,[](const Frame& frame){return passMs(frame,Plants);});
     check(stats.mean==10.5 && stats.p95==19 && stats.peak==20 && stats.worst==19,"Summary");
     std::istringstream tsv("flattened_event_name\tTriage.sm__throughput.avg.pct_of_peak_sustained_elapsed\t"
@@ -57,6 +80,7 @@ void test() {
     auto joined=load(enhanced);
     auto counters=joined.counters(3,Opaque);
     check(counters && counters->pct[1]==43.2 && counters->pct[2]<0 && !joined.counters(2,Opaque),"Sparse counters");
+    check(joined.frames[2].csm.cascades[0].terrainLod[3]==420,"Nsight merge preserves CSM details");
     exportCsv(joined,table);
     {
         std::ifstream input(table);
@@ -64,6 +88,8 @@ void test() {
         std::getline(input,line);
         auto columns=std::count(line.begin(),line.end(),',');
         check(line.find("Ecology opaque_sm_pct")!=std::string::npos,"Missing hardware columns");
+        check(line.find("csm_0_clear_ms")!=std::string::npos && line.find("csm_0_lod3_triangles")!=std::string::npos,
+              "Missing CSM columns");
         while (std::getline(input,line))
             check(std::count(line.begin(),line.end(),',')==columns,"CSV column count");
     }
@@ -83,6 +109,7 @@ void test() {
     fs::remove(raw);
     fs::remove(table);
     fs::remove(enhanced);
+    fs::remove(legacy);
 }
 }
 int main() {

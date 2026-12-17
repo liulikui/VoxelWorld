@@ -73,6 +73,7 @@ class App {
     void choose(int frame) {
         if (!count()) return;
         selected=std::clamp(frame,0,count()-1);
+        if (tab==4) scroll=std::min(scroll,maxScroll());
         redraw();
     }
     void changeTab(int which) {
@@ -272,8 +273,81 @@ class App {
             c.label(206+i*w,y,w-5,items[i],i==accent ? mint : color, c.mono,true);
     }
     int maxScroll() const {
-        int rows=tab==3 ? PassCount+1 : tab==0 ? PassCount : tab==1 ? 16 : 10;
+        int rows=tab==3 ? PassCount+1 : tab==0 ? PassCount : tab==1 ? 16 :
+            tab==4 && count() ? int(csmRows(trace.frames[selected]).size()) : 10;
+        if (tab==4) return std::max(0,rows-(height-tableTop-98)/rowHeight);
         return std::max(0,rows-(height-tableTop-62)/rowHeight);
+    }
+    struct CsmRow { W label; std::vector<W> cells; };
+    std::vector<CsmRow> csmRows(const Frame& f) const {
+        std::vector<CsmRow> rows;
+        const auto add=[&](const W& label,const auto& value) {
+            auto& r=rows.emplace_back(CsmRow{label,{}});
+            for (int i=0;i<csmCascades;++i) r.cells.push_back(value(i));
+        };
+        add(L"State",[&](int i) -> W {
+            if (passMs(f,Cascade0+i)>=0) return L"Redrawn";
+            if (!f.csm.recorded) return L"--";
+            return f.csm.cascades[i].reasons&CsmDisabled ? L"Disabled" : L"Reused";
+        });
+        if (f.csm.recorded)
+            add(L"Cache decision",[&](int i) { return utf8(csmReasonText(f.csm.cascades[i].reasons).c_str()); });
+        add(L"Before draw (ms)",[&](int i) { return num(csmBeforeDrawMs(f,i)); });
+        add(L"Cascade draw (ms)",[&](int i) { return num(passMs(f,Cascade0+i)); });
+        if (f.csm.recorded) {
+            const auto timing=[&](const wchar_t* label,Range CsmCascade::*stage) {
+                add(label,[&](int i) { return num(duration(f.csm.cascades[i].*stage,f.queue[Direct].hz)); });
+            };
+            timing(L"Depth clear (ms)",&CsmCascade::clear);
+            timing(L"Terrain / models (ms)",&CsmCascade::terrain);
+            timing(L"Rigid objects (ms)",&CsmCascade::rigid);
+            timing(L"Skinned objects (ms)",&CsmCascade::skinned);
+        }
+        add(L"Vegetation (ms)",[&](int i) { return num(i<2 ? passMs(f,PlantShadow0+i) : -1.); });
+        add(L"Input triangles",[&](int i) { const auto& s=f.stats[Cascade0+i]; return s.valid ? to_wstring(s.primitives) : L"--"; });
+        add(L"Clipped output",[&](int i) { const auto& s=f.stats[Cascade0+i]; return s.valid ? to_wstring(s.rasterOut) : L"--"; });
+        if (f.csm.recorded) {
+            const auto number=[&](const wchar_t* label,Word CsmCascade::*field) {
+                add(label,[&](int i) { return to_wstring(f.csm.cascades[i].*field); });
+            };
+            number(L"Pages tested",&CsmCascade::testedPages);
+            number(L"Pages submitted",&CsmCascade::submittedPages);
+            number(L"Pages shared",&CsmCascade::sharedPages);
+            for (int lod=0;lod<csmLods;++lod) {
+                const auto& cascades=f.csm.cascades;
+                if (std::none_of(std::begin(cascades),std::end(cascades),
+                                 [lod](const CsmCascade& c) { return c.terrainLod[lod]!=0; })) continue;
+                add(L"Terrain LOD "+to_wstring(lod),[&](int i) { return to_wstring(cascades[i].terrainLod[lod]); });
+            }
+            number(L"Unclassified terrain",&CsmCascade::unknownTerrain);
+            number(L"Paged model triangles",&CsmCascade::modelTriangles);
+            number(L"Extra snow triangles",&CsmCascade::snowExtraTriangles);
+        }
+        return rows;
+    }
+    void shadows(Canvas c,const Frame& f) const {
+        const auto& d=f.csm;
+        if (d.recorded) {
+            const auto gpuHz=f.queue[Direct].hz;
+            c.label(30,tableTop,width-60,L"Shadow-array transitions    To depth write  "+
+                num(duration(d.toDepth,gpuHz))+L" ms    To shader read  "+num(duration(d.toShader,gpuHz))+L" ms",mint);
+            W pages=L"Submitted page versions by number of cascades";
+            for (int i=0;i<csmCascades;++i)
+                pages+=L"    "+to_wstring(i+1)+L"x  "+to_wstring(d.pagesByCascadeCount[i]);
+            c.label(30,tableTop+rowHeight,width-60,pages,muted);
+        } else {
+            c.label(30,tableTop,width-60,L"This trace contains cascade draw timings and derived gaps.",mint);
+            c.label(30,tableTop+rowHeight,width-60,L"A current Release recording includes depth clears, draw categories, and cache decisions.",muted);
+        }
+        grid(c,tableTop+2*rowHeight,L"Cascade details",{L"CSM 0",L"CSM 1",L"CSM 2",L"CSM 3"},muted);
+        const auto rows=csmRows(f);
+        const int first=std::min(scroll,int(rows.size()));
+        for (int i=first;i<int(rows.size());++i) {
+            const int y=tableTop+rowHeight*(3+i-first);
+            if (y>=height-32) break;
+            if (i%2==0) c.box(20,y,width-40,rowHeight,panel);
+            grid(c,y,rows[i].label,rows[i].cells);
+        }
     }
     void pipeline(Canvas c,const Frame& f) const {
         bool hw=tab==3;
@@ -398,21 +472,23 @@ class App {
             (f.vsync?L"   /   VSync":L"   /   Uncapped"),muted);
         history(c,f);
         timeline(c,f);
-        const wchar_t* tabs[]{L"1   Pipeline",L"2   CPU & memory",L"3   Queue events",L"4   Hardware %"};
-        for (int i=0;i<4;++i) {
+        const wchar_t* tabs[]{L"1   Pipeline",L"2   CPU & memory",L"3   Queue events",L"4   Hardware %",L"5   CSM details"};
+        for (int i=0;i<int(std::size(tabs));++i) {
             int x=20+i*156;
             c.box(x,319,152,28,i==tab?RGB(40,71,83):panel);
             c.label(x+12,322,140,tabs[i],i==tab?mint:muted);
         }
         W guide=tab==0? L"Click a pass to jump to its slowest frame" : tab==1?L"Indented stages are included in their parent" :
-            tab==2?L"Times relative to CPU frame start" : L"Nsight throughput   /   -- unavailable";
+            tab==2?L"Times relative to CPU frame start" : tab==3?L"Nsight throughput   /   -- unavailable" :
+            L"Timing intervals and submitted geometry";
         if (tab==3 && !trace.hardware.empty()) guide=L"Nsight GPU Trace   /   Frames "+to_wstring(trace.hardware.begin()->first.first)+L" - "+to_wstring(trace.hardware.rbegin()->first.first);
-        c.label(656,322,width-680,guide,muted,nullptr,true);
+        c.label(810,322,width-834,guide,muted,nullptr,true);
         int state=SaveDC(c.dc);
         IntersectClipRect(c.dc,0,tableTop,width,height-32);
         if (tab==0 || tab==3) pipeline(c,f);
         if (tab==1) processor(c,f);
         if (tab==2) events(c,f);
+        if (tab==4) shadows(c,f);
         RestoreDC(c.dc,state);
         c.box(0,height-32,width,32,panel);
         c.label(20,height-27,width-40,trace.complete ?
@@ -429,7 +505,7 @@ class App {
         if (y<44 && x>=width-256) { browse(x>=width-132); return; }
         if (!count()) return;
         if (y>=82 && y<=148) { SetCapture(hwnd); scrub(x); }
-        if (y>=319 && y<347 && x>=20 && x<644) changeTab((x-20)/156);
+        if (y>=319 && y<347 && x>=20 && x<800) changeTab((x-20)/156);
         if (tab==0 && y>=tableTop+rowHeight && y<height-32) {
             const int r=(y-tableTop)/rowHeight-1+scroll;
             if (r<PassCount && passes[order[r]].samples) choose(int(passes[order[r]].worst));
@@ -448,7 +524,7 @@ class App {
         redraw();
     }
     void key(WPARAM k) {
-        if (k>='1' && k<='4') changeTab(int(k-'1'));
+        if (k>='1' && k<='5') changeTab(int(k-'1'));
         if (GetKeyState(VK_CONTROL)&0x8000) {
             if (k=='N') startCapture();
             if (k=='O') browse(false);

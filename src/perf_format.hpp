@@ -1,9 +1,10 @@
 #pragma once
 
-// VPERF v1. Little endian, fixed-width words and zero-terminated UTF-8 metadata.
+// VPERF v2. Little endian, fixed-width words and zero-terminated UTF-8 metadata.
 // Never write pointers, OS handles, native bool/size_t, or compiler-specific enums.
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -42,6 +43,23 @@ struct Sample {
     Word qpc, working, commit, peak, available, physical, gpuBytes, gpuBudget, gpuShared;
     Word handles, gdi, user, threads, pageFaults, readBytes, writeBytes;
 };
+inline constexpr int csmCascades=4, csmLods=32;
+enum CsmReason : Word {
+    CsmNear=1ull<<0, CsmTerrainUpload=1ull<<1, CsmTerrainBlend=1ull<<2, CsmInspection=1ull<<3,
+    CsmCold=1ull<<4, CsmCameraMove=1ull<<5, CsmCameraTurn=1ull<<6, CsmSunMove=1ull<<7,
+    CsmScheduled=1ull<<8, CsmStaticReuse=1ull<<9, CsmStaggeredReuse=1ull<<10, CsmDisabled=1ull<<11
+};
+struct CsmCascade {
+    Word reasons, testedPages, submittedPages, sharedPages;
+    Word terrainLod[csmLods], unknownTerrain, modelTriangles, snowExtraTriangles;
+    Range clear, terrain, rigid, skinned;
+};
+struct CsmDetail {
+    Word recorded;
+    Range toDepth, toShader;
+    Word pagesByCascadeCount[csmCascades];
+    CsmCascade cascades[csmCascades];
+};
 struct Frame {
     Word id;
     Range wall, cpuWait;
@@ -54,6 +72,7 @@ struct Frame {
     Word kernel100ns, user100ns, processQpc;
     Word terrain, invokers, selected, width, height, csmResolution, vsync, wolves, birds, vertices, pages, candidates;
     Word cullThreads, flags;
+    CsmDetail csm;
 };
 struct Header {
     char magic[8];
@@ -61,7 +80,9 @@ struct Header {
     char build[64], adapter[512], cpu[192];
 };
 static_assert(std::is_trivially_copyable_v<Frame> && sizeof(Word) == 8 && sizeof(Header) == 848);
-static_assert(sizeof(Frame) == (7 + CpuCount*2 + LaneCount*11 + PassCount*11 + 16 + 17)*8);
+inline constexpr std::size_t v1FrameBytes=(7 + CpuCount*2 + LaneCount*11 + PassCount*11 + 16 + 17)*8;
+static_assert(offsetof(Frame,csm)==v1FrameBytes && sizeof(Frame)==v1FrameBytes+sizeof(CsmDetail));
+static_assert(sizeof(CsmDetail)==(1+4+csmCascades+csmCascades*(4+csmLods+3+8))*sizeof(Word));
 
 inline double delta(Word end, Word start, Word hz) {
     return (end >= start ? double(end-start) : -double(start-end)) * 1000.0 / double(hz);
@@ -83,10 +104,10 @@ inline double gpuSpan(const Frame& f, Word hz) {
 }
 inline double passMs(const Frame& f, int i) { return duration(f.pass[i],f.queue[Direct].hz); }
 
-template<class T> Word checksum(const T& record) {
+template<class T> Word checksum(const T& record, std::size_t size=sizeof(T)) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(&record);
     Word h = 14695981039346656037ull;
-    for (std::size_t i=0; i<sizeof(T); ++i) h=(h^bytes[i])*1099511628211ull;
+    for (std::size_t i=0; i<size; ++i) h=(h^bytes[i])*1099511628211ull;
     return h;
 }
 // Optional Nsight GPU Trace records. All values are percent of sustained
@@ -102,6 +123,7 @@ inline constexpr Word hardwareTag=0x3157485856ull;
 class Writer {
     std::ofstream out;
     Word count{};
+    std::size_t frameBytes{};
     template<class T> void write(const T& t) {
         out.write(reinterpret_cast<const char*>(&t), sizeof(t));
     }
@@ -109,17 +131,19 @@ public:
     void open(const std::filesystem::path& path, Header header) {
         out.exceptions(std::ios::badbit | std::ios::failbit);
         out.open(path, std::ios::binary | std::ios::trunc);
-        std::memcpy(header.magic,"VXPERF1",8);
-        header.version=1;
-        header.frameBytes=sizeof(Frame);
+        const bool legacy=header.version==1;
+        std::memcpy(header.magic,legacy ? "VXPERF1" : "VXPERF2",8);
+        header.version=legacy ? 1 : 2;
+        frameBytes=legacy ? v1FrameBytes : sizeof(Frame);
+        header.frameBytes=frameBytes;
         write(header);
         write(checksum(header));
     }
     void append(const Frame& frame) {
         if (frame.id != count+1 || !frame.queue[Direct].signal)
             throw std::runtime_error("Incomplete GPU frame");
-        write(frame);
-        write(checksum(frame));
+        out.write(reinterpret_cast<const char*>(&frame),frameBytes);
+        write(checksum(frame,frameBytes));
         if (++count%60==0 || (frame.flags & 1)) out.flush();
     }
     void finish(const Metrics& metrics={}) {
@@ -155,7 +179,10 @@ inline Trace load(const std::filesystem::path& path) {
     if (!in) throw std::runtime_error("Cannot open performance file");
     Word hash{};
     const auto read=[&](auto& v) { return bool(in.read(reinterpret_cast<char*>(&v),sizeof(v))); };
-    if (!read(h) || std::memcmp(h.magic,"VXPERF1",8) || h.version!=1 || h.frameBytes!=sizeof(Frame) ||
+    if (!read(h)) throw std::runtime_error("Unknown or damaged VPERF header");
+    const bool v1=h.version==1 && h.frameBytes==v1FrameBytes && !std::memcmp(h.magic,"VXPERF1",8);
+    const bool v2=h.version==2 && h.frameBytes==sizeof(Frame) && !std::memcmp(h.magic,"VXPERF2",8);
+    if ((!v1 && !v2) ||
         !read(hash) || hash!=checksum(h) || !h.hz || h.adapter[sizeof(h.adapter)-1] ||
         h.cpu[sizeof(h.cpu)-1] || h.build[sizeof(h.build)-1])
         throw std::runtime_error("Unknown or damaged VPERF header");
@@ -182,8 +209,8 @@ inline Trace load(const std::filesystem::path& path) {
             t.complete=true;
             break;
         }
-        if (!in.read(reinterpret_cast<char*>(&f)+sizeof(Word),sizeof(f)-sizeof(Word)) || !read(hash)) break;
-        if (checksum(f)!=hash || f.id!=t.frames.size()+1 || duration(f.wall,h.hz)<0 ||
+        if (!in.read(reinterpret_cast<char*>(&f)+sizeof(Word),h.frameBytes-sizeof(Word)) || !read(hash)) break;
+        if (checksum(f,h.frameBytes)!=hash || f.id!=t.frames.size()+1 || duration(f.wall,h.hz)<0 ||
             !f.queue[Direct].submit || f.cpuProducer>=LaneCount)
             throw std::runtime_error("Invalid performance frame");
         for (auto& q : f.queue)

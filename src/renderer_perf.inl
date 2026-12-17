@@ -2,15 +2,17 @@
 perf::Frame* trace{};
 ComPtr<ID3D12QueryHeap> pipelineQueries, sampleQueries;
 ComPtr<ID3D12Resource> pipelineResults, sampleResults;
-static_assert(shadowCascadeCount == 4, "Update VPERF cascade slots for a new CSM layout");
+static_assert(shadowCascadeCount==perf::csmCascades && lodCount<=perf::csmLods);
 static constexpr UINT detailCount = perf::PassCount - perf::Cascade0;
-static constexpr UINT maxTimingQueries = gpuTimingQueryCount + detailCount * 2;
-std::array<UINT, detailCount * 2> detailIndex{};
+static constexpr UINT detailQueries=detailCount*2+shadowCascadeCount*8+4;
+static constexpr UINT maxTimingQueries=gpuTimingQueryCount+detailQueries;
+std::array<perf::Word*,detailQueries> detailDestinations{};
 std::array<UINT, perf::PassCount> statsIndex{};
 UINT detailUsed{}, statsUsed{};
 
 void preparePerf() {
     detailUsed=statsUsed=0;
+    trace->csm.recorded=1;
     if (pipelineQueries) return;
     const auto readback=heap(D3D12_HEAP_TYPE_READBACK);
     auto create=[&](D3D12_QUERY_HEAP_TYPE type, UINT stride, auto& queries, auto& result) {
@@ -28,12 +30,37 @@ void perfEvent(ID3D12GraphicsCommandList* commandList, UINT id) {
     std::snprintf(label,sizeof(label),"VX_%llu_%u",static_cast<unsigned long long>(trace->id),id);
     commandList->BeginEvent(1,label,UINT(std::strlen(label)+1)); // PIX ANSI event
 }
+void perfDetailStamp(perf::Word& destination) {
+    detailDestinations[detailUsed]=&destination;
+    list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,gpuTimingQueryCount+detailUsed++);
+}
+void perfShadowPage(const TerrainPage& page,unsigned cascadeMask,bool refined) {
+    const auto coverage=std::bitset<shadowCascadeCount>(cascadeMask).count();
+    if (!coverage || !page.staging.count) return;
+    ++trace->csm.pagesByCascadeCount[coverage-1];
+    for (int i=0;i<shadowCascadeCount;++i) {
+        if (!(cascadeMask&(1u<<i))) continue;
+        auto& c=trace->csm.cascades[i];
+        ++c.submittedPages;
+        c.sharedPages+=coverage>1;
+        const perf::Word base=page.staging.count/3;
+        if (page.profileModel) c.modelTriangles+=base;
+        else {
+            perf::Word classified=0;
+            for (int lod=0;lod<lodCount;++lod) {
+                c.terrainLod[lod]+=page.lodTriangles[lod];
+                classified+=page.lodTriangles[lod];
+            }
+            c.unknownTerrain+=base>classified ? base-classified : 0;
+        }
+        if (refined && page.snowMesh.count>page.staging.count)
+            c.snowExtraTriangles+=(page.snowMesh.count-page.staging.count)/3;
+    }
+}
 void perfBoundary(UINT pass, bool begin) {
     if (!trace) return;
-    if (pass>=perf::Cascade0) {
-        detailIndex[detailUsed]=2*(pass-perf::Cascade0)+(begin?0:1);
-        list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,gpuTimingQueryCount+detailUsed++);
-    }
+    if (pass>=perf::Cascade0)
+        perfDetailStamp(begin ? trace->pass[pass].start : trace->pass[pass].end);
     if (trace->flags & 1) {
         if (begin) perfEvent(list.Get(),pass);
         else list->EndEvent();
@@ -58,10 +85,7 @@ void resolvePerf() {
 void readPerf(perf::Frame& f, const UINT64* ticks) {
     constexpr UINT order[]{6,8,0,9,1,2,3,10,4,7};
     for (UINT i=0;i<perf::Cascade0;++i) f.pass[i]={ticks[order[i]],ticks[order[i+1]]};
-    for (UINT i=0;i<detailUsed;++i) {
-        auto& range=f.pass[perf::Cascade0+detailIndex[i]/2];
-        (detailIndex[i]%2 ? range.end : range.start)=ticks[gpuTimingQueryCount+i];
-    }
+    for (UINT i=0;i<detailUsed;++i) *detailDestinations[i]=ticks[gpuTimingQueryCount+i];
     f.queue[perf::Direct].ticks={ticks[6],ticks[7]};
     const D3D12_RANGE noWrites{0,0};
     void* data{};

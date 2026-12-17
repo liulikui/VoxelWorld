@@ -14,6 +14,7 @@ namespace voxel {
 class SnowTracks;
 #if VOXEL_PROFILING
 namespace perf { struct Frame; struct Header; }
+using TerrainLodHistogram=std::array<std::uint32_t,lodCount>;
 #endif
 struct AlpineAtmosphereRegion {
     Vec up, across, along;
@@ -137,6 +138,7 @@ public:
     void resetTemporalHistory();
 #if VOXEL_PROFILING
     void describePerfDevice(perf::Header& header) const;
+    void setTerrainPerfLods(Key page,const TerrainLodHistogram& triangles,bool staged);
     void setPerfFrame(perf::Frame* frame);
     void drainPerfFrame();
 #endif

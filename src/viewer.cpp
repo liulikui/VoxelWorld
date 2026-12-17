@@ -480,7 +480,7 @@ Options readOptions() {
         throw std::invalid_argument("--perf-invoker exceeds the invoker count");
     if (result.perfPath.empty() && (result.perfFrames || result.perfMarkers || result.perfInvoker))
         throw std::invalid_argument("Performance options require --perf-capture FILE");
-    if (!result.perfPath.empty() && (!result.captures.empty() || result.flightExport.enabled ||
+    if (!result.perfPath.empty() && ((!result.captures.empty() && !result.ecologyPoseCapture) || result.flightExport.enabled ||
         !result.birdCloseupCapture.empty() || !result.saveOrbitToCtrl6.empty() || result.cloudFlight))
         throw std::invalid_argument("Use performance capture in interactive mode");
 #endif
@@ -1102,6 +1102,9 @@ private:
         Box bounds;
         std::vector<GpuVertex> vertices;
         bool resident{};
+#if VOXEL_PROFILING
+        TerrainLodHistogram lodTriangles{};
+#endif
     };
     struct ToolbarCombo { HWND label{}, field{}; int labelWidth{}, fieldWidth{}; };
     struct ModelRenderPage {
@@ -1565,6 +1568,10 @@ private:
             const auto candidate = staged.find(key);
             const auto& chunk = *(candidate != staged.end() ? candidate->second : live.at(key));
             prepared.page.triangles += chunk.triangleCount();
+#if VOXEL_PROFILING
+            if (chunk.lod>=0 && chunk.lod<lodCount)
+                prepared.lodTriangles[chunk.lod]+=std::uint32_t(chunk.triangleCount());
+#endif
             if (chunk.meshEmpty()) continue;
             const auto box = chunk.box.expanded(splat(2 * chunk.spacing));
             prepared.bounds.lo = min(prepared.bounds.lo, box.lo);
@@ -1640,6 +1647,9 @@ private:
                 PreparedTerrainPage prepared{key, page, page.bounds, {}, true};
                 bakeTerrainPage(prepared, world_->chunks, {});
                 renderer_->setResidentTerrainPage(key,prepared.bounds,prepared.vertices,snowTerrainPage(prepared));
+#if VOXEL_PROFILING
+                renderer_->setTerrainPerfLods(key,prepared.lodTriangles,false);
+#endif
                 residentTerrainPages_.insert(key);
             } else {
                 renderer_->setResidentTerrainPage(key, {}, {});
@@ -1795,6 +1805,9 @@ private:
             if (!immediate && pages && (bytes + size > uploadBytesPerFrame || pages >= 64 || milliseconds(start) >= 1.5))
                 return false;
             renderer_->stageTerrainPage(prepared.key,prepared.bounds,prepared.vertices,snowTerrainPage(prepared));
+#if VOXEL_PROFILING
+            renderer_->setTerrainPerfLods(prepared.key,prepared.lodTriangles,true);
+#endif
             std::vector<GpuVertex>().swap(prepared.vertices);
             bytes += size;
             ++pages;
@@ -2873,7 +2886,13 @@ private:
             bounds.lo=min(bounds.lo,point);
             bounds.hi=max(bounds.hi,point);
         }
-        renderer_->stageTerrainPage({0,0,0,1,-1},bounds.expanded(splat(.3)),ground);
+        const Key fixturePage{0,0,0,1,-1};
+        renderer_->stageTerrainPage(fixturePage,bounds.expanded(splat(.3)),ground);
+#if VOXEL_PROFILING
+        TerrainLodHistogram fixtureLod{};
+        fixtureLod[1]=2;
+        renderer_->setTerrainPerfLods(fixturePage,fixtureLod,true);
+#endif
         renderer_->publishTerrainPages({},false);
 
         EcologySnapshot plants;
@@ -2950,6 +2969,54 @@ private:
         const auto tier2=sample("tier2-reference",view);
         view.settings.ecologyDeformationCache=true;
         if (sample("tier2-cached",view)!=tier2) throw std::runtime_error("Shared tier-2 poses changed the draw counts.");
+#if VOXEL_PROFILING
+        if (!opts_.perfPath.empty()) {
+            perf::Recorder csmCapture(opts_.perfPath,*renderer_,opts_.seed,opts_.perfMarkers);
+            std::vector<Vertex> rigid;
+            appendBeacon(rigid,position(1,3),.24,true);
+            std::array<std::vector<GpuSkinnedVertex>,3> skin;
+            for (const Vec point:{Vec{-.3,0,0},Vec{.3,0,0},Vec{0,0,.55}}) {
+                GpuSkinnedVertex vertex{};
+                vertex.position[0]=float(point.x);
+                vertex.position[2]=float(point.z);
+                vertex.normal[1]=-1;
+                skin[0].push_back(vertex);
+            }
+            GpuSkinnedInstance instance{};
+            const Vec skinOrigin=position(-1,3);
+            instance.originHi[3]=1;
+            for (int i=0;i<3;++i) {
+                instance.originHi[i]=float(skinOrigin[i]);
+                instance.originLo[i]=float(skinOrigin[i]-double(instance.originHi[i]));
+                instance.right[i]=float(axes[0][i]);
+                instance.forward[i]=float(axes[1][i]);
+                instance.up[i]=float(up[i]);
+            }
+            GpuSkinMatrix bind{};
+            bind.m[0]=bind.m[5]=bind.m[10]=bind.m[15]=1;
+            renderer_->setSkinnedMeshes(skin);
+            renderer_->setSkinnedInstances({instance},{bind});
+            const auto record=[&] {
+                auto* f=csmCapture.begin(perf::now());
+                f->terrain=unsigned(view.terrain);
+                renderer_->setPerfFrame(f);
+                renderer_->draw(view,rigid);
+                f->wall.end=perf::now();
+                csmCapture.submit(*renderer_);
+            };
+            renderer_->setFramePipelining(true);
+            view.settings.shadowsEnabled=false;
+            record();
+            view.settings.shadowsEnabled=true;
+            record(); // Cold cache after shadows were disabled.
+            record(); // Same camera and light, so both far maps are reused.
+            renderer_->stageTerrainPage(fixturePage,bounds.expanded(splat(.3)),ground);
+            renderer_->setTerrainPerfLods(fixturePage,fixtureLod,true);
+            renderer_->publishTerrainPages({},false);
+            record(); // Terrain upload forces all four cascades.
+            csmCapture.finish(*renderer_);
+        }
+#endif
         return 0;
     }
 

@@ -16,7 +16,8 @@ param(
     [switch]$Zip,
     [switch]$IncludeCli,
     [switch]$IncludePdb,
-    [switch]$NoClean
+    [switch]$NoClean,
+    [string]$SourceDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $repo 'build-windows-native' }
 $BuildDir = [IO.Path]::GetFullPath($BuildDir)
 if (!$DependencyDirectory) { $DependencyDirectory = Join-Path $BuildDir 'dependencies' }
+if (!$SourceDirectory) { $SourceDirectory = Join-Path $DependencyDirectory 'sources' }
 
 if (-not $OutDir) {
     $suffix = if ($Configuration -eq 'Debug') { 'VoxelWorld-Debug' } elseif ($Configuration -eq 'Publish') { 'VoxelWorld-Publish' } else { 'VoxelWorld' }
@@ -112,9 +114,9 @@ $licenseCandidates = @(
     @{ Src = (Join-Path $repo 'third_party\MANN-NOTICE.txt');                                       Dst = 'MANN-NOTICE.txt' },
     @{ Src = (Join-Path $repo 'third_party\VTK-Copyright.txt');                                     Dst = 'VTK-Copyright.txt' },
     @{ Src = (Join-Path $BuildDir '_deps\bullet-src\LICENSE.txt');                                  Dst = 'Bullet-LICENSE.txt' },
-    @{ Src = (Join-Path $DependencyDirectory 'sources\openvdb-13.0.0\LICENSE');                   Dst = 'OpenVDB-LICENSE.txt' },
-    @{ Src = (Join-Path $DependencyDirectory 'sources\oneTBB-2022.3.0\LICENSE.txt');              Dst = 'oneTBB-LICENSE.txt' },
-    @{ Src = (Join-Path $DependencyDirectory 'sources\Imath-3.2.1\LICENSE.md');                   Dst = 'Imath-LICENSE.md' }
+    @{ Src = (Join-Path $SourceDirectory 'openvdb-13.0.0\LICENSE');                               Dst = 'OpenVDB-LICENSE.txt' },
+    @{ Src = (Join-Path $SourceDirectory 'oneTBB-2022.3.0\LICENSE.txt');                          Dst = 'oneTBB-LICENSE.txt' },
+    @{ Src = (Join-Path $SourceDirectory 'Imath-3.2.1\LICENSE.md');                              Dst = 'Imath-LICENSE.md' }
 )
 foreach ($item in $licenseCandidates) {
     if (Test-Path -LiteralPath $item.Src) {

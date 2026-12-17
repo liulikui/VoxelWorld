@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <cstddef>
+#include <bitset>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -291,6 +292,10 @@ struct Dx12Renderer::Impl {
         Upload snowMesh;
         std::uint64_t snowMeshRevision{};
         bool snowDraw{};
+#if VOXEL_PROFILING
+        TerrainLodHistogram lodTriangles{};
+        bool profileModel{};
+#endif
     };
     struct Readback { ComPtr<ID3D12Resource> resource; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; };
 
@@ -2133,7 +2138,20 @@ struct Dx12Renderer::Impl {
             for (auto& entry : shadowCache) entry.valid = false;
         }
         std::array<bool, shadowCascadeCount> renderCascade{true, true, true, true};
+#if VOXEL_PROFILING
+        const perf::Word forceReasons=
+            (!capture.empty() || inspectPipeline ? perf::Word(perf::CsmInspection) : 0) |
+            (weight ? perf::Word(perf::CsmTerrainBlend) : 0) |
+            (terrainCopiesPending ? perf::Word(perf::CsmTerrainUpload) : 0);
+#endif
         for (int i = 0; i < shadowCascadeCount; ++i) {
+#if VOXEL_PROFILING
+            if (trace) {
+                trace->csm.cascades[i].reasons=!shadowEnabled ? perf::Word(perf::CsmDisabled) :
+                    i<2 ? perf::Word(perf::CsmNear) :
+                    forceReasons | (!shadowCache[i].valid ? perf::Word(perf::CsmCold) : 0);
+            }
+#endif
             if (!forceAllCascades && i >= 2 && shadowCache[i].valid) {
                 const auto& cached = shadowCache[i];
                 const double moved = length(planetEye - cached.planetEye);
@@ -2144,6 +2162,18 @@ struct Dx12Renderer::Impl {
                 const bool nearlyStatic = withinBounds &&
                     moved < 0.02 * cached.cascade.farDistance && forwardDot > 0.995;
                 const bool staggeredSkip = withinBounds && ((temporalFrame & 1u) != unsigned(i & 1));
+#if VOXEL_PROFILING
+                if (trace) {
+                    auto& reasons=trace->csm.cascades[i].reasons;
+                    if (withinBounds)
+                        reasons=nearlyStatic ? perf::CsmStaticReuse : staggeredSkip ? perf::CsmStaggeredReuse : perf::CsmScheduled;
+                    else {
+                        if (sunDot<0.999999) reasons|=perf::CsmSunMove;
+                        if (moved>=0.08*cached.cascade.farDistance) reasons|=perf::CsmCameraMove;
+                        if (forwardDot<=0.96) reasons|=perf::CsmCameraTurn;
+                    }
+                }
+#endif
                 if (nearlyStatic || staggeredSkip) {
                     renderCascade[i] = false;
                     csm.cascades[i] = cached.cascade;
@@ -2359,41 +2389,59 @@ struct Dx12Renderer::Impl {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         std::vector<const TerrainPage*> visible;
         std::array<std::vector<const TerrainPage*>, shadowCascadeCount> casters;
+        const auto useSnowMesh=[&](const TerrainPage& page) {
+            return drawSnow && page.snowDraw && page.snowMeshRevision==snowFieldGeneration;
+        };
         const auto collectPage = [&](TerrainPage& page) {
             const RelativeBounds box(page.bounds, camera.eye);
             if (box.visible(camera, xScale, yScale)) visible.push_back(&page);
-            if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
-                if (renderCascade[i] && box.visible(csm.cascades[i])) casters[i].push_back(&page);
+#if VOXEL_PROFILING
+            unsigned cascadeMask=0;
+#endif
+            if (frame.shadow[0]>0) for (int i=0;i<shadowCascadeCount;++i) if (renderCascade[i]) {
+#if VOXEL_PROFILING
+                if (trace) ++trace->csm.cascades[i].testedPages;
+#endif
+                if (!box.visible(csm.cascades[i])) continue;
+                casters[i].push_back(&page);
+#if VOXEL_PROFILING
+                if (trace) cascadeMask|=1u<<i;
+#endif
+            }
             if (drawSnow && !page.snowSource.empty()) prepareSnowPage(page);
+#if VOXEL_PROFILING
+            if (cascadeMask) perfShadowPage(page,cascadeMask,useSnowMesh(page));
+#endif
         };
         for (auto& [key,page] : terrainPages) collectPage(page);
         for (auto& [key,page] : modelPages) collectPage(page);
         for (auto& page : retiringTerrain) collectPage(page);
-        const auto useSnowMesh=[&](const TerrainPage& page) {
-            return drawSnow && page.snowDraw && page.snowMeshRevision==snowFieldGeneration;
+        const auto drawBatch=[&](const D3D12_VERTEX_BUFFER_VIEW& view,UINT count,UINT& primitiveBase) {
+            if (!count) return;
+            const UINT primitiveData[]{primitiveBase,count/3};
+            list->SetGraphicsRoot32BitConstants(1,2,primitiveData,2);primitiveBase+=count/3;
+            list->IASetVertexBuffers(0,1,&view);
+            list->DrawInstanced(count,1,0,0);
         };
-        auto geometry = [&](const std::vector<const TerrainPage*>& pages, bool drawDynamicObjects = true) {
+        const auto drawRigid=[&](UINT primitiveBase) {
+            list->SetGraphicsRoot32BitConstant(1,1,1);
+            drawBatch(objects.view,objects.count,primitiveBase);
+        };
+        const auto drawTerrainGeometry=[&](const std::vector<const TerrainPage*>& pages) {
             UINT primitiveBase=0;
-            const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
-                if (!count) return;
-                const UINT primitiveData[]{primitiveBase,count/3};
-                list->SetGraphicsRoot32BitConstants(1,2,primitiveData,2);primitiveBase+=count/3;
-                list->IASetVertexBuffers(0, 1, &view);
-                list->DrawInstanced(count, 1, 0, 0);
-            };
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
-            drawBatch(terrain.view, terrain.count);
+            drawBatch(terrain.view,terrain.count,primitiveBase);
             for (const auto* page : pages) {
                 const unsigned blend=page->fadeGeneration==terrainFadeGeneration ? weight|(page->outgoing?0x80000000u:0u) : 0;
                 if (weight) list->SetGraphicsRoot32BitConstant(1,blend,4);
-                if (useSnowMesh(*page)) drawBatch(page->snowMesh.view,page->snowMesh.count);
-                else drawBatch(page->view,page->staging.count);
+                if (useSnowMesh(*page)) drawBatch(page->snowMesh.view,page->snowMesh.count,primitiveBase);
+                else drawBatch(page->view,page->staging.count,primitiveBase);
             }
             list->SetGraphicsRoot32BitConstant(1,0,4);
-            if (drawDynamicObjects) {
-                list->SetGraphicsRoot32BitConstant(1, 1, 1);
-                drawBatch(objects.view, objects.count);
-            }
+            return primitiveBase;
+        };
+        const auto geometry=[&](const std::vector<const TerrainPage*>& pages) {
+            drawRigid(drawTerrainGeometry(pages));
         };
         // Four conventional-depth CSM layers; scene depth remains reverse Z.
 #if VOXEL_PROFILING
@@ -2402,7 +2450,13 @@ struct Dx12Renderer::Impl {
         perfBoundary(perf::Shadows,true);
 #endif
         if (frame.shadow[0] > 0 || inspectPipeline) {
+#if VOXEL_PROFILING
+            if (trace) perfDetailStamp(trace->csm.toDepth.start);
+#endif
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+#if VOXEL_PROFILING
+            if (trace) perfDetailStamp(trace->csm.toDepth.end);
+#endif
             const D3D12_VIEWPORT shadowViewport{0,0,float(shadowResolution),float(shadowResolution),0,1};
             const D3D12_RECT shadowScissor{0,0,LONG(shadowResolution),LONG(shadowResolution)};
             list->RSSetViewports(1, &shadowViewport); list->RSSetScissorRects(1, &shadowScissor);
@@ -2410,15 +2464,46 @@ struct Dx12Renderer::Impl {
                 if (!renderCascade[i] && frame.shadow[0] > 0) continue;
                 const auto dsvHandle = depthTarget(i + 1);
                 list->OMSetRenderTargets(0, nullptr, FALSE, &dsvHandle);
+#if VOXEL_PROFILING
+                auto* csmDetail=trace ? &trace->csm.cascades[i] : nullptr;
+                if (csmDetail) perfDetailStamp(csmDetail->clear.start);
+#endif
                 list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
 #if VOXEL_PROFILING
+                if (csmDetail) perfDetailStamp(csmDetail->clear.end);
                 perfBoundary(perf::Cascade0+i,true);
 #endif
                 list->SetGraphicsRoot32BitConstant(1, i, 0);
                 if (frame.shadow[0] > 0) {
                     list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
-                    geometry(casters[i], i < 2 || !capture.empty() || inspectPipeline);
-                    if (i < 3) drawSkinned(true, false);
+#if VOXEL_PROFILING
+                    if (csmDetail) {
+                        csmDetail->unknownTerrain+=terrain.count/3;
+                        perfDetailStamp(csmDetail->terrain.start);
+                    }
+#endif
+                    const UINT primitiveBase=drawTerrainGeometry(casters[i]);
+#if VOXEL_PROFILING
+                    if (csmDetail) perfDetailStamp(csmDetail->terrain.end);
+#endif
+                    if (i<2 || !capture.empty() || inspectPipeline) {
+#if VOXEL_PROFILING
+                        if (csmDetail && objects.count) perfDetailStamp(csmDetail->rigid.start);
+#endif
+                        drawRigid(primitiveBase);
+#if VOXEL_PROFILING
+                        if (csmDetail && objects.count) perfDetailStamp(csmDetail->rigid.end);
+#endif
+                    }
+                    if (i<3) {
+#if VOXEL_PROFILING
+                        if (csmDetail && !skinnedDrawLods.empty()) perfDetailStamp(csmDetail->skinned.start);
+#endif
+                        drawSkinned(true,false);
+#if VOXEL_PROFILING
+                        if (csmDetail && !skinnedDrawLods.empty()) perfDetailStamp(csmDetail->skinned.end);
+#endif
+                    }
 #if VOXEL_PROFILING
                     if (drawPlants && i<2) perfBoundary(perf::PlantShadow0+i,true);
 #endif
@@ -2431,7 +2516,13 @@ struct Dx12Renderer::Impl {
                 perfBoundary(perf::Cascade0+i,false);
 #endif
             }
+#if VOXEL_PROFILING
+            if (trace) perfDetailStamp(trace->csm.toShader.start);
+#endif
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+#if VOXEL_PROFILING
+            if (trace) perfDetailStamp(trace->csm.toShader.end);
+#endif
         }
         const D3D12_VIEWPORT viewport{0,0,float(renderWidth),float(renderHeight),0,1};
         const D3D12_RECT scissor{0,0,LONG(renderWidth),LONG(renderHeight)};
@@ -3247,6 +3338,9 @@ void Dx12Renderer::setResidentModel(std::uint64_t instance, Box bounds, const st
         return;
     }
     auto& entry = impl_->modelPages[instance];
+#if VOXEL_PROFILING
+    entry.profileModel=true;
+#endif
     impl_->upload(entry.staging, vertices);
     entry.bounds = bounds;
     entry.dirty = true;
@@ -3313,6 +3407,11 @@ void Dx12Renderer::describePerfDevice(perf::Header& h) const {
     }
 }
 void Dx12Renderer::setPerfFrame(perf::Frame* frame) { impl_->trace=frame; }
+void Dx12Renderer::setTerrainPerfLods(Key page,const TerrainLodHistogram& triangles,bool staged) {
+    auto& pages=staged ? impl_->stagedTerrainPages : impl_->terrainPages;
+    const auto found=pages.find(page);
+    if (found!=pages.end()) found->second.lodTriangles=triangles;
+}
 void Dx12Renderer::drainPerfFrame() { impl_->completeFrame(); }
 #endif
 void Dx12Renderer::enableCloudGpuTiming() {

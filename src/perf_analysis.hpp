@@ -42,6 +42,29 @@ inline double processPercent(const Trace& t, const Frame& f) {
 }
 inline double rate(Word count, double ms) { return ms>0 ? double(count)/ms/1e6 : -1; } // billions/s
 
+inline double csmBeforeDrawMs(const Frame& f,int cascade) {
+    const Word start=f.pass[Cascade0+cascade].start;
+    Word previous=f.pass[Shadows].start;
+    for (int i=0;i<cascade;++i)
+        if (f.pass[Cascade0+i].end) previous=f.pass[Cascade0+i].end;
+    return duration({previous,start},f.queue[Direct].hz);
+}
+
+inline std::string csmReasonText(Word reasons) {
+    constexpr std::pair<Word,const char*> labels[]{
+        {CsmNear,"Near redraw"}, {CsmTerrainUpload,"Terrain upload"}, {CsmTerrainBlend,"Terrain transition"},
+        {CsmInspection,"Capture inspection"}, {CsmCold,"No cached map"}, {CsmCameraMove,"Camera movement"},
+        {CsmCameraTurn,"Camera rotation"}, {CsmSunMove,"Sun direction"}, {CsmScheduled,"Scheduled refresh"},
+        {CsmStaticReuse,"Static reuse"}, {CsmStaggeredReuse,"Staggered reuse"}, {CsmDisabled,"Shadows disabled"}
+    };
+    std::string result;
+    for (const auto& [bit,label]:labels) if (reasons&bit) {
+        if (!result.empty()) result+=" / ";
+        result+=label;
+    }
+    return result;
+}
+
 // ngfx writes tab-delimited text with an .xls extension. It can repeat a
 // metric once per traced frame. Match the leaf PIX tag, never the row index.
 inline Metrics readNsight(std::istream& in, const Trace& t) {
@@ -108,7 +131,8 @@ inline void exportCsv(const Trace& t, const std::filesystem::path& path) {
         const auto col=[&](const std::string& label, auto v) {
             if (!first) out << ',';
             if (header) out << label;
-            else if (v>=0) out << v;
+            else if constexpr (std::is_arithmetic_v<decltype(v)>) { if (v>=0) out << v; }
+            else out << v;
             first=false;
         };
         const auto hz=t.header.hz;
@@ -213,6 +237,32 @@ inline void exportCsv(const Trace& t, const std::filesystem::path& path) {
             }
             auto m=t.counters(f.id,i);
             for (std::size_t j=0;j<std::size(units);++j) col(key+"_"+units[j]+"_pct",m ? m->pct[j] : -1.);
+        }
+        const auto& csm=f.csm;
+        const auto gpuHz=f.queue[Direct].hz;
+        const auto value=[&](Word count) { return csm.recorded ? std::int64_t(count) : -1; };
+        col("csm_to_depth_ms",duration(csm.toDepth,gpuHz));
+        col("csm_to_shader_ms",duration(csm.toShader,gpuHz));
+        for (int i=0;i<csmCascades;++i) {
+            col("csm_pages_drawn_in_"+std::to_string(i+1)+"_cascades",value(csm.pagesByCascadeCount[i]));
+            const auto& c=csm.cascades[i];
+            const auto key="csm_"+std::to_string(i);
+            col(key+"_before_draw_ms",csmBeforeDrawMs(f,i));
+            col(key+"_reason",csmReasonText(c.reasons));
+            col(key+"_reason_mask",value(c.reasons));
+            col(key+"_clear_ms",duration(c.clear,gpuHz));
+            col(key+"_terrain_models_ms",duration(c.terrain,gpuHz));
+            col(key+"_rigid_objects_ms",duration(c.rigid,gpuHz));
+            col(key+"_skinned_ms",duration(c.skinned,gpuHz));
+            col(key+"_plants_ms",i<2 ? passMs(f,PlantShadow0+i) : -1.);
+            col(key+"_tested_pages",value(c.testedPages));
+            col(key+"_submitted_pages",value(c.submittedPages));
+            col(key+"_shared_pages",value(c.sharedPages));
+            col(key+"_terrain_unknown_lod_triangles",value(c.unknownTerrain));
+            col(key+"_model_triangles",value(c.modelTriangles));
+            col(key+"_snow_extra_triangles",value(c.snowExtraTriangles));
+            for (int lod=0;lod<csmLods;++lod)
+                col(key+"_lod"+std::to_string(lod)+"_triangles",value(c.terrainLod[lod]));
         }
         out << '\n';
     };

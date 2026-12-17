@@ -50,6 +50,7 @@
 | CPU & memory | 主线程阶段按实际开始、结束时间记录。Objects 包含狼和鸟，DX12 record 包含对象上传。进程 CPU 用约 250 ms 窗口计算，占全部逻辑处理器时间的百分比。约每 250 ms 更新工作集、私有提交、系统内存、DXGI 预算、线程、句柄、GDI 和 USER 对象，以及累计缺页和进程 I/O。 |
 | Queue events | 查看 Copy、Compute、Direct 的实际提交、Signal、Wait 及对应 fence 值。白线连接生产者与消费者。CPU 阻塞单独记录，可能等待上一帧。队列编号依次为 0、1、2。 |
 | Hardware % | 对比同一帧各阶段的硬件吞吐率，优先排查既耗时长又持续接近峰值的阶段。 |
+| CSM details | 按 **5** 查看每个级联的深度清除、地形和常驻模型、刚体、蒙皮物体与植被的 GPU 时间，以及阴影数组进入和离开深度写入的耗时。 |
 
 ### 分析 Ecology
 
@@ -60,7 +61,13 @@
 - D3D12 的流水线统计查询仅支持 Direct。独立 Compute 队列记录真实 GPU 时间，剔除调度线程数按每组 128 线程计算，硬件 SM 指标需增强采集。
 - GPU span 从最早的已用队列起点算到最晚的终点，含中间空隙。各队列通过频率和当帧 GetClockCalibration 对齐到 QPC。队列内使用原始时间戳差值。API 调用时间记录在 CPU 一侧，跨队列校准可能有偏差。依赖以实际 fence 为准，空隙也可能来自调度或空闲。设备不支持 Copy 时间戳或对齐失败时保留提交与依赖，缺失的跨度显示为 `--`。
 - 文件覆盖交互渲染主循环及它的三条绘制队列。它不包含其他进程、系统调度器、驱动内部、初始化上传、每个后台线程的调用栈或逐条着色器指令。CPU 帧时间覆盖消息循环到绘制返回，采样和写盘在其后进行。卡顿可同时对照相邻帧的 start_qpc。
-- VPERF v1 使用定长小端记录，保留每条队列的原始时钟、频率、校准点、采样时间和设备信息。文件头和各记录带校验值。异常中止时可读取已完整落盘的帧，查看器提示文件未完成。CSV 命令的退出码 0 表示完整，2 表示仅导出了可恢复部分，1 表示失败。
+- VPERF v2 使用定长小端记录，并在每帧附加 CSM 明细。新版查看器可读取 v1 文件，并根据原始时间戳显示各级联绘制前的间隔。文件头和各帧带校验值。异常中止时可读取已完整落盘的帧。CSV 命令退出码 0 表示完整，2 表示导出可恢复部分，1 表示失败。
+
+#### CSM 明细
+
+每个重绘级联记录参与包围盒测试的页数、实际提交的页数和同时提交给其他级联的页数。按 LOD 统计的是地形网格的原始三角形数。常驻模型、未归档地形和雪地细分增加的三角形分别显示。发生地形过渡时，旧页与新页是两份绘制数据，分别计数。
+
+缓存原因列记录常规近级联重绘、地形上传与过渡、截图检查、缓存失效、相机或太阳变化以及交错更新。复用的级联显示缓存复用原因。GPU 分段时间由普通 Release 版在目标机采集，目标机可只运行 VoxelWorld。录完再把 `.vperf` 复制到分析机，可以避免把网络写入混入采样。
 
 #### 对比植被变形缓存
 
@@ -75,10 +82,11 @@ Ecology 在 Compute 队列缓存受交互影响的草叶枢轴以及 PP2 的关�
 ```powershell
 .\scripts\build-windows.ps1 -Configuration Release
 .\scripts\package-windows.ps1 -Configuration Release -Zip
-.\scripts\build-windows.ps1 -Configuration Publish
-.\scripts\package-windows.ps1 -Configuration Publish -Zip
+.\scripts\publish-windows.ps1 -Zip
 ```
 
 Publish 使用 Release 优化与库，强制 `VOXEL_PROFILING=0`。查看器不编译录制器、CPU/GPU 窗口、快捷键、时间戳堆、流水线/遮挡查询、PIX 标记、计数器采样及统计回读。发行包不带分析器和采集脚本。渲染同步、模拟步进、地形调度和上传预算需要的时钟与 fence 保留。旧的基准测试及含计时的截图回归请使用 Release。也可在配置 CMake 时传入 `-DVOXEL_ENABLE_PROFILING=OFF` 对所有配置关闭分析功能。
+
+发行脚本默认在 `dist` 下创建带时间戳的 `VoxelWorld-Publish-*` 目录，并一起打包查看器、命令行程序、运行资源和许可证。`-Zip` 在目录旁生成 ZIP。可用 `-OutDir` 指定新的或空的输出目录。
 
 参考 [D3D12 时间戳和校准](https://learn.microsoft.com/en-us/windows/win32/direct3d12/timing)、[查询支持矩阵](https://learn.microsoft.com/en-us/windows/win32/direct3d12/queries)、[流水线统计定义](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_query_data_pipeline_statistics) 和 [NVIDIA Nsight Graphics](https://developer.nvidia.com/nsight-graphics)。

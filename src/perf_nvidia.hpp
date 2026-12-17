@@ -103,7 +103,12 @@ public:
         std::error_code ec;
         const auto size=std::filesystem::file_size(raw,ec);
         if (ec || size<=sizeof(Header)+sizeof(Word)) return L"Starting Nsight Graphics...";
-        auto n=(size-sizeof(Header)-sizeof(Word))/(sizeof(Frame)+sizeof(Word));
+        Header header{};
+        std::ifstream in(raw,std::ios::binary);
+        if (!in.read(reinterpret_cast<char*>(&header),sizeof(header)) ||
+            (header.frameBytes!=v1FrameBytes && header.frameBytes!=sizeof(Frame)))
+            return L"Starting Nsight Graphics...";
+        const auto n=(size-sizeof(Header)-sizeof(Word))/(header.frameBytes+sizeof(Word));
         if (n<warmup) return L"Ecology  /  Warm-up "+std::to_wstring(n)+L" of "+std::to_wstring(warmup);
         return L"Recording and exporting GPU trace...";
     }
