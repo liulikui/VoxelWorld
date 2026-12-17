@@ -376,29 +376,114 @@ Surface <span class="f">surfaceVS</span>(float3 hi : POSITION0, float3 lo : POSI
     <span class="tag">k = (0, 0.6, 0.8) 为旋转轴；先算小位移 Δp，再把它加到相机相对采样点上，误差不被大坐标放大</span>
   </div>
   <p>同理，步进云层时并不重建绝对采样点，而是：<code>anchor = planetEye + ray·start</code>（DF64）→ 之后每个样本只沿射线加一个 float 的增量 <code>t</code>，位置写成 <code>anchor.hi + (anchor.lo + ray·t)</code>。</p>
+
+  <h3>深度缓冲为什么反着存：reverse-Z</h3>
+  <p>前面顶点着色器里 <code>result.clip = (…, projection.z, depth)</code> 写的就是 reverse-Z：<b>把近平面映射成深度 1、把远平面和天空映射成深度 0</b>，硬件深度测试用 <code>D3D12_COMPARISON_FUNC_GREATER_EQUAL</code>，场景深度清成 <code>0</code>（<code>dx12_renderer.cpp:43/887/2378</code>，格式 <code>DXGI_FORMAT_D32_FLOAT</code>）。着色器输出 <code>clip.z = nearPlane</code>（<code>projection.z</code>）、<code>clip.w = viewDepth</code>，所以硬件除完 <code>z/w</code> 后：</p>
+  <div class="formula">
+    d<sub>reverse</sub> = near / z<sub>view</sub>　　⇒　　z<sub>view</sub> = near / d　（代码：<code>projection.z / depth</code>）
+    <span class="tag">d = 0 表示远平面/天空 → 所以 <code>deferredPS</code> 用 <code>depth ≤ 0</code> 判天空；<code>farClip = farPlane − viewDepth</code> 负责裁掉远平面之外</span>
+  </div>
+  <p>为什么要反着来？D32_FLOAT 的 float32 位模式在 0 附近极密、在 1 附近稀疏。标准 Z（近→0、远→1）把中远景全部挤在接近 1 的一小段里，float 的尾数根本不够分，远处地形会 z-fighting；reverse-Z（近→1、远→0）配合 float32，景深分辨率大致变成 <b>Δz ≈ z × 2⁻²³</b>，也就是“离镜头多远都有约 7 位有效数字”的相对精度。另外 <code>skyVS</code> 那个覆盖全屏的三角形 <code>clip.z = 0</code> 只是全屏光栅化技巧，不写深度；真正判断天空用的是 G-buffer 里的 <code>gDepth</code>。阴影级联（CSM）是正交投影线性深度，仍用普通 <code>LESS_EQUAL</code> + 清 <code>1</code>（<code>dx12_renderer.cpp:931/2333</code>），没有反转。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-reversez" style="aspect-ratio:900/340"></canvas>
+    <div class="ctl">
+      <label>查看距离 z（对数）</label>
+      <input id="rg-revz" type="range" min="-1" max="4.3" step="0.01" value="2">
+      <span class="val" id="rg-revz-v">100 m</span>
+      <button class="btn on" id="bt-revz-auto">自动扫过</button>
+      <span class="tag cy">示意参数：near = 0.05 m，far = 20 km，D32_FLOAT</span>
+    </div>
+    <div class="cap">左：深度缓冲里实际存的值 d 随视距 z 的变化（青色 reverse-Z：<code>near/z</code>，近处 1、远处趋向 0；橙色标准 Z：<code>f/(f−n)·(1−n/z)</code>，很快贴近 1）。右：float32 深度量化一步对应多少米（对数纵轴）——reverse-Z 的台阶约 <code>z×2⁻²³</code>，随距离平滑增长；标准 Z 在远处台阶迅速爆炸，100 m 时已经相差约三个数量级。</div>
+  </div>
 </section>
 
 <!-- ===================== 6 ===================== -->
 <section id="s6">
   <h2><span class="no">6</span>天空大气：不用 LUT，逐像素解一次单次散射</h2>
-  <p>大气模型在 <code>src/shaders/atmosphere.hlsl</code>，参数来自 cbuffer：<code>atmosphere = (地面半径 R, 大气顶半径 R<sub>top</sub>, Rayleigh 标高 H<sub>R</sub>, Mie 标高 H<sub>M</sub>)</code>。默认 <code>R = 6,371,000 m</code>、厚度 <code>100 km</code>、<code>H<sub>R</sub> = 8 km</code>、<code>H<sub>M</sub> = 1.2 km</code>（<code>render_settings.hpp</code>）。整个项目<b>没有预计算透射率/散射 LUT</b>：每个像素在自己的视线上用 16 个采样点解析积分，太阳光深再走 6 步。</p>
+  <p>大气模型在 <code>src/shaders/atmosphere.hlsl</code>，参数来自 cbuffer：<code>atmosphere = (地面半径 R, 大气顶半径 R<sub>top</sub>, Rayleigh 标高 H<sub>R</sub>, Mie 标高 H<sub>M</sub>)</code>。默认 <code>R = 6,371,000 m</code>、厚度 <code>100 km</code>、<code>H<sub>R</sub> = 8 km</code>、<code>H<sub>M</sub> = 1.2 km</code>（<code>render_settings.hpp</code>），散射强度与 Mie 各向异性 <code>g</code> 放在 <code>scatteringParams</code>（默认 1、1、0.76）。整个项目<b>没有预计算透射率/散射 LUT</b>：每个像素在自己的视线上用 16 个采样点解析积分，太阳光深再走 6 步。下面按“物理直觉 → 密度与相函数 → 一条视线的积分 → 太阳光深 → 合成”的顺序拆。</p>
 
-  <h3>6.1 物理量：两个系数、两个标高、两个相函数</h3>
-  <div class="grid2">
-    <div class="card"><span class="k">Rayleigh（空气分子）</span><h3>β<sub>R</sub> = 1e-6 × (5.802, 13.558, 33.100)</h3><p>蓝光散射是红光的 5.7 倍 → 天空为什么是蓝的、日落为什么发红。标高 8 km，密度 <code>exp(−h/H<sub>R</sub>)</code>。相函数 <code>3/16π·(1+μ²)</code>，前后对称。</p></div>
-    <div class="card"><span class="k">Mie（气溶胶）</span><h3>β<sub>M</sub> = 1e-6 × 3.996</h3><p>灰白、前向散射强。相函数用 Cornette–Shanks（<code>g = 0.76</code>），逆光时太阳周围那一圈亮晕来自它。消光里除以 0.9：假定 10% 被吸收。</p></div>
+  <div class="callout ok">
+    <b>为什么不用 LUT？不是遗漏，主要也不是精度考虑。</b>LUT 的参数空间是归一化的（海拔 h、视线与太阳的天顶角/方位角），索引都是 0~1 小数，float 足够；真正需要 DF64 的是行星尺度上的射线-球求交和径向增量，LUT 既替代不了这一步，也帮不上 6.37×10⁶ m 的抵消误差；反过来 LUT 自己还带来纹理量化、查表插值、分辨率条带等误差。<br>
+    项目不用 LUT 的实际理由是<b>取舍</b>：① 只算单次散射，就是一条 16 点积分 + 每点 6 步光深，没有需要递归查表的多次散射；② 大气厚度、标高、散射强度、g、星球 β 都能在命令行实时改（<code>render_settings.hpp</code>），烘 LUT 每改一个参数就要重烘，还要维护烘焙与运行两套代码；③ 同一份 <code>scatter()</code> 被天空、地表空气透视和云背后的空气（<code>clouds.hlsl</code>）共用，且可被精度测试逐断言验证；④ 零纹理、零显存、零采样器。代价是每像素约 270 次 <code>exp</code> 的 ALU，以及<b>物理上只有单次散射</b>——更亮的蓝天、日出前霞光、云底多次散射都缺。真要做多次散射时才会引入 LUT（例如 Hillaire 的 multi-scatter LUT）；<code>CLOUD-UPGRADE.md</code> 里也列过把天空辐照度烘成 32×8 LUT 或 SH2 的后续选项，说明这是已知的取舍点。
   </div>
-  <p>其它星球只在光谱上换系数（<code>terrainParams.x</code> 为 1 时火星偏橙：Rayleigh (2.6, 1.8, 1.15)，为 2 时另一套）。密度函数写成 <code>exp(−h/H)</code> 时，高度 h 并不直接由 <code>|p| − R</code> 得到——那正是会抵消的算法——而是传一个 <b>径向增量</b> <code>Δ = |p|² − R²</code>，再算 <code>h = Δ / (r + R)</code>（等价于 <code>r − R</code> 但分子分母同乘 <code>r + R</code>，避开了两个大数相减）。</p>
 
-  <h3>6.2 一条视线上的完整计算</h3>
+  <h3>6.1 先建立物理直觉：一束阳光进大气后去了哪</h3>
+  <p>阳光近似是白光。进入大气后同时发生两件事：<b>消光</b>（光子被空气分子或气溶胶散射出原来方向，少量被吸收）和<b>散射</b>（被偏折出去的光按“相函数”分布到各个方向，其中一部分拐进你的眼睛，就成了天空光）。消光决定“还剩多少直射光到达你”，散射决定“天空和空气本身有多亮、什么颜色”。</p>
+  <div class="grid2">
+    <div class="card"><span class="k">Rayleigh（空气分子）</span><h3>β<sub>R</sub> = 1e-6 × (5.802, 13.558, 33.100)</h3><p>散射强度 ∝ 1/λ⁴：蓝光系数是红光的 5.7 倍 → 天空为什么是蓝的、日落为什么发红。标高 8 km，密度 <code>exp(−h/H<sub>R</sub>)</code>。相函数 <code>3/16π·(1+μ²)</code>，前后对称。</p></div>
+    <div class="card"><span class="k">Mie（气溶胶）</span><h3>β<sub>M</sub> = 1e-6 × 3.996</h3><p>灰白、与波长基本无关，但前向散射极强。相函数用 Cornette–Shanks（<code>g = 0.76</code>），逆光时太阳周围那一圈亮晕来自它。消光里除以 0.9：假定 10% 被吸收、其余都散射。</p></div>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-atmoptics" style="aspect-ratio:900/300"></canvas>
+    <div class="ctl">
+      <label>大气质量 m（光线斜穿大气的倍数）</label>
+      <input id="rg-airmass" type="range" min="1" max="40" step="0.1" value="1">
+      <span class="val" id="rg-airmass-v">1.0</span>
+      <button class="btn on" id="bt-airmass-auto">自动扫过</button>
+      <span class="tag cy">用项目同一组 β<sub>R</sub>，按 T = exp(−β·H·m) 实时计算</span>
+    </div>
+    <div class="cap">左：瑞利透射率 T(λ) 随波长的曲线（对数感：四条横线 0 ~ 1）；右：上 = 直射阳光穿过整层大气后剩下的颜色，下 = 同一时刻用项目自己的 <code>scatter()</code> 朝 30° 仰角天空打一条视线算出的天空色。<b>m = 1</b> 是太阳在天顶（垂直穿过整层大气），<b>m ≈ 38</b> 是太阳贴着地平线（斜穿 38 倍空气）。蓝光先被散射完，剩下的直射光一路变黄、变橙、变红——这就是日落；散射进入你眼睛的蓝光铺满天空——这就是白天的天蓝色。</div>
+  </div>
+
+  <p>用项目自己的数字感受一下量级：550 nm 处 <code>β<sub>R</sub> = 13.558×10⁻⁶ m⁻¹</code>，垂直大气柱的光学厚度 <code>τ = β·H<sub>R</sub> = 0.108</code>，透射率 <code>T = 0.90</code>；蓝光 440 nm 的 <code>β ≈ 33×10⁻⁶</code>，同样一柱 <code>τ ≈ 0.26</code>，只剩 <code>0.77</code>；而太阳贴地时 <code>m ≈ 38</code>，蓝光 <code>τ ≈ 10</code>，<code>exp(−10) ≈ 0</code>——蓝光几乎全被散射掉了，只有红光还能直达眼睛。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-atmnumbers" style="aspect-ratio:900/330"></canvas>
+    <div class="ctl">
+      <label>大气质量 m（斜穿大气的倍数）</label>
+      <input id="rg-airmass2" type="range" min="1" max="38" step="0.1" value="1">
+      <span class="val" id="rg-airmass2-v">1.0</span>
+      <button class="btn on" id="bt-airmass2-auto">自动扫过</button>
+      <span class="tag cy">只算 Rayleigh：T = exp(−β·H<sub>R</sub>·m)，β ∝ 1/λ⁴</span>
+    </div>
+    <div class="cap">左：太阳高度随 m 变化，光线斜穿大气的路程是垂直柱的 m 倍（示意图，厚度未按比例）。右：三条代表波长各自的光学厚度 τ、透射率 T，以及光束沿路“越走越暗”的衰减条——<b>m = 38 贴地时，440 nm 蓝光走到不到一半路程就几乎全被散射掉（τ ≈ 10，T ≈ 5×10⁻⁵），只剩红光走完全程</b>。右下三色票是换一套星球 β 后、垂直一柱剩下的直射光颜色（默认地球 / 火星 preset 1 / preset 2）。</div>
+  </div>
+
+  <p>其它星球只在光谱和系数上换一套（<code>terrainParams.x</code> 为 1 时火星偏橙：Rayleigh (2.6, 1.8, 1.15)，为 2 时另一套）。密度函数写成 <code>exp(−h/H)</code> 时，高度 h 并不直接由 <code>|p| − R</code> 得到——那正是会抵消的算法——而是传一个 <b>径向增量</b> <code>Δ = |p|² − R²</code>，再算 <code>h = Δ / (r + R)</code>（等价于 <code>r − R</code>，但分子分母同乘 <code>r + R</code>，避开了两个大数相减）。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-atmdelta" style="aspect-ratio:900/310"></canvas>
+    <div class="ctl">
+      <label>高度 h（离地高度，米）</label>
+      <input id="rg-delta-h" type="range" min="0" max="200" step="0.1" value="12.3">
+      <span class="val" id="rg-delta-h-v">12.3 m</span>
+      <button class="btn on" id="bt-delta-auto">自动扫过</button>
+      <span class="tag cy">r = R + h，Δ = r² − R² = (r−R)(r+R)</span>
+    </div>
+    <div class="cap">左：几何关系（半径已放大示意）。<b>r − R 是两个 6.37×10⁶ m 量级的大数相减</b>：float32 在 6,371,000 m 附近相邻可表示数间距 0.5 m，所以直接相减得到的高度只能落在 0.5 m 的台阶上，h 只有几米时误差可达几十厘米。右：代码的做法是先拿 DF64 算出 Δ = r² − R²，再做一次除法 h = Δ/(r+R)——分子分母同乘 (r+R) 的恒等变形，没有大数相减，误差降到 10⁻⁸ m（纳米级）。</div>
+  </div>
+
+  <h3>6.2 密度剖面与相函数：高度决定“有多少空气”，角度决定“散射到哪”</h3>
+  <p>大气密度随高度指数衰减：<code>density(Δ) = (exp(−h/H<sub>R</sub>), exp(−h/H<sub>M</sub>))</code>，一次返回分子层和气溶胶层两个密度。两个标高差 6.7 倍：Rayleigh 的空气在 37 km 以下占 99%，而 Mie 的气溶胶基本挤在近地面 4 km 内。那为什么还要算到 100 km？因为太阳或视线贴着地平线斜穿时，稀薄的高层被走过几十倍的路程，“积少成多”撑起了地平线上方一直到高空的那一层薄雾。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-atmprofile" style="aspect-ratio:900/300"></canvas>
+    <div class="cap">左：两种密度随高度的衰减剖面（光标循环上扫，显示当前高度的密度值），虚线标出标高 <code>H<sub>R</sub> = 8 km</code> 与 <code>H<sub>M</sub> = 1.2 km</code>，到各自标高密度剩 1/e ≈ 0.37。右：两个相函数的极坐标图（太阳光从左侧射来），瑞利几乎各向同性、前后只差 2 倍；Cornette–Shanks Mie 在 <code>g = 0.76</code> 时前向峰约为背向的 14 倍，像手电筒一样把光集中到太阳方向。</div>
+  </div>
+
+  <div class="formula">
+    phase<sub>R</sub>(μ) = 3/(16π) · (1 + μ²)　　phase<sub>M</sub>(μ) = 3/(8π) · (1−g²)(1+μ²) / [(2+g²)(1+g²−2gμ)<sup>3/2</sup>]
+    <span class="tag">μ = dot(视线方向, 太阳方向)；代码里 μ=dot(ray, sunlight.xyz)，g=scatteringParams.z</span>
+  </div>
+  <p>μ 是视线和太阳夹角余弦。光朝太阳看时 μ 接近 1、Mie 相函数猛增 → 太阳周围一圈亮晕和金色光辉；背对太阳 μ 接近 −1、Mie 几乎为零，只剩瑞利那点对称的散射，所以背光一侧天空是更深、更均匀的蓝。两条相函数都在 <code>scatter()</code> 开头算一次，整个像素共用。</p>
+
+  <h3>6.3 一条视线上的完整计算：<code>scatter()</code> 六步</h3>
+  <p>每个像素只做一次<b>单次散射</b>：阳光在大气里被散射一次直接拐进眼睛。真实大气有多次散射，但单次散射已经给出 80% 以上的观感，而且一条积分可以直接逐像素算完，不需要查表。代码对应 <code>atmosphere.hlsl</code> 的 <code>scatter()</code>（第 150–197 行）；位置相关的运算先在 DF64 里做完，再塌缩成 float：</p>
   <ol>
-    <li><b>DF64 求交</b>：<code>dfRaySphere(planetEye(), ray, R<sub>top</sub>)</code> 拿到进/出大气顶的两个参数 t，截到 <code>[0, limit]</code>（limit 是地表距离或远平面）。</li>
-    <li><b>锚点</b>：起始点若在壳内，<code>anchor = planetEye + ray·start</code>（DF64）；否则锚点就是 <code>planetEye</code>，高度直接用 <code>dfAltitude</code> 算。之后的样本位置都写成 <code>anchor + ray·t</code>，<b>不再重建绝对坐标</b>。</li>
-    <li><b>把球面几何压成一维</b>：沿射线走 t 后的径向增量是 <code>Δ(t) = Δ₀ + t·(2·dot(anchor,ray) + t·|ray|²)</code>，带入 <code>density(Δ)</code> 即可，全程只有小数值。</li>
-    <li><b>16 点余弦采样</b>：采样边界是 <code>½(1 − cos(π i/16))</code>，中间最稀、两端最密——近地面密度高、变化快，从视线两端同时加密。每步用中点光深做衰减，累加 Rayleigh 与 Mie 的光学厚度，最后 <code>T = exp(−extinction(optical))</code>。</li>
-    <li><b>太阳方向 6 步光深</b>：从每个样本向太阳走 6 步，先解析判断是否被地面挡住（<code>sunlightDepth</code>），被挡就返回 <code>1e20</code>。</li>
-    <li><b>求和并乘 20</b>：<code>scatter = 20·(ΣR·β<sub>R</sub>·phase<sub>R</sub> + ΣM·β<sub>M</sub>·phase<sub>M</sub>)</code>。20 是艺术曝光系数，让天空亮度与太阳直射（<code>sunIrradiance = 5.65</code>）匹配。</li>
+    <li><b>DF64 求交</b>：<code>dfRaySphere(planetEye(), ray, R<sub>top</sub>, interval)</code> 在 DF64 里解 |eye + t·ray|² = R<sub>top</sub>²（<code>df64.hlsli</code> 的 <code>dfRaySphere</code>，eye 是行星中心指向镜头的 <code>planetEye</code>）。得到进/出大气顶的两个 t，截到 <code>[start, end] = [max(0, t₀), min(limit, t₁)]</code>。limit 是地表距离（命中地面时）或远平面。</li>
+    <li><b>锚点</b>：如果起点就在壳内（start = 0），锚点 <code>anchor = planetEye</code>，高度用 <code>dfAltitude</code> 算；否则在 DF64 里把视线推进到壳内第一个点 <code>anchor = planetEye + ray·start</code>，此时高度恒为 <code>R<sub>top</sub> − R</code>。之后所有采样点都写成 <code>anchor + ray·t</code>，<b>不再重建绝对坐标</b>。</li>
+    <li><b>把球面几何压成一维</b>：沿射线走 t 后的径向增量是 <code>Δ(t) = Δ₀ + t·(2·dot(anchor,ray) + t·|ray|²)</code>，只需要 <code>dot(anchor,ray)</code>、<code>dot(anchor,sun)</code> 这几个标量，代入 <code>density(Δ)</code> 即可。全程只有 10⁶ 量级的小数做加减乘。</li>
+    <li><b>16 点余弦采样</b>：把 [start, end] 按 <code>sampleEdges[i] = ½(1 − cos(π·i/16))</code> 切成 16 段、每段取中点。两端（近地面、大气顶）步长最小、中间最疏——密度在两端变化最快，同时加密两头。</li>
+    <li><b>每段的透过率</b>：第 i 段的衰减来自三部分光学厚度之和——之前走过的视线 <code>optical</code>、当前段的一半 <code>local·0.5</code>、以及从该点朝太阳的 <code>sunlightDepth()</code>（6 步）。三通道分别 <code>exp(−extinction(...))</code> 得到 attenuation，再分别累加 <code>sumR += att·local.x</code>、<code>sumM += att·local.y</code>（Rayleigh 用分子密度、Mie 用气溶胶密度）。最后 <code>T = exp(−extinction(光学厚度之和))</code>。</li>
+    <li><b>求和并乘 20</b>：<code>scatter = 20·(sumR·β<sub>R</sub>·phase<sub>R</sub> + sumM·β<sub>M</sub>·phase<sub>M</sub>)</code>。20 是艺术曝光系数，让天空亮度与太阳直射（<code>sunIrradiance = 5.65</code>，见 <code>sky_lighting.hlsli</code>）匹配。</li>
   </ol>
+
+  <div class="formula">
+    L<sub>in</sub>(ray) = 20 · Σ<sub>i=1..16</sub> [ e<sup>−τ(optical<sub>i−1/2</sub> + S<sub>i</sub>)</sup> · ( dens<sub>R,i</sub>·Δl<sub>i</sub>·β<sub>R</sub>·phase<sub>R</sub> + dens<sub>M,i</sub>·Δl<sub>i</sub>·β<sub>M</sub>·phase<sub>M</sub> ) ]　,　T = e<sup>−τ(optical<sub>16</sub>)</sup>
+    <span class="tag">S<sub>i</sub> = sunlightDepth(采样点)（6 步光深）；extinction(optical) = β<sub>R</sub>·optical.x + (β<sub>M</sub>/0.9)·optical.y</span>
+  </div>
 
   <div class="box">
     <canvas class="cv" id="cv-sky" style="aspect-ratio:900/330"></canvas>
@@ -407,17 +492,43 @@ Surface <span class="f">surfaceVS</span>(float3 hi : POSITION0, float3 lo : POSI
       <input id="rg-sun" type="range" min="-6" max="60" step="0.5" value="18">
       <span class="val" id="rg-sun-v">18.0°</span>
       <button class="btn on" id="bt-sun-auto">自动扫过</button>
+    </div>
+    <div class="ctl">
+      <label>镜头海拔</label>
+      <input id="rg-sky-alt" type="range" min="0" max="120" step="0.5" value="14">
+      <span class="val" id="rg-sky-alt-v">14.0 km</span>
       <span class="tag cy">此图在浏览器里跑同一套 scatter() 公式（JS 版，150×75 采样）</span>
     </div>
-    <div class="cap">按 <code>atmosphere.hlsl</code> 的 <code>scatter()</code> 逐像素移植：Rayleigh + Cornette–Shanks Mie、16 点余弦采样、6 步太阳光深。拖动太阳高度角观察：高太阳时天顶蓝、地平线发白；太阳贴地时整条视线被长光程染红，背光侧过渡到深蓝紫。真实引擎里同一公式在每个像素上每帧实时跑。</div>
+    <div class="cap">按 <code>atmosphere.hlsl</code> 的 <code>scatter()</code> 逐像素移植：Rayleigh + Cornette–Shanks Mie、16 点余弦采样、6 步太阳光深；每帧按 150×75 采样实时渲染。拖动<b>太阳高度角</b>：高太阳时天顶蓝、地平线发白；太阳贴地时整条视线被长光程染红，背光侧过渡到深蓝紫，落到 −6° 以下太阳圆盘消失、天顶转入暮光。拖动<b>镜头海拔</b>：从地面升到 100 km 以上，大气壳越来越薄、天空由蓝变深再变黑；贴近地平线时能看到大气顶弯成一道弧线。真实引擎里同一公式在 1920×1080 每个像素上每帧实时跑。</div>
   </div>
 
   <div class="box">
     <canvas class="cv" id="cv-atmogeo" style="aspect-ratio:900/280"></canvas>
-    <div class="cap">一条视线上 16 个采样点在球壳里的位置（为看清，把 100 km 厚度按 0.5 px/km 画）。小点 = 采样点，越靠近地面与大气顶越密；白色光标 = 当前步进到第 i 个采样；右侧框 = 累计透射率 T = exp(−τ) 随样本数下降。太阳在右上方（仰角 28°），被行星挡住的样本会被 <code>sunlightDepth</code> 判为地面遮挡（光深 = 1e20）。</div>
+    <div class="cap">一条视线上 16 个采样点在球壳里的位置（为看清，把 100 km 厚度按 0.5 px/km 画）。小点 = 采样点，越靠近地面与大气顶越密（余弦采样 <code>½(1−cos(πi/16))</code>）；白色光标 = 当前步进到第 i 个采样；右侧框 = 累计透射率 T = exp(−τ) 随样本数下降。太阳在右上方（仰角 28°），被行星挡住的样本会被 <code>sunlightDepth</code> 判为地面遮挡（光深 = 1e20）。</div>
   </div>
 
-  <h3>6.3 天空、地表、空气透视如何合在一起</h3>
+  <h3>6.4 太阳光深：从每个采样点再朝太阳走 6 步，以及“被行星挡住”怎么判</h3>
+  <p>只算视线上的光学厚度还不够：视线中段的空气受到多少阳光，取决于太阳光从大气顶到该点之间又被衰减了多少。这就是 <code>sunlightDepth(radiusDelta, sunProjection, sunLengthSquared, topDelta)</code>（<code>atmosphere.hlsl:129-146</code>）。它同样只用径向增量 <code>Δ</code>：</p>
+  <ul>
+    <li><b>先解析判遮挡</b>：把该点朝太阳方向延伸，用二次方程判别式 <code>groundDisc = sunProjection² − sunLengthSquared·Δ</code>。当 <code>Δ &gt; 0</code>（在地面之上）、<code>sunProjection &lt; 0</code>（太阳在点的“下方/背向”）、<code>groundDisc ≥ 0</code>（射线穿过行星球体）且 <code>Δ &gt; 0.01·(√groundDisc − sunProjection)</code>（离地够高、不是贴着地面的数值噪声）时，直接返回 <code>float2(1e20, 1e20)</code>。1e20 塞进 <code>exp(−τ)</code> 就是 0：这个采样点完全晒不到太阳。注意这个判据不是“太阳在地平线以下”，而是要低于<b>当地的</b>地平线（含高度带来的俯角）——所以高空的点比地面晚几百秒才进入阴影。</li>
+    <li><b>再解析求上限</b>：<code>toTop = Δ − topDelta</code> 是到大气顶的径向增量，同一套二次公式给出从该点到大气顶的太阳方向距离。太阳在下方且 <code>topDisc &lt; 0</code> 时返回 0（去大气顶的光程为 0）。</li>
+    <li><b>6 步中点积分</b>：把这段距离 <code>distance</code> 均分 6 份，每步在中点 <code>t = (i+0.5)·step</code> 处取 <code>density(Δ + t(2·sunProjection + sunLengthSquared·t))</code>，累加乘 <code>step</code> 即为太阳方向的光学厚度。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-sunshadow" style="aspect-ratio:900/230"></canvas>
+    <div class="ctl">
+      <label>太阳仰角（相对地面点地平线）</label>
+      <input id="rg-sunshadow-el" type="range" min="-14" max="14" step="0.5" value="3">
+      <span class="val" id="rg-sunshadow-el-v">3.0°</span>
+      <button class="btn on" id="bt-sunshadow-auto">自动扫过</button>
+      <span class="tag am">橙 = 亮（光深有限）；暗蓝 = 被行星遮挡（光深 = 1e20）</span>
+    </div>
+    <div class="cap">把 15 km 高空的一排采样点（地球曲率放大示意）放进地球截面：每个点用 <code>sunlightDepth</code> 的 <code>groundDisc</code> 判据实时求它有没有被行星挡住。<b>太阳降到地平线以下后，低处先变暗，高处的点因为“站得高看得远”还能多晒一段时间</b>——这条斜着扫过天空的明暗交界就是暮光带（地球本影的边缘），也让 <code>scatter()</code> 里高空与低空的颜色在日落时自然分层。右侧箭头表示太阳光方向，虚线是每个点的太阳方向光线。</div>
+  </div>
+
+  <h3>6.5 合成：天空、地表、空气透视如何合在一起</h3>
+  <p>同一套 <code>scatter()</code> 在 <code>deferred.hlsl</code> 的 <code>deferredPS</code> 里只被调用一次，但根据深度缓冲分两种用法：<b>没有几何的像素</b>（远景天空）直接返回天空辐射；<b>有几何的像素</b>把地表着色结果乘上透射率、加上空气内散射（空气透视），再交给云合成。</p>
   <pre><span class="c">// deferred.hlsl:131 —— 没有几何时画天空</span>
 float3 <span class="f">skyRadiance</span>(float3 ray) {
     float2 ground;
@@ -425,21 +536,42 @@ float3 <span class="f">skyRadiance</span>(float3 ray) {
     float3 T;
     float3 inscatter = <span class="f">scatter</span>(<span class="f">planetEye</span>(), ray, hit ? ground.x : projection.w, T);
     float3 background = hit ? 0 : float3(0.0008, 0.0012, 0.002);                 <span class="c">// 夜空底色</span>
-    if (!hit) background += 20 * <span class="f">smoothstep</span>(cos(0.0048), cos(0.0044), <span class="f">dot</span>(ray, sunlight.xyz)); <span class="c">// 太阳圆盘</span>
+    if (!hit) background += 20 * <span class="f">smoothstep</span>(cos(0.0048), cos(0.0044), <span class="f">dot</span>(ray, sunlight.xyz)); <span class="c">// 太阳圆盘（约 0.25° 半径）</span>
     return background * T + inscatter;
 }
 <span class="c">// deferred.hlsl:219 —— 有几何时：地表辐射 × 透射率 + 空气内散射（= 空气透视）</span>
 float3 inscatter = <span class="f">scatter</span>(<span class="f">planetEye</span>(), viewDirection, airDistance, transmittance);
 inscatter = <span class="f">crepuscularInscatter</span>(inscatter, viewDirection, airDistance, pixel);   <span class="c">// 云影里的体积光束</span>
 radiance * transmittance + inscatter</pre>
+  <p>注意两个细节。其一，天空不是单独一遍渲染，而是在同一个全屏三角形（<code>skyVS</code> 输出覆盖屏幕的三角形，<code>clip.z = 0</code>）里由 <code>deferredPS</code> 按像素判断深度 <code>depth &lt;= 0</code> 后走 <code>skyRadiance</code> 分支（reverse-Z 下 0 就是远平面/天空，见第 5 节）——所以每个天空像素只跑一次 <code>scatter()</code>。其二，<code>background * T + inscatter</code> 里 <code>background</code> 只有太阳圆盘和夜空底色，<code>T</code> 负责日食、月食般把星体压暗；命中地面时 <code>background = 0</code>，地表本身由几何通道单独画。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-compositepipe" style="aspect-ratio:900/250"></canvas>
+    <div class="cap">一个像素从 G-buffer 走到最终画面的完整顺序：<b>depth ≤ 0 的天空像素</b>走上面支路（夜空底色/太阳圆盘 × T + 天空内散射）；<b>depth > 0 的地表像素</b>走下面支路（PBR 着色得到 L → 乘空气透射率 T、加空气内散射 inscatter）。两条支路都还不是终点：返回前统一进入 <code>compositeLandscapeAir()</code>——先用云层的预乘透明度把云叠到空气之上（<code>cloud premult + α·背景</code>），再按镜头与云层的高低叠峡谷雾/高山薄雾；最后 <code>tonemapPS()</code> 做曝光与 ACES。也就是说<b>大气不是最后盖一层滤镜，而是在 deferredPS 里就乘进每个像素的地表/天空颜色，云在它之后才叠上去</b>。</div>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-aerial" style="aspect-ratio:900/320"></canvas>
+    <div class="ctl">
+      <label>查看哪一座山脊</label>
+      <input id="rg-aerial-dist" type="range" min="0" max="4" step="1" value="2">
+      <span class="val" id="rg-aerial-dist-v">25 km</span>
+      <button class="btn on" id="bt-aerial-split">分屏对比（无大气 | 合成后）</button>
+      <button class="btn on" id="bt-aerial-auto">自动轮播</button>
+      <span class="tag cy">同一套 scatter() 分别对“看山”和“看天”各算一次</span>
+    </div>
+    <div class="cap">画面里同时有 5 条不同距离的山脊（2 / 8 / 25 / 70 / 200 km），全部用 <code>L·T + inscatter</code> 实时算出。左半边关掉大气，只画地表辐射 <b>L</b>；右半边是合成后的真实结果 <b>L·T + 内散射</b>。<b>近山（2 km）T 接近 1，颜色几乎不变；越远 T 越小，山体被蓝白色的 inscatter 洗淡；最远的 200 km 山脊 T≈0，只剩空气自己的颜色，和天空几乎分不开。</b>右侧把当前选中山脊的四步拆开：L（地表辐射）、T（透射率）、inscatter（内散射）、L·T + inscatter（合成结果）。</div>
+  </div>
+
+  <p>还有一层薄的体积光：<code>crepuscularInscatter()</code>（<code>clouds_composite.hlsl:48</code>）只在云层存在、镜头低于云底、白天且 <code>airDistance ≥ 250 m</code> 时启用：沿视线取 6 个平方分布的抖动样本（最远 22 km），每点用 <code>cloudGroundShadow(p)</code> 查它是否落在云影里，得到“这条视线上的空气平均被照亮了多少”<code>airLit</code>；再用 <code>pow(μ,4.5)·0.62 + pow(μ,16)·0.85</code> 的前向瓣把云缝漏下的阳光加成金色光束，同时把云影下的空气压暗（<code>shadowMod</code>）。云自己还没画，云影已经先作用在空气上了。</p>
 
   <div class="grid2">
-    <div class="card"><span class="k">天空环境光 skyIrradiance</span><h3>低频近似，不查表</h3><p><code>sky_lighting.hlsli:33</code>：用相机相对坐标重建成行星局部坐标 → 由海拔与太阳高度算大气柱 <code>exp(−h/H)·H</code> → 分子/气溶胶两层吸收 → 半球因子混合天顶与地平线颜色 → 再按粗糙度与 Fresnel 加一层天空反射。开关是 <code>debugLighting.y</code>（<code>skyLightEnabled</code>）。</p></div>
+    <div class="card"><span class="k">天空环境光 skyIrradiance</span><h3>低频近似，不查表</h3><p><code>sky_lighting.hlsli:33</code>：用相机相对坐标重建成行星局部坐标 → 由海拔与太阳高度算大气柱 <code>exp(−h/H)·H</code> → 分子/气溶胶两层吸收 <code>1−exp(−β·column·k)</code> → 半球因子混合天顶与地平线颜色 → 再按粗糙度与 Fresnel 加一层天空反射。开关是 <code>debugLighting.y</code>（<code>skyLightEnabled</code>）。</p></div>
     <div class="card"><span class="k">地形弦下垂修正</span><h3>远处用参考球而不是网格深度</h3><p>行星网格是弦，会略低于参考球。像素着色器在远处取参考球与视线的交点作为 <code>airDistance</code>（<code>deferred.hlsl:170-176</code>），近处再淡回真实网格深度。</p></div>
   </div>
 
   <div class="callout">
-    <p><strong>代价与取舍：</strong>每像素 16 次（密度 + 6 步太阳光深）× 每步 3 通道 exp，在 1080p 下是不小的 ALU 开销；换来的是任意太阳角度、任意星球参数、任意大气厚度都无需重烘 LUT，也不会出现 LUT 的带状/分辨率问题。远处被云遮住的部分仍会先算一次 skyRadiance，云合成时再用云的透过率压掉。</p>
+    <p><strong>代价与取舍：</strong>每像素 16 个样本，每个样本含 2 次密度 exp + 6 步太阳光深（12 次 exp）+ 3 通道衰减 exp，合计约 270 次 exp，在 1080p 下是不小的 ALU 开销（但全是标量运算、没有纹理采样、不吃显存带宽）；换来的是任意太阳角度、任意星球参数、任意大气厚度都无需重烘 LUT，也不会出现 LUT 的带状/分辨率问题。远处被云遮住的部分仍会先算一次 skyRadiance，云合成时再用云的透过率压掉。</p>
   </div>
 </section>
 
@@ -936,6 +1068,61 @@ run('cv-relative',function(g,W,H,t){
   txt(g,'摄像机世界坐标 = 6,371,000 + '+camOff.toFixed(2)+' m',W/2,H-5,'#6f8496',11.5,500,'center');
 });
 
+/* ========== 5b. reverse-Z 深度精度 ========== */
+var rzAuto=true;
+run('cv-reversez',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var NZ=0.05, FZ=20000, LMIN=-1, LMAX=Math.log10(FZ);
+  if(rzAuto){ var lga=LMIN+(LMAX-LMIN)*(0.5-0.5*Math.cos(t*0.42)); $('rg-revz').value=lga.toFixed(2); }
+  var lg=parseFloat($('rg-revz').value), zc=Math.pow(10,lg);
+  $('rg-revz-v').textContent=zc<1?zc.toFixed(2)+' m':(zc<1000?zc.toFixed(0)+' m':(zc/1000).toFixed(2)+' km');
+  function dRev(z){ return Math.min(1,NZ/z); }
+  function dStd(z){ if(z<=NZ) return 0; return FZ*(z-NZ)/((FZ-NZ)*z); }
+  function ulpF(v){ if(v<=1e-38) return 1e-45; return Math.pow(2,Math.floor(Math.log2(v))-23); }
+  function stepRev(z){ if(z<=NZ*1.0001) return 0; var d=dRev(z); return ulpF(d)*z*z/NZ; }
+  function stepStd(z){ if(z<=NZ*1.0001) return 0; var d=dStd(z); return ulpF(d)*z*z*(FZ-NZ)/(FZ*NZ); }
+  function sup(n){ return String(n).replace('-','⁻').replace(/[0-9]/g,function(d){return '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d];}); }
+  function sci(v){ if(v<=0) return '0'; var e=Math.floor(Math.log10(v)), m=v/Math.pow(10,e); return m.toFixed(1)+'×10'+sup(e); }
+  // 左图：深度值 d
+  var LX0=58,LX1=414,LY0=44,LY1=H-92;
+  function lx(z){ return LX0+(Math.log10(z)-LMIN)/(LMAX-LMIN)*(LX1-LX0); }
+  function ly(d){ return LY1-d*(LY1-LY0); }
+  for(var k=0;k<=4;k++){ var dy=LY1-k/4*(LY1-LY0); line(g,LX0,dy,LX1,dy,k%2?'#121b25':'#1b2633',1); txt(g,(k/4).toFixed(2),LX0-8,dy+4,C.dim,10.5,500,'right'); }
+  var xt=[['0.1 m',-1],['1 m',0],['10 m',1],['100 m',2],['1 km',3],['10 km',4]];
+  for(var q=0;q<xt.length;q++){ var tx=lx(Math.pow(10,xt[q][1])); line(g,tx,LY0,tx,LY1,'#121b25',1); txt(g,xt[q][0],tx,LY1+17,C.dim,10.5,500,'center'); }
+  txt(g,'深度缓冲里存的值 d（0=远/天空，1=近平面）',LX0,LY0-16,C.dim,11.5,700);
+  function curve(fn,col,lw,dash){ g.strokeStyle=col; g.lineWidth=lw; g.setLineDash(dash||[]); g.beginPath(); var st=true; for(var i=0;i<=240;i++){ var l2=LMIN+(LMAX-LMIN)*i/240, zz=Math.pow(10,l2), dd=fn(zz); if(!isFinite(dd)){st=true;continue;} var xx=lx(zz), yy=ly(Math.max(0,Math.min(1,dd))); if(st){g.moveTo(xx,yy);st=false;} else g.lineTo(xx,yy); } g.stroke(); g.setLineDash([]); }
+  curve(dStd,C.am,2.4); curve(dRev,C.cy,2.8);
+  txt(g,'reverse-Z：d = near / z（贴近 0 侧）',LX1,LY0+44,C.cy,11.5,700,'right');
+  txt(g,'标准 Z：d → 1 挤在顶部',LX1,LY1-14,C.am,11.5,700,'right');
+  // 光标
+  var cx=lx(zc); line(g,cx,LY0,cx,LY1,'rgba(255,255,255,.35)',1,[3,3]);
+  dot(g,cx,ly(dRev(zc)),4.5,C.cy); dot(g,cx,ly(dStd(zc)),4.5,C.am);
+  // 右图：float32 量化台阶 Δz（log-log）
+  var RX0=492,RX1=W-30,RY0=44,RY1=H-92;
+  var YMIN=-10, YMAX=3;
+  function rx(z){ return RX0+(Math.log10(z)-LMIN)/(LMAX-LMIN)*(RX1-RX0); }
+  function ry(v){ return RY1-(Math.log10(v)-YMIN)/(YMAX-YMIN)*(RY1-RY0); }
+  for(var e=YMIN;e<=YMAX;e+=2){ var yy=ry(Math.pow(10,e)); line(g,RX0,yy,RX1,yy,e%4===0?'#1b2633':'#121b25',1); txt(g,'10'+sup(e)+' m',RX0-8,yy+4,C.dim,10,500,'right'); }
+  for(var q=0;q<xt.length;q++){ var tx=rx(Math.pow(10,xt[q][1])); line(g,tx,RY0,tx,RY1,'#121b25',1); txt(g,xt[q][0],tx,RY1+17,C.dim,10.5,500,'center'); }
+  txt(g,'float32 深度量化一步对应多少米（越小越精确）',RX0,RY0-16,C.dim,11.5,700);
+  function curve2(fn,col,lw,dash){ g.strokeStyle=col; g.lineWidth=lw; g.setLineDash(dash||[]); g.beginPath(); var st=true; for(var i=0;i<=240;i++){ var l2=LMIN+0.05+(LMAX-LMIN-0.05)*i/240, zz=Math.pow(10,l2), v=fn(zz); if(!(v>0)||!isFinite(v)){st=true;continue;} var xx=rx(zz), yy=ry(Math.max(Math.pow(10,YMIN),Math.min(Math.pow(10,YMAX),v))); if(st){g.moveTo(xx,yy);st=false;} else g.lineTo(xx,yy); } g.stroke(); g.setLineDash([]); }
+  curve2(stepStd,C.am,2.4); curve2(stepRev,C.cy,2.8);
+  var crx=rx(zc); line(g,crx,RY0,crx,RY1,'rgba(255,255,255,.35)',1,[3,3]);
+  var sr=Math.max(1e-12,stepRev(zc)), ss=Math.max(1e-12,stepStd(zc));
+  dot(g,crx,ry(Math.max(Math.pow(10,YMIN),Math.min(Math.pow(10,YMAX),sr))),4.5,C.cy);
+  dot(g,crx,ry(Math.max(Math.pow(10,YMIN),Math.min(Math.pow(10,YMAX),ss))),4.5,C.am);
+  // 底部读数
+  var BY=H-40;
+  g.fillStyle='rgba(79,195,247,.10)'; g.beginPath(); g.roundRect(30,BY-18,398,40,7); g.fill();
+  g.fillStyle='rgba(255,183,77,.10)'; g.beginPath(); g.roundRect(452,BY-18,W-482,40,7); g.fill();
+  txt(g,'reverse-Z  d = '+dRev(zc).toFixed(4)+'，Δz ≈ '+sci(sr)+' m',42,BY+2,C.cy,11.5,700);
+  txt(g,'标准 Z  d = '+dStd(zc).toFixed(4)+'，Δz ≈ '+sci(ss)+' m',464,BY+2,C.am,11.5,700);
+  txt(g,'同一距离下 reverse-Z 精确约 '+sci(Math.max(1,ss/sr))+' 倍',W-36,BY+3,C.gr,11,700,'right');
+});
+$('bt-revz-auto').addEventListener('click',function(){ rzAuto=!rzAuto; this.classList.toggle('on',rzAuto); });
+$('rg-revz').addEventListener('input',function(){ rzAuto=false; $('bt-revz-auto').classList.remove('on'); });
+
 /* ========== 6. 大气：逐像素单次散射（JS 移植） ========== */
 var R0=6371000, RT0=6471000, HR=8000, HM=1200;
 var BR=[5.802e-6,13.558e-6,33.1e-6], BM=[3.996e-6,3.996e-6,3.996e-6], GM=0.76;
@@ -979,7 +1166,7 @@ function scatterJS(ex,ey,ez,rx,ry,rz,sun,limit){
 }
 var skyW=150, skyH=75, skyOff=document.createElement('canvas'); skyOff.width=skyW; skyOff.height=skyH;
 var skyOC=skyOff.getContext('2d'), skyImg=skyOC.createImageData(skyW,skyH);
-var sunAuto=true, lastSun=-999, lastSkyEl=18, skyAlt=250;
+var sunAuto=true, lastSun=-999, lastSkyEl=18, lastSkyAlt=14000;
 function renderSky(elDeg,altM){
   var el=elDeg*Math.PI/180, eyeY=R0+altM, sun=[0,Math.sin(el),Math.cos(el)];
   var data=skyImg.data, A0=-1.18, A1=1.18, E0=-0.035, E1=1.54;
@@ -1016,7 +1203,9 @@ run('cv-sky',function(g,W,H,t){
     $('rg-sun').value=el.toFixed(1); $('rg-sun-v').textContent=el.toFixed(1)+'°';
   }
   var elDeg=parseFloat($('rg-sun').value);
-  if(Math.abs(elDeg-lastSkyEl)>0.35) renderSky(elDeg,skyAlt);
+  var altKm=parseFloat($('rg-sky-alt').value);
+  $('rg-sky-alt-v').textContent=altKm.toFixed(1)+' km';
+  if(Math.abs(elDeg-lastSkyEl)>0.35||Math.abs(altKm*1000-lastSkyAlt)>80){ renderSky(elDeg,altKm*1000); lastSkyAlt=altKm*1000; }
   var DX=34,DY=18,DW=W-68,DH=H-52;
   g.imageSmoothingEnabled=true;
   g.drawImage(skyOff,0,0,skyW,skyH,DX,DY,DW,DH);
@@ -1025,13 +1214,465 @@ run('cv-sky',function(g,W,H,t){
   var sx=DX+DW*0.5;
   var sy=DY+DH*(1-((elDeg*Math.PI/180)-(-0.035))/1.575);
   if(sy>DY&&sy<DY+DH){ g.strokeStyle='#fff'; g.lineWidth=1.5; g.beginPath(); g.arc(sx,sy,11,0,6.2832); g.stroke(); txt(g,'太阳',sx+16,sy+4,'#fff',11.5,700); }
-  txt(g,'太阳高度角 '+elDeg.toFixed(1)+'°',DX+10,DY+20,'rgba(255,255,255,.85)',12,700);
+  txt(g,'太阳高度角 '+elDeg.toFixed(1)+'°　镜头海拔 '+altKm.toFixed(1)+' km（大气顶 100 km）',DX+10,DY+20,'rgba(255,255,255,.85)',12,700);
   txt(g,'天顶',DX+10,DY+DH*0.5,'rgba(255,255,255,.45)',11);
   txt(g,'地平线',DX+10,DY+DH-10,'rgba(255,255,255,.55)',11);
   txt(g,'← 视线方位角相对太阳：左 −68°　右 +68° →',DX+DW-10,DY+DH-10,'rgba(255,255,255,.55)',11,500,'right');
 });
 $('bt-sun-auto').addEventListener('click',function(){ sunAuto=!sunAuto; this.classList.toggle('on',sunAuto); });
 $('rg-sun').addEventListener('input',function(){ sunAuto=false; $('bt-sun-auto').classList.remove('on'); });
+
+/* ========== 6a. 大气光学：光程与颜色 ========== */
+function wl2rgb(w){
+  var r=0,gg=0,b=0;
+  if(w<440){ r=-(w-440)/60; b=1; }
+  else if(w<490){ gg=(w-440)/50; b=1; }
+  else if(w<510){ gg=1; b=-(w-510)/20; }
+  else if(w<580){ r=(w-510)/70; gg=1; }
+  else if(w<645){ r=1; gg=-(w-645)/65; }
+  else { r=1; }
+  var f=1;
+  if(w<420) f=0.35+0.65*(w-380)/40; else if(w>690) f=0.35+0.65*(780-w)/90;
+  return [Math.pow(Math.max(0,r*f),0.85),Math.pow(Math.max(0,gg*f),0.85),Math.pow(Math.max(0,b*f),0.85)];
+}
+function cssRGB(c,k){ function ch(v){ v=Math.max(0,Math.min(1,v*k)); return Math.round(255*Math.pow(v,1/2.2)); } return 'rgb('+ch(c[0])+','+ch(c[1])+','+ch(c[2])+')'; }
+var airAuto=true;
+run('cv-atmoptics',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(airAuto){ var ma=1+39*(0.5-0.5*Math.cos(t*0.55)); $('rg-airmass').value=ma.toFixed(1); }
+  var m=parseFloat($('rg-airmass').value);
+  $('rg-airmass-v').textContent=m.toFixed(1);
+  var el=Math.asin(Math.min(1,1/m))*180/Math.PI;
+  txt(g,'大气质量 m = '+m.toFixed(1)+'（≈ 太阳高度 '+el.toFixed(1)+'°）',32,30,C.txt,13.5,700);
+  var X0=60,X1=Math.min(548,W-330),Y0=68,Y1=H-44;
+  for(var k=0;k<=4;k++){ var ty=Y1-k/4*(Y1-Y0); line(g,X0,ty,X1,ty,k%2?'#121b25':'#1b2633',1); txt(g,(k/4).toFixed(2).replace(/0$/,''),X0-8,ty+4,C.dim,10.5,500,'right'); }
+  txt(g,'波长 (nm)',X1,Y1+30,C.dim,11.5,500,'right');
+  for(var wv=400;wv<=700;wv+=50){ var tx=X0+(wv-400)/300*(X1-X0); line(g,tx,Y1,tx,Y1+4,'#3a4d60',1); txt(g,String(wv),tx,Y1+18,C.dim,10.5,500,'center'); }
+  var prev=null;
+  for(var wl=400;wl<=700;wl+=1){
+    var beta=BR[1]*Math.pow(550/wl,4), T=Math.exp(-beta*HR*m);
+    var x=X0+(wl-400)/300*(X1-X0), y=Y1-T*(Y1-Y0);
+    if(prev){ g.strokeStyle=cssRGB(wl2rgb(wl),1.25); g.lineWidth=2.8; g.beginPath(); g.moveTo(prev[0],prev[1]); g.lineTo(x,y); g.stroke(); }
+    prev=[x,y];
+  }
+  txt(g,'瑞利透射率 T(λ) = exp(−β(λ)·H_R·m)',X0,Y0-12,C.dim,11.5,500);
+  // 三条代表性波长读数
+  var wls=[680,550,440], names=['R 680nm','G 550nm','B 440nm'], cols=[C.pk,C.gr,C.cy];
+  for(var i=0;i<3;i++){ var bb=BR[1]*Math.pow(550/wls[i],4), Tt=Math.exp(-bb*HR*m), xd=X0+(wls[i]-400)/300*(X1-X0), yd=Y1-Tt*(Y1-Y0); dot(g,xd,yd,4,cols[i]); txt(g,names[i]+'  T='+Tt.toFixed(3),xd+8,yd-8+(i===2?14:0),cols[i],11,700); }
+  // 右：两个色票
+  var RX=Math.max(X1+40,W-300), sumT=[0,0,0], sumS=[0,0,0], sumW=[0,0,0];
+  for(var w2=400;w2<=700;w2+=1){ var c2=wl2rgb(w2), b2=BR[1]*Math.pow(550/w2,4), T2=Math.exp(-b2*HR*m); for(var ch=0;ch<3;ch++){ sumT[ch]+=c2[ch]*T2; sumS[ch]+=c2[ch]*(1-T2); sumW[ch]+=c2[ch]; } }
+  var avgT=[sumT[0]/sumW[0],sumT[1]/sumW[1],sumT[2]/sumW[2]];
+  // 天空色：用项目同一套 scatterJS 朝 30° 仰角、相对太阳方位 75° 的方向打一条视线实时算
+  var elS=Math.asin(Math.min(1,1/m)), sv=[0,Math.sin(elS),Math.cos(elS)];
+  var azS=75*Math.PI/180, elR=30*Math.PI/180;
+  var rvx=Math.sin(azS)*Math.cos(elR), rvy=Math.sin(elR), rvz=Math.cos(azS)*Math.cos(elR);
+  var skyC=scatterJS(0,R0+2,0,rvx,rvy,rvz,sv,1e8);
+  var skyRGB=skyC?skyC.rgb:[0.0008,0.0012,0.002];
+  function dispTone(c){ function ch(v){ return Math.round(255*Math.pow(Math.max(0,Math.min(1,1-Math.exp(-v*0.72))),1/2.2)); } return 'rgb('+ch(c[0])+','+ch(c[1])+','+ch(c[2])+')'; }
+  g.fillStyle='rgb('+Math.round(255*Math.pow(avgT[0],1/2.2))+','+Math.round(255*Math.pow(avgT[1],1/2.2))+','+Math.round(255*Math.pow(avgT[2],1/2.2))+')'; g.beginPath(); g.roundRect(RX,52,150,50,8); g.fill();
+  g.strokeStyle=C.line; g.lineWidth=1; g.stroke();
+  txt(g,'穿过大气后剩下的直射阳光',RX+162,70,C.txt,11.5,700);
+  txt(g,'（到达地面的太阳颜色）',RX+162,88,C.dim,10.5,500);
+  g.fillStyle=dispTone(skyRGB); g.beginPath(); g.roundRect(RX,126,150,50,8); g.fill(); g.stroke();
+  txt(g,'同一时刻的天空颜色',RX+162,144,C.txt,11.5,700);
+  txt(g,'（scatter() 实时算的 30° 仰角天空光）',RX+162,162,C.dim,10.5,500);
+  txt(g,'蓝光 β 是红光的 5.7 倍 →',RX,200,C.cy,12.5,700);
+  txt(g,'白天：散射出去的蓝光铺满天空 → 天蓝',RX,220,C.dim,11.5,500);
+  txt(g,'傍晚：m 变大，蓝光先在长光程里散完，',RX,240,C.dim,11.5,500);
+  txt(g,'剩下的直射光发红 → 红日落；天空转深',RX,258,C.am,11.5,700);
+});
+$('bt-airmass-auto').addEventListener('click',function(){ airAuto=!airAuto; this.classList.toggle('on',airAuto); });
+$('rg-airmass').addEventListener('input',function(){ airAuto=false; $('bt-airmass-auto').classList.remove('on'); });
+
+/* ========== 6a-2. 用数字感受量级：m、τ、T ========== */
+var numAuto=true;
+run('cv-atmnumbers',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(numAuto){ var ma=1+37*(0.5-0.5*Math.cos(t*0.5)); $('rg-airmass2').value=ma.toFixed(1); }
+  var m=parseFloat($('rg-airmass2').value);
+  $('rg-airmass2-v').textContent=m.toFixed(1);
+  var el=Math.asin(Math.min(1,1/m));
+  var elDeg=el*180/Math.PI;
+  txt(g,'大气质量 m = '+m.toFixed(1)+'（≈ 太阳高度 '+elDeg.toFixed(1)+'°）',24,26,C.txt,13.5,700);
+  // 左：行星弧 + 太阳 + 斜穿光路
+  var ox=178, oy=452, Rg=282, hAtm=34;
+  function gy(x,rr){ var dx=x-ox; return oy-Math.sqrt(Math.max(0,rr*rr-dx*dx)); }
+  g.beginPath(); for(var x=12;x<=344;x+=6) x===12?g.moveTo(x,gy(x,Rg)):g.lineTo(x,gy(x,Rg)); g.lineTo(344,H); g.lineTo(12,H); g.closePath(); g.fillStyle='#0c141d'; g.fill(); g.strokeStyle='#31465a'; g.lineWidth=1.6; g.beginPath(); for(var x=12;x<=344;x+=6){ x===12?g.moveTo(x,gy(x,Rg)):g.lineTo(x,gy(x,Rg)); } g.stroke();
+  // 大气层带
+  g.beginPath(); for(var x=12;x<=344;x+=6) x===12?g.moveTo(x,gy(x,Rg+hAtm)):g.lineTo(x,gy(x,Rg+hAtm)); for(var x=344;x>=12;x-=6) g.lineTo(x,gy(x,Rg)); g.closePath(); g.fillStyle='rgba(79,195,247,.07)'; g.fill();
+  g.strokeStyle='rgba(79,195,247,.35)'; g.lineWidth=1; g.setLineDash([5,4]); g.beginPath(); for(var x=12;x<=344;x+=6){ x===12?g.moveTo(x,gy(x,Rg+hAtm)):g.lineTo(x,gy(x,Rg+hAtm)); } g.stroke(); g.setLineDash([]);
+  var obx=ox, oby=gy(ox,Rg);
+  txt(g,'大气顶（100 km，厚度示意）',16,gy(16,Rg+hAtm)-8,C.cy,10.5,500);
+  txt(g,'地面',16,gy(16,Rg)+18,C.dim,10.5,500);
+  var dirx=Math.cos(el), diry=-Math.sin(el);
+  // 太阳必须画在大气顶之外：求视线与大气外球面的交点距离，再把太阳放到交点外 22 px
+  var sinEl=Math.sin(el);
+  var rayExit=-Rg*sinEl+Math.sqrt(Rg*Rg*sinEl*sinEl+2*Rg*hAtm+hAtm*hAtm);
+  var rayL=rayExit+22;
+  var sxx=obx+dirx*rayL, syy=oby+diry*rayL;
+  line(g,obx,oby,sxx,syy,C.am,2,[6,4]);
+  // 光路上的光点
+  for(var k=0;k<4;k++){ var p=((t*0.38+k/4)%1); var px=obx+(sxx-obx)*p, py=oby+(syy-oby)*p; dot(g,px,py,3.2,'#fff3d0'); }
+  // 太阳
+  dot(g,sxx,syy,9,C.am); dot(g,sxx,syy,4,'#fff6dc');
+  txt(g,'太阳',sxx,syy-15,C.am,11,700,'center');
+  dot(g,obx,oby,4.5,C.cy);
+  txt(g,'观察者',obx+8,oby+15,C.cy,10.5,700);
+  // 光程标注（左上角空白区）
+  txt(g,'光程 = m · H_R',24,68,C.am,12,700);
+  txt(g,'= '+m.toFixed(1)+' × 8 km = '+(m*8).toFixed(0)+' km',24,86,C.am,12,700);
+  txt(g,'垂直柱：H_R = 8 km',24,H-12,C.dim,10.5,500);
+  // 右：三条波长
+  var RX=360, RW=232;
+  var wls=[650,550,440], names=['红 650 nm','绿 550 nm','蓝 440 nm'], cols=[C.pk,C.gr,C.cy];
+  function sup(n){ return String(n).replace('-','⁻').replace(/[0-9]/g,function(d){return '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d];}); }
+  function sci(v){ if(v<=0) return '0'; var e=Math.floor(Math.log10(v)), mm=v/Math.pow(10,e); return mm.toFixed(1)+'×10'+sup(e); }
+  var tauMax=12;
+  for(var i=0;i<3;i++){
+    var wl=wls[i], col=cols[i];
+    var beta=BR[1]*Math.pow(550/wl,4), tau=beta*HR*m, T=Math.exp(-tau);
+    var ry=48+i*80;
+    txt(g,names[i]+'   β = '+sci(beta)+' m⁻¹',RX,ry+12,col,11.5,700);
+    txt(g,'τ = β·H_R·m = '+tau.toFixed(tau<1?3:2),RX,ry+29,C.dim,11,500);
+    // τ 条
+    box(g,RX,ry+36,RW,7,3,'#141d27',null);
+    var tw=Math.max(2,Math.min(1,tau/tauMax)*RW); box(g,RX,ry+36,tw,7,3,col,null);
+    // 光束沿路衰减（s=0 入射 → s=1 走完全程）
+    var by=ry+47, bh=13, seg=60;
+    for(var s=0;s<seg;s++){
+      var u=s/seg, a=Math.exp(-tau*(u+0.5/seg));
+      g.fillStyle=cssRGB(wl2rgb(wl),a); g.fillRect(RX+u*RW,by,RW/seg+0.6,bh);
+    }
+    g.strokeStyle=C.line; g.lineWidth=1; g.strokeRect(RX,by,RW,bh);
+    txt(g,'入射',RX,by+bh+13,C.dim,10,500);
+    txt(g,'走完全程',RX+RW,by+bh+13,C.dim,10,500,'right');
+  }
+  // 右栏读数：取 550 / 440 两个“课本数字”
+  var b550=BR[1], b440=BR[1]*Math.pow(550/440,4);
+  var tau550=b550*HR*m, T550=Math.exp(-tau550), tau440=b440*HR*m, T440=Math.exp(-tau440);
+  var Tx=RX+RW+22;
+  txt(g,'穿过整层后剩下的直射光',Tx,66,C.dim,11,500);
+  txt(g,T550.toFixed(3),Tx,94,C.gr,21,700);
+  txt(g,'550 nm：τ='+tau550.toFixed(2)+' → T='+T550.toFixed(2),Tx,112,C.dim,10.5,500);
+  txt(g,T440<0.001?'≈ '+sci(T440):T440.toFixed(3),Tx,146,C.cy,21,700);
+  txt(g,'440 nm：τ='+tau440.toFixed(1)+' → '+(T440<0.001?'exp(−'+tau440.toFixed(1)+') ≈ 0':'T='+T440.toFixed(2)),Tx,164,C.dim,10.5,500);
+  var noteY=196;
+  if(m>1.5) { txt(g,'蓝光几乎全被散射掉 →',Tx,noteY,C.cy,11.5,700); txt(g,'只剩红光直达眼睛（红日落）',Tx,noteY+18,C.am,11.5,700); }
+  else { txt(g,'垂直一柱：蓝光只衰减到 0.77',Tx,noteY,C.cy,11.5,700); txt(g,'550 nm 仍有 0.90 → 白天偏蓝',Tx,noteY+18,C.gr,11.5,700); }
+  // 底部：星球 preset 色票
+  var PY=304;
+  txt(g,'其它星球（垂直一柱 m=1 的直射光）',RX,PY,C.dim,10.5,700);
+  var PR=[['地球默认',[5.802,13.558,33.1]],['火星 preset 1',[2.6,1.8,1.15]],['preset 2',[3.9,3.7,3.6]]];
+  var pxo=RX;
+  for(var q=0;q<3;q++){
+    var bb=PR[q][1], cc=[0,0,0];
+    for(var ch=0;ch<3;ch++){ var tt=Math.exp(-bb[ch]*1e-6*HR); cc[ch]=Math.round(255*Math.pow(tt,1/2.2)); }
+    g.fillStyle='rgb('+cc[0]+','+cc[1]+','+cc[2]+')'; g.beginPath(); g.roundRect(pxo,PY+8,34,18,4); g.fill(); g.strokeStyle=C.line; g.lineWidth=1; g.stroke();
+    txt(g,PR[q][0],pxo+40,PY+21,C.txt,10.5,500);
+    pxo+=126;
+  }
+});
+$('bt-airmass2-auto').addEventListener('click',function(){ numAuto=!numAuto; this.classList.toggle('on',numAuto); });
+$('rg-airmass2').addEventListener('input',function(){ numAuto=false; $('bt-airmass2-auto').classList.remove('on'); });
+
+/* ========== 6a-3. 径向增量 Δ / (r+R)：避开两个大数相减 ========== */
+var ddAuto=true;
+run('cv-atmdelta',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(ddAuto){ var ha=0.2+199.8*(0.5-0.5*Math.cos(t*0.42)); $('rg-delta-h').value=ha.toFixed(1); }
+  var hm=parseFloat($('rg-delta-h').value);
+  $('rg-delta-h-v').textContent=hm.toFixed(1)+' m';
+  txt(g,'高度 h 为什么不用 r − R 直接减？',24,26,C.txt,13.5,700);
+  // 左：几何
+  var ox=168, oy=256, Rp=138, Sx=ox, Sy=oy-Rp;
+  var hVis=16+Math.min(1,hm/200)*62, Py=Sy-hVis;
+  g.beginPath(); g.arc(ox,oy,Rp,0,6.2832); g.fillStyle='#0c141d'; g.fill(); g.strokeStyle='#31465a'; g.lineWidth=1.8; g.stroke();
+  // 地表点 S 与 P
+  line(g,ox,oy,Sx,Sy,'#4a6278',1.5,[5,4]);
+  line(g,Sx,Sy,Sx,Py,C.am,3);
+  dot(g,ox,oy,3.5,C.dim); dot(g,Sx,Sy,4.5,C.cy); dot(g,Sx,Py,4.5,C.am);
+  txt(g,'O（行星中心）',ox+8,oy+4,C.dim,10.5,500);
+  txt(g,'R = 6,371,000 m',ox-6,(oy+Sy)/2,C.cy,11,700,'right');
+  txt(g,'P（采样点）',Sx+10,Py+4,C.am,11,700);
+  // h 标注
+  if(hVis>22){ txt(g,'h（放大画）',Sx+10,(Sy+Py)/2+4,C.am,11,700); }
+  else { txt(g,'h 很小，图上放大了',Sx+10,(Sy+Py)/2+4,C.am,10.5,700); }
+  txt(g,'半径方向放大示意，未按比例',24,H-12,C.dim,10.5,500);
+  // 中上：恒等变形公式框
+  box(g,348,46,528,44,8,'#0f1722',C.line);
+  txt(g,'Δ = r² − R² = (r − R)(r + R)   ⇒   h = r − R = Δ / (r + R)',364,73,C.txt,13,700);
+  // 两个读数卡片
+  function fmtE(v,dig){ var e=Math.floor(Math.log10(v)), mm=v/Math.pow(10,e); return mm.toFixed(dig===undefined?1:dig)+'×10'+String(e).replace('-','⁻').replace(/[0-9]/g,function(d){return '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d];}); }
+  var r=R0+hm, rF=f32(r), hDirect=rF-R0, eDirect=hDirect-hm;
+  var delta=r*r-R0*R0;
+  var hDelta=delta/(r+R0), eDelta=hDelta-hm; // 这里 JS 用 double 模拟 DF64 的 48 位精度
+  // 上卡片：直接 r − R
+  box(g,348,106,528,76,8,'#1a1410','#5a3a1e');
+  txt(g,'✗ 直接 r − R（float32）',364,130,C.am,12.5,700);
+  txt(g,'r 真值 = '+r.toFixed(2)+' m → float32 只能存成 '+rF.toFixed(1)+' m（相邻可表示数间距 0.5 m）',364,150,C.dim,11,500);
+  var es=(eDirect>=0?'+':'')+eDirect.toFixed(3)+' m';
+  txt(g,'h = '+hDirect.toFixed(2)+' m（真值 '+hm.toFixed(2)+' m）  误差 '+es,364,172,C.am,12,700);
+  // 下卡片：Δ/(r+R)
+  box(g,348,194,528,76,8,'#0d1a17','#255a46');
+  txt(g,'✓ 先算 Δ = r² − R²（DF64），再 h = Δ / (r + R)',364,218,C.gr,12.5,700);
+  txt(g,'Δ = '+fmtE(delta,3)+' m²，没有大数相减；除以 r+R ≈ 1.274×10⁷ 只需一次除法',364,238,C.dim,11,500);
+  txt(g,'h = '+hDelta.toFixed(2)+' m，误差 ≈ '+(Math.abs(eDelta)<1e-6?fmtE(Math.max(1e-12,Math.abs(eDelta))):eDelta.toFixed(3))+' m（DF64 约 10⁻⁸ m 量级）',364,260,C.gr,12,700);
+  // 底部：h 与 float32 0.5 m 台阶
+  var BX=348, BW=528, BY=286;
+  txt(g,'h = '+hm.toFixed(1)+' m  vs  float32 最小步长 0.5 m（每格 0.5 m，共 0~200 m）',BX,BY-4,C.dim,10.5,500);
+  box(g,BX,BY,BW,8,4,'#141d27',null);
+  var sw=Math.max(2,Math.min(1,hm/200)*BW);
+  box(g,BX,BY,sw,8,4,C.cy,null);
+  var ticks=Math.min(400,Math.floor(hm/0.5)); for(var k=1;k<=ticks;k++){ var tx=BX+(k*0.5/200)*BW; line(g,tx,BY-2,tx,BY+10,'#26384a',1); }
+});
+$('bt-delta-auto').addEventListener('click',function(){ ddAuto=!ddAuto; this.classList.toggle('on',ddAuto); });
+$('rg-delta-h').addEventListener('input',function(){ ddAuto=false; $('bt-delta-auto').classList.remove('on'); });
+
+/* ========== 6b. 密度剖面与相函数 ========== */
+run('cv-atmprofile',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var XML0=58,XL1=404,YT0=46,YT1=H-40,Hmax=60; var HRk=HR/1000, HMk=HM/1000;
+  function px(d){ return XML0+d*(XL1-XML0); } function py(h){ return YT1-h/Hmax*(YT1-YT0); }
+  for(var h=0;h<=60;h+=10){ line(g,XML0,py(h),XL1,py(h),h%20?'#121b25':'#1b2633',1); txt(g,h+' km',XML0-8,py(h)+4,C.dim,10.5,500,'right'); }
+  for(var d=0;d<=1.0001;d+=0.25){ line(g,px(d),YT0,px(d),YT1,'#121b25',1); txt(g,d.toFixed(2),px(d),YT1+16,C.dim,10.5,500,'center'); }
+  txt(g,'相对密度 ρ(h) = exp(−h/H)',XML0,YT0-14,C.dim,11.5,700);
+  txt(g,'Rayleigh  H_R = 8 km',XL1,YT0-14,C.cy,11.5,700,'right');
+  function fillCurve(Hs,col){ g.beginPath(); g.moveTo(XML0,YT1); for(var i=0;i<=120;i++){ var hh=i/120*Hmax; g.lineTo(px(Math.exp(-hh/Hs)),py(hh)); } g.lineTo(XML0,py(Hmax)); g.closePath(); g.fillStyle=col; g.fill(); }
+  fillCurve(HRk,'rgba(79,195,247,.10)'); fillCurve(HMk,'rgba(255,183,77,.10)');
+  function strokeCurve(Hs,col){ g.strokeStyle=col; g.lineWidth=2.6; g.beginPath(); for(var i=0;i<=120;i++){ var hh=i/120*Hmax; var xx=px(Math.exp(-hh/Hs)), yy=py(hh); i?g.lineTo(xx,yy):g.moveTo(xx,yy); } g.stroke(); }
+  strokeCurve(HRk,C.cy); strokeCurve(HMk,C.am);
+  line(g,XML0,py(8),px(0.368),py(8),C.cy,1,[4,3]); line(g,XML0,py(1.2),px(0.368),py(1.2),C.am,1,[4,3]);
+  txt(g,'H_R=8 km → 剩 1/e',px(0.368)+14,py(8)-8,C.cy,10.5,700);
+  txt(g,'H_M=1.2 km → 剩 1/e',px(0.368)+40,py(1.2)-10,C.am,10.5,700);
+  txt(g,'Mie  H_M = 1.2 km（贴地气溶胶）',XL1,YT0+4,C.am,11,700,'right');
+  // 光标
+  var hc=(t*11)%Hmax;
+  line(g,XML0,py(hc),XL1,py(hc),'rgba(255,255,255,.35)',1,[3,3]);
+  var rR=Math.exp(-hc/HRk), rM=Math.exp(-hc/HMk);
+  dot(g,px(rR),py(hc),4.5,'#fff'); dot(g,px(rM),py(hc),4.5,'#fff');
+  txt(g,'h = '+hc.toFixed(1)+' km：ρ_R = '+rR.toFixed(3)+'，ρ_M = '+(rM<0.001?rM.toExponential(1):rM.toFixed(3)),XML0,YT1+30,C.txt,11.5,700);
+  // 右：相函数极坐标
+  var cx=Math.round(W*0.70), cy=H/2+4, Rp=96;
+  txt(g,'相函数（极坐标）：光从左侧射来',cx,H-16,C.dim,11.5,700,'center');
+  function cs(mu){ var gg=GM; return (1-gg*gg)*(1+mu*mu)/((2+gg*gg)*Math.pow(Math.max(1e-3,1+gg*gg-2*gg*mu),1.5)); }
+  var cs1=cs(1);
+  function polar(fn,col,alpha){ g.beginPath(); for(var i=0;i<=180;i++){ var ph=i/180*2*Math.PI, mu=-Math.cos(ph), rr=fn(mu); var xx=cx+Math.cos(ph)*rr*Rp, yy=cy-Math.sin(ph)*rr*Rp; i?g.lineTo(xx,yy):g.moveTo(xx,yy); } g.closePath(); g.fillStyle=alpha; g.fill(); g.strokeStyle=col; g.lineWidth=2.4; g.stroke(); }
+  polar(function(mu){ return (1+mu*mu)/2; },C.cy,'rgba(79,195,247,.13)');
+  polar(function(mu){ return cs(mu)/cs1; },C.am,'rgba(255,183,77,.15)');
+  dot(g,cx,cy,3,'#fff');
+  // 入射光
+  var incx=cx-Rp-64+( (t*0.55)%1 )*(Rp+64);
+  line(g,cx-Rp-64,cy,cx-Rp+60,cy,C.am,1.5,[5,4]);
+  g.fillStyle=C.am; g.beginPath(); g.moveTo(cx-Rp+62,cy); g.lineTo(cx-Rp+52,cy-5); g.lineTo(cx-Rp+52,cy+5); g.closePath(); g.fill();
+  dot(g,incx,cy,4.5,'#fff');
+  txt(g,'太阳光',cx-Rp-64,cy-10,C.am,11.5,700);
+  txt(g,'Rayleigh 3/(16π)(1+μ²)',cx,Rp*0+22,C.cy,11.5,700,'left');
+  txt(g,'前后对称，前:背 = 2:1',cx,38,C.dim,11,500,'left');
+  txt(g,'Mie Cornette–Shanks g=0.76',cx,cy+Rp+30,C.am,11.5,700,'left');
+  txt(g,'前向峰 ≈ 背向的 14 倍 → 太阳周围的亮晕',cx,cy+Rp+46,C.dim,11,500,'left');
+});
+
+/* ========== 6c. 太阳光深：高空 vs 行星本影 ========== */
+var ssAuto=true;
+run('cv-sunshadow',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(ssAuto){ var ea=-14+28*(0.5-0.5*Math.cos(t*0.5)); $('rg-sunshadow-el').value=ea.toFixed(1); }
+  var e=parseFloat($('rg-sunshadow-el').value); $('rg-sunshadow-el-v').textContent=e.toFixed(1)+'°';
+  var er=e*Math.PI/180, sx=Math.cos(er), sy=Math.sin(er);
+  var cx=W/2, y0=H-46, Rpx=3400, hKm=15, hpx=22;
+  function gy(x){ var dx=x-cx; return y0-dx*dx/(2*Rpx); }
+  // 大气示意带
+  g.beginPath(); g.moveTo(cx-470,gy(cx-470)-40); for(var x=cx-470;x<=cx+470;x+=8) g.lineTo(x,gy(x)-40); for(var x=cx+470;x>=cx-470;x-=8) g.lineTo(x,gy(x)); g.closePath(); g.fillStyle='rgba(79,195,247,.07)'; g.fill();
+  line(g,cx-470,gy(cx-470)-40,cx+470,gy(cx+470)-40,'rgba(79,195,247,.28)',1,[5,4]);
+  // 行星地面
+  g.beginPath(); g.moveTo(cx-470,H); for(var x=cx-470;x<=cx+470;x+=8) g.lineTo(x,gy(x)); g.lineTo(cx+470,H); g.closePath(); g.fillStyle='#0c141d'; g.fill(); g.strokeStyle='#31465a'; g.lineWidth=1.6; g.beginPath(); for(var x=cx-470;x<=cx+470;x+=8){ x===cx-470?g.moveTo(x,gy(x)):g.lineTo(x,gy(x)); } g.stroke();
+  txt(g,'地面（曲率放大示意）',cx-462,gy(cx-462)+18,C.dim,11,500);
+  txt(g,'大气顶 100 km（未按比例）',cx-462,gy(cx-462)-46,C.cy,11,500);
+  txt(g,'15 km 高空采样线 · 每个点独立跑 sunlightDepth 的遮挡判据',cx,H-8,C.dim,11.5,500,'center');
+  // 采样点
+  var lit=0,total=0;
+  for(var x=cx-440;x<=cx+440;x+=10){
+    var theta=(x-cx)/Rpx, rho=R0+hKm*1000, ppx=rho*Math.sin(theta), ppy=rho*Math.cos(theta);
+    var sp=ppx*sx+ppy*sy, rd=rho*rho-R0*R0, gd=sp*sp-rd;
+    var blocked=(rd>0 && sp<0 && gd>=0 && rd>0.01*(Math.sqrt(Math.max(0,gd))-sp));
+    var yy=gy(x)-hpx; total++; if(!blocked) lit++;
+    var idx=Math.round((x-(cx-440))/10);
+    if(idx%5===0){
+      if(blocked) line(g,x,yy,x+sx*34,yy-sy*34,C.pk,1.2,[3,3]);
+      else line(g,x,yy,x+sx*110,yy-sy*110,C.am,1.2,[5,4]);
+    }
+    dot(g,x,yy,blocked?3.4:4.2,blocked?'#3b5066':C.am);
+  }
+  // 太阳方向箭头（右上角）
+  var ax=W-70, ay=44;
+  line(g,ax,ay,ax-sx*46,ay+sy*46,C.am,2);
+  g.fillStyle=C.am; g.beginPath(); g.moveTo(ax-sx*50,ay+sy*50); g.lineTo(ax-sx*46-sy*7,ay+sy*46-sx*7); g.lineTo(ax-sx*46+sy*7,ay+sy*46+sx*7); g.closePath(); g.fill();
+  txt(g,'太阳光方向 e = '+e.toFixed(1)+'°',ax,ay+26,C.am,11.5,700,'right');
+  txt(g,'受光点 '+lit+' / '+total,ax,ay+46,C.txt,13,700,'right');
+  var msg = lit===total?'全部受光（太阳高于各处地平线）':(lit===0?'整排进入本影 → 太阳光深 = 1e20':'明暗交界扫过：高空仍亮、低处先暗 = 暮光带');
+  txt(g,msg,W-44,H-30,lit===total?C.gr:(lit===0?C.cy:C.am),12.5,700,'right');
+});
+$('bt-sunshadow-auto').addEventListener('click',function(){ ssAuto=!ssAuto; this.classList.toggle('on',ssAuto); });
+$('rg-sunshadow-el').addEventListener('input',function(){ ssAuto=false; $('bt-sunshadow-auto').classList.remove('on'); });
+
+/* ========== 6d. 合成管线图 ========== */
+run('cv-compositepipe',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  g.save(); var sx=W/900, sy=H/250; g.scale(sx,sy);
+  function bx(x,y,w,h,fill,stroke,rad){ box(g,x,y,w,h,rad||8,fill,stroke); }
+  // G-buffer
+  bx(14,92,112,70,'#0f1722',C.line);
+  txt(g,'G-buffer',28,116,C.txt,12.5,700);
+  txt(g,'depth · normal',28,134,C.dim,10.5,500);
+  txt(g,'albedo / material',28,150,C.dim,10.5,500);
+  // 两条支路
+  bx(164,22,262,70,'#0e1b26','#2b5a78');
+  txt(g,'天空像素  depth ≤ 0',178,44,C.cy,12,700);
+  txt(g,'base = background · T + inscatter',178,64,C.txt,11.5,700);
+  txt(g,'background = 夜空底色 + 太阳圆盘（命中地面为 0）',178,82,C.dim,10,500);
+  bx(164,140,262,88,'#1a1510','#6a4a22');
+  txt(g,'地表像素  depth > 0',178,162,C.am,12,700);
+  txt(g,'PBR 着色（阴影 / 云影 / skyIrradiance）→ L',178,181,C.txt,11,700);
+  txt(g,'scatter(eye, viewDir, airDistance) → T, inscatter',178,199,C.dim,10,500);
+  txt(g,'base = L · T + inscatter　（= 空气透视）',178,218,C.gr,11.5,700);
+  // 汇合：compositeLandscapeAir
+  bx(458,80,186,118,'#101a17','#2c5a45');
+  txt(g,'compositeLandscapeAir()',470,102,C.gr,12,700);
+  txt(g,'① compositeClouds：',470,124,C.txt,11,700);
+  txt(g,'   云.rgb + 云.a × base',470,141,C.dim,10.5,500);
+  txt(g,'② 峡谷雾 / 高山薄雾：',470,163,C.txt,11,700);
+  txt(g,'   叠在云前或云后（看镜头高度）',470,180,C.dim,10.5,500);
+  // tonemap + 画面
+  bx(676,80,106,118,'#0f1722',C.line);
+  txt(g,'tonemapPS',688,103,C.txt,12,700);
+  txt(g,'曝光 ×20',688,126,C.dim,10.5,500);
+  txt(g,'ACES → sRGB',688,145,C.dim,10.5,500);
+  txt(g,'抖动 / 输出',688,164,C.dim,10.5,500);
+  bx(812,106,74,66,'#13212c','#315a75');
+  txt(g,'最终画面',824,134,C.txt,11.5,700);
+  txt(g,'一个像素',824,152,C.dim,10,500);
+  // 连线
+  function arrow(x1,y1,x2,y2,col){ line(g,x1,y1,x2,y2,col||'#3b5066',1.6); var a=Math.atan2(y2-y1,x2-x1); g.fillStyle=col||'#3b5066'; g.beginPath(); g.moveTo(x2,y2); g.lineTo(x2-8*Math.cos(a)+4*Math.sin(a),y2-8*Math.sin(a)-4*Math.cos(a)); g.lineTo(x2-8*Math.cos(a)-4*Math.sin(a),y2-8*Math.sin(a)+4*Math.cos(a)); g.closePath(); g.fill(); }
+  arrow(126,114,162,60,C.cy); arrow(126,140,162,176,C.am);
+  arrow(426,60,456,110,C.cy); arrow(426,180,456,170,C.am);
+  arrow(644,139,674,139,C.gr); arrow(782,139,810,139,C.line);
+  // 流动光点：天空支路（青）与地表支路（橙）
+  function pathDot(pts,u,col){ var seg=u*(pts.length-1), i=Math.floor(seg), f=seg-i; if(i>=pts.length-1){i=pts.length-2;f=1;} var a=pts[i], b=pts[i+1]; dot(g,a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,4,col); }
+  var ps=[[126,108],[164,56],[426,56],[458,112],[644,130],[676,130],[810,134]];
+  var pt=[[126,134],[164,178],[426,178],[458,172],[644,150],[676,150],[810,144]];
+  var u=(t*0.16)%1;
+  pathDot(ps,u,C.cy); pathDot(pt,u,C.am);
+  g.restore();
+});
+
+/* ========== 6e. 空气透视：同一画面 5 条山脊 + 无大气/合成后分屏 ========== */
+var aerAuto=true, aerSplit=true, aerSky=false, aerW=120, aerH=54, aerOff=document.createElement('canvas'); aerOff.width=aerW; aerOff.height=aerH;
+var AER_D=[2,8,25,70,200], AER_L=[[0.36,0.31,0.22],[0.31,0.27,0.20],[0.35,0.29,0.21],[0.30,0.25,0.19],[0.33,0.28,0.20]], AER_CACHE=null;
+function renderAerSky(){
+  var oc=aerOff.getContext('2d'), img=oc.createImageData(aerW,aerH), d=img.data;
+  var el=25*Math.PI/180, sun=[Math.cos(el),Math.sin(el),0], ey=R0+2000;
+  for(var py=0;py<aerH;py++){
+    var e=-0.03+(1-(py+0.5)/aerH)*0.62, ce=Math.cos(e), se=Math.sin(e);
+    for(var px_=0;px_<aerW;px_++){
+      var a=(-0.45+(px_+0.5)/aerW*0.90), rx=ce*Math.sin(a), ry=se, rz=ce*Math.cos(a);
+      var b=ey*ry, c=ey*ey-R0*R0, disc=b*b-c, bgv=[0.0008,0.0012,0.002], limit=1e8;
+      if(disc>0){ var th=-b-Math.sqrt(disc); if(th>0){ limit=th; bgv=[0,0,0]; } }
+      var sc=scatterJS(0,ey,0,rx,ry,rz,sun,limit);
+      var o=(py*aerW+px_)*4;
+      for(var ch=0;ch<3;ch++){
+        var v=bgv[ch], rv=bgv[ch];
+        if(sc){ rv=bgv[ch]*sc.T[ch]+sc.rgb[ch]; }
+        v=1-Math.exp(-rv*0.72);
+        d[o+ch]=Math.pow(Math.max(0,Math.min(1,v)),1/2.2)*255;
+      }
+      d[o+3]=255;
+    }
+  }
+  oc.putImageData(img,0,0);
+}
+function tm(v){ return 1-Math.exp(-v*0.72); }
+function disp(c){ return 'rgb('+Math.round(255*Math.pow(Math.max(0,Math.min(1,tm(c[0]))),1/2.2))+','+Math.round(255*Math.pow(Math.max(0,Math.min(1,tm(c[1]))),1/2.2))+','+Math.round(255*Math.pow(Math.max(0,Math.min(1,tm(c[2]))),1/2.2))+')'; }
+function buildAerCache(){
+  var el=25*Math.PI/180, sun=[Math.cos(el),Math.sin(el),0], ey=R0+2000, out=[];
+  for(var j=0;j<AER_D.length;j++){
+    var dkm=AER_D[j], theta=dkm*1000/(R0+2000), tx=R0*Math.sin(theta), ty=R0*Math.cos(theta);
+    var dx=tx, dy=ty-ey, dl=Math.hypot(dx,dy); dx/=dl; dy/=dl;
+    var sc=scatterJS(0,ey,0,dx,dy,0,sun,dl);
+    var T=sc?sc.T:[1,1,1], ins=sc?sc.rgb:[0,0,0], res=[0,0,0];
+    for(var ch=0;ch<3;ch++) res[ch]=AER_L[j][ch]*T[ch]+ins[ch];
+    out.push({T:T, ins:ins, res:res});
+  }
+  return out;
+}
+run('cv-aerial',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(!aerSky){ renderAerSky(); aerSky=true; }
+  if(!AER_CACHE) AER_CACHE=buildAerCache();
+  if(aerAuto){ var sel=Math.floor((t*0.38)%5); $('rg-aerial-dist').value=sel; }
+  var sel=parseInt($('rg-aerial-dist').value,10)||0;
+  if(sel<0) sel=0; if(sel>4) sel=4;
+  $('rg-aerial-dist-v').textContent=AER_D[sel]+' km';
+  var DX=28, DY=16, DW=W-330, DH=H-36, bottom=DY+DH, mid=DX+DW/2;
+  function ridgeShape(u,j){ return 0.55+0.30*Math.sin(u*(6.2+j*0.9)+j*1.7)+0.15*Math.sin(u*(13.3+j*1.3)+j*3.1); }
+  function ridgeY(u,j){ var hf=0.16+0.12*(1-j/4); var sh=Math.max(0.05,Math.min(1,ridgeShape(u,j))); return bottom - j*15 - sh*hf*DH; }
+  // 左右分屏绘制：左 = 无大气（只有 L），右 = 合成后
+  function paintScene(left){
+    g.save(); g.beginPath(); g.rect(left?DX:mid, DY, DW/2, DH); g.clip();
+    if(left){ g.fillStyle='#060a10'; g.fillRect(DX,DY,DW,DH); }
+    else { g.imageSmoothingEnabled=true; g.drawImage(aerOff,0,0,aerW,aerH,DX,DY,DW,DH); }
+    for(var j=4;j>=0;j--){
+      g.beginPath(); g.moveTo(DX,bottom);
+      for(var i=0;i<=96;i++){ var u=i/96, xx=DX+u*DW; g.lineTo(xx,ridgeY(u,j)); }
+      g.lineTo(DX+DW,bottom); g.closePath();
+      g.fillStyle=left?disp(AER_L[j]):disp(AER_CACHE[j].res); g.fill();
+      if(j===sel){ g.strokeStyle='#ffffff'; g.lineWidth=1.8; g.stroke(); }
+      else { g.strokeStyle='rgba(8,14,20,.35)'; g.lineWidth=1; g.stroke(); }
+    }
+    g.restore();
+  }
+  paintScene(true); paintScene(false);
+  // 分屏线
+  if(aerSplit) line(g,mid,DY,mid,DY+DH,'rgba(255,255,255,.55)',1.2,[5,4]);
+  if(!aerSplit){
+    // 不分屏时用右半边铺满
+    g.save(); g.beginPath(); g.rect(DX,DY,DW/2,DH); g.clip();
+    g.imageSmoothingEnabled=true; g.drawImage(aerOff,0,0,aerW,aerH,DX,DY,DW,DH);
+    for(var j=4;j>=0;j--){
+      g.beginPath(); g.moveTo(DX,bottom);
+      for(var i=0;i<=96;i++){ var u=i/96; g.lineTo(DX+u*DW,ridgeY(u,j)); }
+      g.lineTo(DX+DW,bottom); g.closePath();
+      g.fillStyle=disp(AER_CACHE[j].res); g.fill();
+      g.strokeStyle=j===sel?'#ffffff':'rgba(8,14,20,.35)'; g.lineWidth=j===sel?1.8:1; g.stroke();
+    }
+    g.restore();
+  }
+  // 标注
+  if(aerSplit){ txt(g,'无大气：只画地表辐射 L',DX+10,DY+20,'#e8eef4',11.5,700); txt(g,'有大气：L·T + inscatter',mid+10,DY+20,'#ffffff',11.5,700); }
+  else { txt(g,'有大气：L·T + inscatter',DX+10,DY+20,'#ffffff',11.5,700); }
+  txt(g,'镜头海拔 2 km · 太阳高度 25°',DX+10,bottom-10,'rgba(255,255,255,.65)',10.5,500);
+  // 当前高亮山脊
+  var pkU=0, pkY=1e9;
+  for(var i=0;i<=96;i++){ var yy=ridgeY(i/96,sel); if(yy<pkY){pkY=yy;pkU=i/96;} }
+  var pkX=mid+30+pkU*(DW/2-50);
+  if(aerSplit){ dot(g,pkX,pkY,3.5,'#fff'); txt(g,'高亮：'+AER_D[sel]+' km',mid+14,DY+38,'#ffffff',11,700); }
+  else { dot(g,DX+pkU*DW,pkY,3.5,'#fff'); txt(g,'高亮：'+AER_D[sel]+' km',DX+10,DY+38,'#ffffff',11,700); }
+  // 右侧拆解
+  var c=AER_CACHE[sel], Lr=AER_L[sel];
+  var RX=Math.max(DX+DW+24,W-286), sw=46, sh=30;
+  txt(g,'同一像素的合成拆解（'+AER_D[sel]+' km）',RX,DY+12,C.txt,12.5,700);
+  var rows=[['① 地表辐射 L',Lr,'PBR 光照结果，不含空气'],['② × 空气透射率 T',c.T,'R '+c.T[0].toFixed(2)+'  G '+c.T[1].toFixed(2)+'  B '+c.T[2].toFixed(2)],['③ + 内散射 inscatter',c.ins,'沿视线 16 点积出的天空光'],['④ = L·T + inscatter',c.res,'右半边山脊的颜色']];
+  for(var r=0;r<4;r++){
+    var yy=DY+32+r*49;
+    g.fillStyle=disp(rows[r][1]); g.beginPath(); g.roundRect(RX,yy,sw,sh,6); g.fill(); g.strokeStyle=r===3?C.gr:C.line; g.lineWidth=r===3?1.6:1; g.stroke();
+    txt(g,rows[r][0],RX+sw+10,yy+12,r===3?C.gr:C.txt,11.5,700);
+    txt(g,rows[r][2],RX+sw+10,yy+28,r===1?C.am:(r===2?C.cy:C.dim),10.5,500);
+  }
+  txt(g,'天空像素：background·T + inscatter',RX,H-12,C.dim,10.5,500);
+});
+$('bt-aerial-auto').addEventListener('click',function(){ aerAuto=!aerAuto; this.classList.toggle('on',aerAuto); });
+$('rg-aerial-dist').addEventListener('input',function(){ aerAuto=false; $('bt-aerial-auto').classList.remove('on'); });
+$('bt-aerial-split').addEventListener('click',function(){ aerSplit=!aerSplit; this.classList.toggle('on',aerSplit); });
 
 /* ========== 7. 大气几何与余弦采样 ========== */
 run('cv-atmogeo',function(g,W,H,t){
