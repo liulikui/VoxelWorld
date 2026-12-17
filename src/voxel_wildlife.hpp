@@ -169,6 +169,7 @@ private:
         MannAgentState mann{};
         double desiredSpeed{};
         double desiredTurnCmd{};
+        double turnSignHint{1.0};
         double sprintCadence{1.0};
         double actualWorldSpeed{};
         std::array<double, MannNetwork::kNumStyles> desiredStyles{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};

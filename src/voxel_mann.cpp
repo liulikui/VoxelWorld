@@ -299,6 +299,24 @@ Vec rotateYUnity(Vec v, double angleDeg) {
     return {v.x * c + v.z * s, v.y, -v.x * s + v.z * c};
 }
 
+// Signed angle in radians from Unity XZ direction `a` to `b` (+right / clockwise from above).
+double signedAngleYUnity(Vec a, Vec b, double tieSign) {
+    const Vec ua = unit({a.x, 0.0, a.z}, {0.0, 0.0, 1.0});
+    const Vec ub = unit({b.x, 0.0, b.z}, {0.0, 0.0, 1.0});
+    const double d = std::clamp(ua.x * ub.x + ua.z * ub.z, -1.0, 1.0);
+    const double s = ub.x * ua.z - ub.z * ua.x;
+    if (d < -0.995 && std::abs(s) < 0.08) {
+        return (tieSign >= 0.0 ? 1.0 : -1.0) * kPi;
+    }
+    return std::atan2(s, d);
+}
+
+Vec slerpDirYUnity(Vec cur, Vec dst, double alpha, double tieSign) {
+    const double a = std::clamp(alpha, 0.0, 1.0);
+    const double dAng = signedAngleYUnity(cur, dst, tieSign);
+    return unit(rotateYUnity(cur, dAng * a * (180.0 / kPi)), {0.0, 0.0, 1.0});
+}
+
 }  // namespace
 
 bool MannNetwork::load(const std::string& binPath, std::string* outError) {
@@ -690,6 +708,9 @@ void MannAgentState::initialize(const MannNetwork& network, const MannSkeletonBi
     lastYawDeltaRad = 0.0;
     prevPawLocal = {};
     hasPrevPaws = false;
+    smoothedTurnRad = 0.0;
+    smoothedYawRate = 0.0;
+    smoothedRootSpd = 0.0;
 
     for (auto& pt : traj) {
         pt.pos = {};
@@ -744,24 +765,42 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
     const double turn = std::clamp(turnCmd, -1.0, 1.0);
     const double clampedReqSpeed = std::clamp(desiredSpeed, 0.0, 3.35);
     const double speedFrac = std::clamp(clampedReqSpeed / 3.0, 0.0, 1.0);
-    const double turnSlowdown = 1.0 - 0.48 * std::abs(turn) * speedFrac;
-    const double targetSpeedMag = clampedReqSpeed * turnSlowdown;
-    const bool stationaryIdle = (targetSpeedMag <= 0.05) && (desiredStyles[0] > 0.5) && (desiredStyles[1] <= 0.05);
+    const bool stationaryIdle = (clampedReqSpeed <= 0.05) && (desiredStyles[0] > 0.5) && (desiredStyles[1] <= 0.05);
     const double effectiveTurn = stationaryIdle ? 0.0 : turn;
-    const double maxTurnDeg = 50.0 - 18.0 * speedFrac;
+    // Full-range signed turn angle [-180..+180 deg] (+right / -left) matching SIGGRAPH 2018 MANN control.
+    const double turnAngleRad = effectiveTurn * kPi;
+    const double absTurnRad = std::abs(turnAngleRad);
+    // Ramp sharpness cleanly so both 90 deg hard cuts and 180 deg hairpins trigger crisp apex braking & pivoting.
+    const double sharpness = std::clamp((absTurnRad - 0.25) / 1.25, 0.0, 1.0);
+    const double turnSign = (turnAngleRad >= 0.0) ? 1.0 : -1.0;
 
-    const bool control = (std::abs(effectiveTurn) > 0.01) || (targetSpeedMag > 0.05) || (desiredStyles[1] > 0.05);
-    const double dirGain = control ? 0.25 : 0.08;
-    const double velGain = (targetSpeedMag > 2.25) ? 0.38 : (control ? 0.25 : 0.20);
+    // Physically grounded hairpin braking: dip speed into the apex for tight cuts/U-turns so the wolf
+    // plants its paws and pivots sharply, then accelerate back out along the new heading.
+    const double apexFactor = 1.0 - 0.52 * sharpness * speedFrac;
+    const double targetSpeedMag = clampedReqSpeed * apexFactor;
+
+    const bool control = (std::abs(effectiveTurn) > 0.01) || (clampedReqSpeed > 0.05) || (desiredStyles[1] > 0.05);
+    const double dirGain = control ? (0.30 + 0.28 * sharpness) : 0.08;
+    const double velGain = (clampedReqSpeed > 2.25 || sharpness > 0.15) ? 0.38 : (control ? 0.25 : 0.20);
 
     const Vec rootDir = unit(traj[kRootIndex].dir, {0, 0, 1});
-    const Vec goalDir = rotateYUnity(rootDir, effectiveTurn * maxTurnDeg);
-    targetDir = unit(targetDir + (goalDir - targetDir) * dirGain, {0, 0, 1});
+    const double goalAngleDeg = turnAngleRad * (180.0 / kPi);
+    const Vec goalDir = rotateYUnity(rootDir, goalAngleDeg);
+    targetDir = slerpDirYUnity(targetDir, goalDir, dirGain, turnSign);
+    // Smooth signed turn-angle slew (~75 ms to 90%): feels instantaneous to the player while preventing
+    // 1-frame +180 -> -180 discontinuities from pushing MANN out of distribution under chaotic inputs.
+    const double turnSlewAlpha = control ? (0.24 + 0.16 * sharpness) : 0.16;
+    smoothedTurnRad += (turnAngleRad - smoothedTurnRad) * turnSlewAlpha;
+    const double cmdAngleDeg = smoothedTurnRad * (180.0 / kPi);
+    const double cmdAbsDeg = std::abs(cmdAngleDeg);
+    const double cmdSign = (cmdAngleDeg >= 0.0) ? 1.0 : -1.0;
+
     const Vec goalVel = targetDir * targetSpeedMag;
     targetVel = targetVel + (goalVel - targetVel) * velGain;
     const double targetVelMag = length(targetVel);
-    const double targetTc = (targetSpeedMag > 2.25) ? 0.08 : (control ? 0.30 : 0.85);
-    trajCorrection += (targetTc - trajCorrection) * 0.35;
+    // Keep trajCorrection low during gallop and sharp cuts so MANN commits immediately to the new J-curve.
+    const double targetTc = (clampedReqSpeed > 2.25 || sharpness > 0.12) ? 0.08 : (control ? 0.30 : 0.85);
+    trajCorrection += (targetTc - trajCorrection) * 0.38;
 
     std::array<double, MannNetwork::kNumStyles> effStyles = desiredStyles;
     const double curMoveSpeed = std::max(targetVelMag, length(traj[kRootIndex].vel));
@@ -772,16 +811,16 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
         effStyles[1] += shift;
     }
     // Smooth closed-loop Expert-5 (bounding gallop) gating assist ONLY when trapped in diagonal Trot
-    // hysteresis (speed 1.10..2.85 m/s AND E5 < 0.45) while commanding full gallop (> 2.40 m/s):
-    // never over-boosts E5 once E5 >= 0.45 (no jump spikes!), and turns off completely once galloping!
+    // hysteresis (speed 1.10..2.85 m/s AND E5 < 0.45) while commanding straight/gentle gallop (> 2.40 m/s):
+    // turns off cleanly during sharp turns so MANN's native braking/turning experts take over!
     const double actualRootSpd = length(traj[kRootIndex].vel);
     const double e5Weight = double(lastGating[5]);
     float gallopBias = 0.0f;
     if (targetSpeedMag > 2.40 && actualRootSpd > 1.10 && actualRootSpd < 2.85 &&
-        e5Weight < 0.45 && std::abs(turn) < 0.45 && effStyles[1] > 0.75) {
+        e5Weight < 0.45 && absTurnRad < 0.65 && effStyles[1] > 0.75) {
         const double gap = std::clamp((2.85 - actualRootSpd) / 0.65, 0.0, 1.0);
         const double e5Need = std::clamp((0.45 - e5Weight) / 0.20, 0.0, 1.0);
-        const double straight = std::clamp((0.45 - std::abs(turn)) / 0.25, 0.0, 1.0);
+        const double straight = std::clamp((0.65 - absTurnRad) / 0.30, 0.0, 1.0);
         gallopBias = float(2.6 * gap * e5Need * straight);
     }
 
@@ -790,13 +829,29 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
     const double invFuture = 1.0 / double(kFuturePoints);
     // In mann_weights.bin, the 5 future trajectory samples (10 points apart) span 1.0 s (0.20 s per sample).
     constexpr double kFuturePointDt = 1.0 / double(kFuturePoints);
+    // Time-horizon clamped J-curve: complete small/medium/90-deg turns within 0.24..0.40s and 180-deg
+    // hairpins within ~0.72..0.88s (scaled gently with locomotion speed for natural quadruped inertia).
+    const double pivotRateDeg = 185.0 + 70.0 * speedFrac;
+    const double turnHorizon = std::clamp(cmdAbsDeg / pivotRateDeg, 0.24, 0.85);
+    const double dirExp = 1.60 + 1.10 * sharpness;
+    const double posExp = 1.85 + 0.90 * sharpness;
+    const double curGoalAngDeg = signedAngleYUnity(rootDir, targetDir, cmdSign) * (180.0 / kPi);
+    const double blendGoalAngDeg = (sharpness > 0.02) ? cmdAngleDeg : curGoalAngDeg;
     for (int i = kRootIndex + 1; i < kPoints; ++i) {
-        const double w = double(i - kRootIndex) * invFuture;
-        const double scalePos = 1.0 - std::pow(1.0 - w, 1.85);
-        const double scaleDir = 1.0 - std::pow(1.0 - w, 1.50);
-        const double scaleVel = 1.0 - std::pow(1.0 - w, 1.85);
-        const Vec nextDir = unit(traj[std::size_t(i)].dir + (targetDir - traj[std::size_t(i)].dir) * scaleDir, {0, 0, 1});
-        const Vec desVelAtI = nextDir * targetVelMag;
+        const double w = double(i - kRootIndex) * invFuture; // future time in seconds [0.02 .. 1.00]
+        const double u = std::clamp(w / turnHorizon, 0.0, 1.0);
+        const double scalePos = 1.0 - std::pow(1.0 - w, posExp);
+        const double scaleDir = 1.0 - std::pow(1.0 - w, dirExp);
+        const double scaleVel = 1.0 - std::pow(1.0 - w, posExp);
+        const double angFrac = 1.0 - std::pow(1.0 - u, 1.95);
+        const Vec desDirAtI = rotateYUnity(rootDir, blendGoalAngDeg * angFrac);
+        const Vec nextDir = slerpDirYUnity(traj[std::size_t(i)].dir, desDirAtI, scaleDir, cmdSign);
+        const double tExit = std::clamp((u - 0.28) / 0.72, 0.0, 1.0);
+        const double exitSmooth = tExit * tExit * (3.0 - 2.0 * tExit);
+        const double desSpdAtI = (sharpness > 1e-3)
+            ? (clampedReqSpeed * (apexFactor + (1.0 - apexFactor) * 0.94 * exitSmooth))
+            : targetVelMag;
+        const Vec desVelAtI = nextDir * desSpdAtI;
         const Vec prevStep = traj[std::size_t(i)].pos - traj[std::size_t(i - 1)].pos;
         const Vec desStep = desVelAtI * kFuturePointDt;
         blendPos[std::size_t(i)] = blendPos[std::size_t(i - 1)] + (prevStep + (desStep - prevStep) * scalePos);
@@ -806,6 +861,7 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
     for (int i = kRootIndex + 1; i < kPoints; ++i) traj[std::size_t(i)].pos = blendPos[std::size_t(i)];
     for (int i = kRootIndex; i < kPoints; ++i) {
         const double w = double(i - kRootIndex) * invFuture;
+        const double u = std::clamp(w / turnHorizon, 0.0, 1.0);
         const double stBlend = std::clamp(0.15 + 0.85 * w, 0.0, 1.0);
         double sSum = 0.0;
         for (int s = 0; s < MannNetwork::kNumStyles; ++s) {
@@ -813,7 +869,12 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
             sSum += traj[std::size_t(i)].styles[std::size_t(s)];
         }
         if (sSum > 1e-6) for (double& sv : traj[std::size_t(i)].styles) sv /= sSum;
-        traj[std::size_t(i)].speed += (targetVelMag - traj[std::size_t(i)].speed) * velGain;
+        const double tExit = std::clamp((u - 0.28) / 0.72, 0.0, 1.0);
+        const double exitSmooth = tExit * tExit * (3.0 - 2.0 * tExit);
+        const double spdTarget = (sharpness > 1e-3)
+            ? (clampedReqSpeed * (apexFactor + (1.0 - apexFactor) * 0.94 * exitSmooth))
+            : targetVelMag;
+        traj[std::size_t(i)].speed += (spdTarget - traj[std::size_t(i)].speed) * velGain;
     }
 
     const RootFrame2D curRoot = RootFrame2D::from(traj[kRootIndex].pos, traj[kRootIndex].dir);
@@ -849,7 +910,7 @@ bool MannAgentState::beginStep(const MannNetwork& network, double dt, double des
         cursor += kJointDimIn;
     }
 
-    outCtx = StepContext{curRoot.pos, curRoot.fwd, curRoot.right, effectiveTurn, stationaryIdle, gallopBias, desiredStyles, binding};
+    outCtx = StepContext{curRoot.pos, curRoot.fwd, curRoot.right, effectiveTurn, turnAngleRad, sharpness, stationaryIdle, gallopBias, desiredStyles, binding};
     return true;
 }
 
@@ -876,6 +937,11 @@ void MannAgentState::finishStep(const float* yOut, const StepContext& ctx) {
     lastRootDeltaLocal.x += rmX;
     lastRootDeltaLocal.y += rmZ;
     lastYawDeltaRad += rmAngleDeg * (kPi / 180.0);
+
+    const double instYawRate = rmAngleDeg * (kPi / 180.0) * double(kFramerate);
+    const double instSpd = std::hypot(rmX, rmZ) * double(kFramerate);
+    smoothedYawRate += (instYawRate - smoothedYawRate) * 0.22;
+    smoothedRootSpd += (instSpd - smoothedRootSpd) * 0.22;
 
     const Vec localTrans{rmX, 0.0, rmZ};
     traj[kRootIndex].pos = curRoot.fromLocalPos(localTrans);
@@ -930,7 +996,7 @@ void MannAgentState::finishStep(const float* yOut, const StepContext& ctx) {
 
     if (binding && binding->valid && desiredStyles[2] < 0.05 && desiredStyles[3] < 0.05 &&
         desiredStyles[4] < 0.05 && desiredStyles[5] < 0.05) {
-        const double straightFactor = std::clamp(1.0 - std::abs(effectiveTurn) / 0.20, 0.0, 1.0);
+        const double straightFactor = std::clamp(1.0 - std::abs(effectiveTurn) / 0.10, 0.0, 1.0);
         if (stationaryIdle) {
             constexpr double kIdleLatDamp = 0.45;
             for (int j : {0, 1, 2, 3, 4, 5, 24, 25, 26}) {
@@ -1052,6 +1118,16 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
     const double scanW = idleW * (1.0 - 0.80 * std::clamp(lookAtWeight, 0.0, 1.0));
     const double tailEnv = 0.65 + 0.35 * std::sin(tIdle * 0.37 + phi * 0.6);
 
+    // Physically grounded centripetal banking & tail counterbalance rudder during sharp high-speed turns.
+    // Strictly zero during straight locomotion and Idle (deadzone rejects micro gait oscillation).
+    const double moveW = 1.0 - idleW;
+    const double centripetal = (smoothedYawRate * smoothedRootSpd) / 9.81;
+    const double bankMag = std::clamp((std::abs(centripetal) - 0.06) * 0.24, 0.0, 0.14) * moveW;
+    const double bankRoll = (centripetal >= 0.0) ? bankMag : -bankMag;
+    const double rudderMag = std::clamp((std::abs(smoothedYawRate) - 0.35) * 0.12, 0.0, 0.36) * moveW;
+    const double tailRudderYaw = (smoothedYawRate >= 0.0) ? -rudderMag : rudderMag;
+    const double sharpLookFade = 1.0 - 0.80 * std::clamp((std::abs(smoothedTurnRad) - 0.55) / 1.15, 0.0, 1.0);
+
     // bonePos/Fwd/Up were unpacked in the pre-step root frame (now stored at kRootIndex - 1).
     // Use rigid hierarchical FK for all child joint positions so wolf_mann.glb's exact bone lengths
     // are strictly preserved (zero joint dislocation, leg bowing, or limb stretching across retargeted proportions).
@@ -1067,6 +1143,30 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
 
             Mat4 rCur = basisFromFwdUpVoxel(unityToVoxel(fU), unityToVoxel(uU));
             Mat4 rDelta = rCur * binding.meanRotInv[mi];
+
+            if (std::abs(bankRoll) > 1e-5 || std::abs(tailRudderYaw) > 1e-5) {
+                double tRoll = 0.0, tYaw = 0.0;
+                if (mannIdx <= 3) { // Becken, Bauch, Bauch.001, Brust: full centripetal lean
+                    tRoll = bankRoll;
+                } else if (mannIdx == 4) { // Hals: counter-stabilize slightly toward horizon
+                    tRoll = bankRoll * 0.65;
+                } else if (mannIdx == 5) { // Kopf: predators keep eyes steadier than torso
+                    tRoll = bankRoll * 0.35;
+                } else if (mannIdx == 6 || mannIdx == 7 || mannIdx == 11 || mannIdx == 12 ||
+                           mannIdx == 16 || mannIdx == 17 || mannIdx == 20 || mannIdx == 21) {
+                    tRoll = bankRoll * 0.85;
+                } else if (mannIdx == 8 || mannIdx == 13 || mannIdx == 18 || mannIdx == 22) {
+                    tRoll = bankRoll * 0.50;
+                } else if (mannIdx >= 24 && mannIdx <= 26) { // Schwanz..Schwanz.002: dynamic counterbalance rudder
+                    static constexpr double kTailW[3]{0.45, 0.75, 1.0};
+                    tRoll = bankRoll * 1.15;
+                    tYaw = tailRudderYaw * kTailW[mannIdx - 24];
+                }
+                if (std::abs(tRoll) + std::abs(tYaw) > 1e-6) {
+                    const Mat4 turnRot = Mat4::fromTransform({{}, Quat::fromEuler(0.0, tRoll, tYaw), {1, 1, 1}});
+                    rDelta = turnRot * rDelta;
+                }
+            }
 
             if (idleW > 1e-3) {
                 double dPitch = 0.0, dRoll = 0.0, dYaw = 0.0;
@@ -1107,10 +1207,11 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             }
 
             // Optional smooth additive LookAt on Neck (4) and Head (5), clamped to anatomical canine range
+            // and gently faded during extreme sharp turns so MANN's native head-lead never over-twists.
             if (lookAtWeight > 1e-4 && (mannIdx == 4 || mannIdx == 5)) {
                 const double clampedYaw = std::clamp(lookAtYaw, -0.68, 0.68);
                 const double clampedPitch = std::clamp(lookAtPitch, -0.25, 0.30);
-                const double w = std::clamp(lookAtWeight, 0.0, 1.0) * (mannIdx == 5 ? 0.48 : 0.22);
+                const double w = std::clamp(lookAtWeight, 0.0, 1.0) * sharpLookFade * (mannIdx == 5 ? 0.48 : 0.22);
                 const Mat4 lookRot = Mat4::fromTransform({{}, Quat::fromEuler(clampedPitch * w, 0.0, clampedYaw * w), {1, 1, 1}});
                 rDelta = lookRot * rDelta;
             }
@@ -1120,9 +1221,15 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             Vec pV = (joint.parent >= 0)
                 ? outPalette.modelMatrices[std::size_t(joint.parent)].transformPoint(joint.bindLocal.translation)
                 : (binding.bindPosVoxel[mi] + (unityToVoxel(pU) - binding.meanPosVoxel[mi]));
-            if (mannIdx == 0 && idleW > 1e-3) {
-                pV.z += 0.0045 * breath * idleW;
-                pV.x += 0.0055 * swayWave * idleW;
+            if (mannIdx == 0) {
+                if (idleW > 1e-3) {
+                    pV.z += 0.0045 * breath * idleW;
+                    pV.x += 0.0055 * swayWave * idleW;
+                }
+                if (std::abs(bankRoll) > 1e-5) {
+                    pV.x += 0.045 * std::sin(bankRoll);
+                    pV.z -= 0.018 * std::abs(std::sin(bankRoll));
+                }
             }
 
             // Front & hind paws (Vorderpfote_R/L, Vorderpfote_R/L_end, Pfote2_R/L):
@@ -1149,8 +1256,11 @@ void MannAgentState::buildSkinningPalette(const Skeleton& skeleton, const MannSk
             model.m[2][3] = pV.z;
             outPalette.modelMatrices[i] = model;
         } else {
-            // Secondary child bones (ears, jaw, tail tip, eyes, claws) follow parent with subtle Idle life.
+            // Secondary child bones (ears, jaw, tail tip, eyes, claws) follow parent with subtle Idle & turn life.
             Transform localT = joint.bindLocal;
+            if (int(i) == binding.tailTipSkel && std::abs(tailRudderYaw) > 1e-5) {
+                localT.rotation = localT.rotation * Quat::fromEuler(0.0, 0.0, tailRudderYaw * 0.28);
+            }
             if (idleW > 1e-3) {
                 const int idx = int(i);
                 if (idx == binding.earLSkel || idx == binding.earRSkel) {

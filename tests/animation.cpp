@@ -488,13 +488,122 @@ int main(int argc, char** argv) {
                     check(galSpd > 2.8 && galCorr > 0.35 && maxPawZ > 0.12,
                           "Mid-run Shift transition breaks out of Trot into true in-phase bounding gallop");
                 }
+                {
+                    // Measure Gallop -> 90 deg sharp cut and Gallop -> 180 deg hairpin reversal dynamics!
+                    auto probeSharpTurn = [&](const char* label, double targetTurnDeg) {
+                        MannAgentState st;
+                        st.initialize(wolf.mann, &wolf.mannBinding);
+                        const std::array<double, 6> mv{0, 1, 0, 0, 0, 0};
+                        for (int k = 0; k < 180; ++k) st.step(wolf.mann, 1.0 / 60.0, 3.1, 0.0, mv, &wolf.mannBinding);
+                        double yaw = 0.0; // radians, +right
+                        Vec worldPos{};
+                        const double targetYaw = targetTurnDeg * (3.14159265358979323846 / 180.0);
+                        double timeToAlign = -1.0;
+                        double peakYawRateDeg = 0.0;
+                        double maxForwardOvershoot = 0.0;
+                        double minTurnSpeed = 1e9;
+                        double maxBodyRollDeg = 0.0;
+                        double maxSpineYawDeg = 0.0;
+                        double maxHeadLeadDeg = 0.0;
+                        double minPelvisZ = 1e9, maxPelvisZ = -1e9, maxPawZ = 0.0;
+                        constexpr std::array<int, 4> kPaws{9, 14, 19, 23};
+                        std::array<Vec, 4> prevWorldPaw{};
+                        bool hasPrevW = false;
+                        double turnSlipSum = 0.0;
+                        int turnSlipN = 0;
+                        double postDist = 0.0;
+                        int postFrames = 0;
+                        double turnSignLock = (targetTurnDeg >= 0.0) ? 1.0 : -1.0;
+                        for (int k = 0; k < 210; ++k) {
+                            double rem = targetYaw - yaw;
+                            while (rem > 3.14159265358979323846) rem -= 2.0 * 3.14159265358979323846;
+                            while (rem < -3.14159265358979323846) rem += 2.0 * 3.14159265358979323846;
+                            if (std::abs(rem) > 2.85) rem = turnSignLock * std::abs(rem);
+                            const double turnCmd = std::clamp(rem / 3.14159265358979323846, -1.0, 1.0);
+                            st.step(wolf.mann, 1.0 / 60.0, 3.1, turnCmd, mv, &wolf.mannBinding);
+                            SkinningPalette pal;
+                            st.buildSkinningPalette(wolf.skeleton, wolf.mannBinding, 0, 0, 0, pal);
+                            st.lockRootDeltaToContacts(wolf.mannBinding, pal);
+
+                            yaw += st.lastYawDeltaRad;
+                            const double cy = std::cos(yaw), sy = std::sin(yaw);
+                            const Vec fwdW{sy, cy, 0.0};
+                            const Vec rightW{cy, -sy, 0.0};
+                            const Vec dW = rightW * st.lastRootDeltaLocal.x + fwdW * st.lastRootDeltaLocal.y;
+                            worldPos = worldPos + dW;
+                            const double instSpd = length(dW) * 60.0;
+                            const double yawRateDeg = std::abs(st.lastYawDeltaRad) * 60.0 * (180.0 / 3.14159265358979323846);
+                            peakYawRateDeg = std::max(peakYawRateDeg, yawRateDeg);
+                            maxForwardOvershoot = std::max(maxForwardOvershoot, worldPos.y);
+                            if (k < 60) minTurnSpeed = std::min(minTurnSpeed, instSpd);
+                            if (timeToAlign < 0.0 && std::abs(rem) < (15.0 * 3.14159265358979323846 / 180.0)) {
+                                timeToAlign = double(k) / 60.0;
+                            }
+                            if (k >= 120) {
+                                postDist += length(dW);
+                                ++postFrames;
+                            }
+                            // Measure exact delta torso roll, spine bend, head lead from skinMatrices (= model * invBind)
+                            const Mat4& sPel = pal.skinMatrices[std::size_t(jBecken)];
+                            const Mat4& sCh  = pal.skinMatrices[std::size_t(jBrust)];
+                            const Mat4& sHd  = pal.skinMatrices[std::size_t(jKopf)];
+                            const Vec pelUp = unit(sPel.transformDirection({0, 0, 1}), {0, 0, 1});
+                            const double rollDeg = std::atan2(pelUp.x, std::max(0.01, pelUp.z)) * (180.0 / 3.14159265358979323846);
+                            const Vec chFwd = unit(sCh.transformDirection({0, 1, 0}), {0, 1, 0});
+                            const Vec hdFwd = unit(sHd.transformDirection({0, 1, 0}), {0, 1, 0});
+                            const double spineDeg = std::atan2(chFwd.x, std::max(0.01, chFwd.y)) * (180.0 / 3.14159265358979323846);
+                            const double headDeg  = std::atan2(hdFwd.x, std::max(0.01, hdFwd.y)) * (180.0 / 3.14159265358979323846);
+                            maxBodyRollDeg = std::max(maxBodyRollDeg, std::abs(rollDeg));
+                            maxSpineYawDeg = std::max(maxSpineYawDeg, std::abs(spineDeg));
+                            maxHeadLeadDeg = std::max(maxHeadLeadDeg, std::abs(headDeg));
+                            const Vec pBecken = posedPos(pal, jBecken);
+                            minPelvisZ = std::min(minPelvisZ, pBecken.z);
+                            maxPelvisZ = std::max(maxPelvisZ, pBecken.z);
+                            maxPawZ = std::max(maxPawZ, std::max(posedPos(pal, jPawR).z, posedPos(pal, jPawL).z));
+                            for (int p = 0; p < 4; ++p) {
+                                const int si = wolf.mannBinding.mannToSkel[std::size_t(kPaws[std::size_t(p)])];
+                                const Vec pl = posedPos(pal, si);
+                                const Vec pw = worldPos + rightW * pl.x + fwdW * pl.y + Vec{0, 0, pl.z};
+                                if (hasPrevW && pl.z < 0.025 && prevWorldPaw[std::size_t(p)].z < 0.025) {
+                                    const double slip = std::hypot(pw.x - prevWorldPaw[std::size_t(p)].x,
+                                                                   pw.y - prevWorldPaw[std::size_t(p)].y) * 60.0;
+                                    turnSlipSum += slip;
+                                    ++turnSlipN;
+                                }
+                                prevWorldPaw[std::size_t(p)] = pw;
+                            }
+                            hasPrevW = true;
+                        }
+                        const double avgTurnSlip = turnSlipN ? (turnSlipSum / double(turnSlipN)) : 0.0;
+                        const double postSpd = postFrames ? (postDist / (double(postFrames) / 60.0)) : 0.0;
+                        std::cout << "  SharpTurn [" << label << "]: alignT=" << timeToAlign
+                                  << "s | peakYaw=" << peakYawRateDeg << " deg/s | overshoot=" << maxForwardOvershoot
+                                  << "m | minSpd=" << minTurnSpeed << " -> exitSpd=" << postSpd
+                                  << " m/s | roll=" << maxBodyRollDeg << " deg | spine=" << maxSpineYawDeg
+                                  << " deg | head=" << maxHeadLeadDeg << " deg | slip=" << avgTurnSlip
+                                  << " | pelZ=[" << minPelvisZ << "," << maxPelvisZ << "] maxPawZ=" << maxPawZ << "\n";
+                        check(timeToAlign > 0.0 && timeToAlign <= (targetTurnDeg > 120.0 ? 1.15 : 0.85),
+                              "MANN sharp turn completes rapidly like SIGGRAPH 2018 demo");
+                        check(peakYawRateDeg > (targetTurnDeg > 120.0 ? 210.0 : 140.0),
+                              "MANN sharp turn achieves agile quadruped pivot rate");
+                        check(maxForwardOvershoot < (targetTurnDeg > 120.0 ? 0.65 : 1.05),
+                              "MANN sharp turn brakes tightly into apex without wide drifting arc");
+                        check(postSpd > 2.8, "MANN wolf explosively re-accelerates back to gallop after sharp turn");
+                        check(maxBodyRollDeg > 12.0 && maxSpineYawDeg > 18.0 && maxHeadLeadDeg > 40.0,
+                              "MANN sharp turn exhibits authentic body banking, spine C-curve, and head anticipation");
+                        check(avgTurnSlip < 0.25 && minPelvisZ > 0.28 && maxPelvisZ < 0.60 && maxPawZ < 0.185,
+                              "MANN sharp turn preserves planted paws and anatomical quadruped posture");
+                    };
+                    probeSharpTurn("Gallop->90Cut", 90.0);
+                    probeSharpTurn("Gallop->180Hairpin", 180.0);
+                }
             }
             auto verifyScenario = [&](const char* label, auto cmdFn, int frames) {
                 MannAgentState st;
                 st.initialize(wolf.mann, &wolf.mannBinding);
                 double maxChestMinusPelvisZ = -1e9, minChestMinusPelvisZ = 1e9;
                 double minPelvisZ = 1e9, maxPelvisZ = -1e9;
-                double maxFrontPawZ = -1e9, minHeadYMinusChestY = 1e9;
+                double maxFrontPawZ = -1e9, minHeadYMinusChestY = 1e9, minHeadAlongChest = 1e9;
                 double maxTrajVel = 0.0;
                 for (int k = 0; k < frames; ++k) {
                     double spd = 0.0, turn = 0.0, lookYaw = 0.0, lookPitch = 0.0, lookW = 0.0;
@@ -511,6 +620,8 @@ int main(int argc, char** argv) {
                     const Vec pKopf = posedPos(pal, jKopf);
                     const Vec pFR = posedPos(pal, jPawR);
                     const Vec pFL = posedPos(pal, jPawL);
+                    const Vec chestFwd = unit(pal.skinMatrices[std::size_t(jBrust)].transformDirection({0, 1, 0}), {0, 1, 0});
+                    const Vec chestFwd2D = unit({chestFwd.x, chestFwd.y, 0.0}, {0, 1, 0});
                     const double dz = pBrust.z - pBecken.z;
                     maxChestMinusPelvisZ = std::max(maxChestMinusPelvisZ, dz);
                     minChestMinusPelvisZ = std::min(minChestMinusPelvisZ, dz);
@@ -518,15 +629,16 @@ int main(int argc, char** argv) {
                     maxPelvisZ = std::max(maxPelvisZ, pBecken.z);
                     maxFrontPawZ = std::max(maxFrontPawZ, std::max(pFR.z, pFL.z));
                     minHeadYMinusChestY = std::min(minHeadYMinusChestY, pKopf.y - pBrust.y);
+                    minHeadAlongChest = std::min(minHeadAlongChest, (pKopf.x - pBrust.x) * chestFwd2D.x + (pKopf.y - pBrust.y) * chestFwd2D.y);
                 }
                 std::cout << "  MANN scenario [" << label << "]: pelvisZ=[" << minPelvisZ << ", " << maxPelvisZ
                           << "] chest-pelvis dZ=[" << minChestMinusPelvisZ << ", " << maxChestMinusPelvisZ
                           << "] maxFrontPawZ=" << maxFrontPawZ << " min(headY-chestY)=" << minHeadYMinusChestY
-                          << " maxTrajVel=" << maxTrajVel << "\n";
+                          << " minHeadChestFwd=" << minHeadAlongChest << " maxTrajVel=" << maxTrajVel << "\n";
                 check(minPelvisZ > 0.28 && maxPelvisZ < 0.60, "MANN pelvis stays at natural quadruped standing/running height");
                 check(minChestMinusPelvisZ > -0.08 && maxChestMinusPelvisZ < 0.11, "MANN spine stays level without rearing or collapsing");
                 check(maxFrontPawZ < 0.18, "MANN front paws stay within natural stride lift");
-                check(minHeadYMinusChestY > 0.08, "MANN head stays naturally in front of chest under LookAt");
+                check(minHeadAlongChest > 0.06 && minHeadYMinusChestY > 0.0, "MANN head stays naturally in front of chest under LookAt and hairpin turns");
                 check(maxTrajVel < 5.0, "MANN future trajectory velocity remains bounded");
             };
             verifyScenario("Idle", [](int, double& s, double& t, auto& st, double&, double&, double&) {
@@ -733,6 +845,24 @@ int main(int argc, char** argv) {
                           << (sprintDist / 1.5) << " m/s, hudSpeed=" << afterSprint->actualSpeed << " m/s)\n";
                 check(trotDist > 2.5 && sprintDist > trotDist * 2.1 && sprintDist > 7.5,
                       "Shift sprint visibly accelerates MANN wolf to >2.1x normal trot speed");
+
+                // Verify live player-controlled 180 deg hairpin reversal from full Shift gallop!
+                const Vec revDir = unit(sprintDir * -1.0);
+                gorgeTest.setPlayerControl({tw.id, true, revDir, 7.2, false, true});
+                double revAlignT = -1.0;
+                for (int f = 0; f < 90; ++f) {
+                    gorgeTest.updateGpu({forestSite}, {forestSite}, 1.0 / 60.0, gpuInst, gpuBones);
+                    const auto cur = gorgeTest.findWolf(tw.id);
+                    if (cur && revAlignT < 0.0) {
+                        const Vec curF = unit(cur->forward - upW * dot(cur->forward, upW));
+                        if (dot(curF, revDir) > 0.90) revAlignT = double(f + 1) / 60.0;
+                    }
+                }
+                const auto afterRev = gorgeTest.findWolf(tw.id);
+                check(afterRev.has_value() && revAlignT > 0.0 && revAlignT < 1.20,
+                      "Player-controlled MANN wolf executes crisp 180 deg hairpin reversal from Shift gallop");
+                std::cout << "  MANN Player 180 deg Hairpin Reversal: aligned within 25 deg in " << revAlignT
+                          << " s (exit hudSpeed=" << afterRev->actualSpeed << " m/s)\n";
                 gorgeTest.setPlayerControl({});
             }
 

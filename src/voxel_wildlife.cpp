@@ -1656,11 +1656,16 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
             }
         }
 
-        // Smooth heading turn with damped angular velocity
+        // Smooth heading turn with damped angular velocity & 180 deg hairpin chirality lock
         Vec curFwd = unit(w.forward - up * dot(w.forward, up), {0, 1, 0});
         desiredDir = unit(desiredDir - up * dot(desiredDir, up), curFwd);
         const Vec curRight = unit(cross(curFwd, up));
-        const double signedTurn = std::atan2(dot(desiredDir, curRight), std::clamp(dot(desiredDir, curFwd), -1.0, 1.0));
+        double signedTurn = std::atan2(dot(desiredDir, curRight), std::clamp(dot(desiredDir, curFwd), -1.0, 1.0));
+        if (std::abs(signedTurn) > 2.75) {
+            signedTurn = w.turnSignHint * std::abs(signedTurn);
+        } else if (std::abs(signedTurn) > 0.12) {
+            w.turnSignHint = (signedTurn >= 0.0) ? 1.0 : -1.0;
+        }
         const double maxTurnRate = controlled ? 3.6
             : ((w.behavior == WolfBehavior::Flee) ? 3.0 : (w.behavior == WolfBehavior::Alert ? 2.6 : 1.9));
         const double targetYawRate = std::clamp(signedTurn * (controlled ? 3.4 : 2.8), -maxTurnRate, maxTurnRate);
@@ -1674,25 +1679,26 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         const Vec right = unit(cross(newFwd, up));
 
         const double turnSlowdown = (w.behavior == WolfBehavior::Alert || controlled) ? 1.0
-            : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0);
+            : (asset_.usingMann ? std::clamp(1.0 - std::abs(signedTurn) * 0.10, 0.78, 1.0)
+                                : std::clamp(1.0 - std::abs(signedTurn) * 0.28, 0.38, 1.0));
         const double targetSpeed = desiredSpeed * turnSlowdown;
-        const double accel = (targetSpeed > w.speed) ? (controlled ? 8.5 : 5.2) : (controlled ? 9.5 : 7.5);
+        const double accel = (targetSpeed > w.speed) ? (controlled ? 9.5 : 5.6) : (controlled ? 9.5 : 7.5);
         w.prevSpeed = w.speed;
         w.speed += (targetSpeed - w.speed) * (1.0 - std::exp(-accel * dt));
         if (w.speed < 0.02 && targetSpeed < 0.02) w.speed = 0.0;
         const double forwardAccel = (dt > 1e-5) ? std::clamp((w.speed - w.prevSpeed) / dt, -8.0, 8.0) : 0.0;
 
-        // Natural cadence multiplier: MANN now enters its true in-phase bounding gallop natively
-        // around desiredSpeed >= 2.5 (~6.7 m/s world at 1.0x), so only a subtle 1.12x athletic boost is needed.
+        // Natural cadence multiplier: MANN enters true in-phase bounding gallop natively around >= 2.5 m/s;
+        // ease cadence slightly through extreme hairpin apexes for weighty braking, then explode out at 1.12x.
+        const double apexEase = std::clamp((std::abs(signedTurn) - 0.85) / 1.25, 0.0, 1.0);
         const double targetCadence = controlled
-            ? ((playerControl_.sprint && desiredSpeed > 4.0) ? 1.12 : 1.0)
+            ? ((playerControl_.sprint && desiredSpeed > 4.0) ? (1.12 - 0.07 * apexEase) : 1.0)
             : 1.0;
         w.sprintCadence += (targetCadence - w.sprintCadence) * (1.0 - std::exp(-7.0 * dt));
 
         // Store MANN high-level steering commands across all 4 native quadruped gaits:
         //   0.0 = Idle | ~0.85 = Walk/Pace | ~1.75 = Diagonal Trot | 2.6..3.25 = True Bounding Gallop!
-        // - Note: MANN style[4] ("Stand") is hind-leg rearing/begging, NOT four-legged alert! Use Idle (style[0]).
-        // - When Alert and facing away from threat, step gently in Move mode so feet actually pivot around.
+        //   desiredTurnCmd in [-1..+1] represents full [-180..+180 deg] signed heading delta (+right / -left).
         double mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 3.25);
         if (controlled && playerControl_.sprint && desiredSpeed > 4.0) {
             mannSpeed = std::clamp(w.speed / std::max(w.scale, 0.5), 0.0, 3.25);
@@ -1701,7 +1707,7 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
             // triggers the transition from Diagonal Trot into True Bounding Gallop!
             mannSpeed = std::min(mannSpeed, 1.85);
         }
-        const double mannTurn = std::clamp(signedTurn / (controlled ? 0.85 : 1.1), -1.0, 1.0);
+        const double mannTurn = std::clamp(signedTurn / kPi, -1.0, 1.0);
         if (w.behavior == WolfBehavior::Alert && std::abs(signedTurn) > 0.55) {
             mannSpeed = std::max(mannSpeed, 0.55);
         }
@@ -1809,8 +1815,8 @@ void WildlifeManager::stepBehavior(double dt, const std::vector<Vec>& spawnSourc
         double desiredLookPitch = 0.0;
         if (controlled && w.behavior != WolfBehavior::Howl) {
             if (w.speed > 0.25 && std::abs(signedTurn) > 0.04) {
-                desiredLookWeight = 0.65;
-                desiredLookYaw = std::clamp(-signedTurn * 0.45, -0.58, 0.58);
+                desiredLookWeight = asset_.usingMann ? 0.45 : 0.65;
+                desiredLookYaw = std::clamp(-signedTurn * 0.45, -0.55, 0.55);
                 desiredLookPitch = 0.04;
             }
         } else if (closestInvDist < 36.0 && w.behavior != WolfBehavior::Howl) {

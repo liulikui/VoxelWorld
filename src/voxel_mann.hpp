@@ -116,6 +116,9 @@ struct MannAgentState {
     double idleClock{};
     double idleSeed{};
     double idleBlend{1.0};
+    double smoothedTurnRad{};  // smoothed commanded turn angle (rad, +right / -left)
+    double smoothedYawRate{};  // smoothed actual root yaw rate (rad/s, +right / -left)
+    double smoothedRootSpd{};  // smoothed actual native root speed (m/s)
 
     void initialize(const MannNetwork& network, const MannSkeletonBinding* binding = nullptr);
 
@@ -125,6 +128,8 @@ struct MannAgentState {
         Vec curRootFwd{0, 0, 1};
         Vec curRootRight{1, 0, 0};
         double effectiveTurn{};
+        double turnAngleRad{};
+        double sharpness{};
         bool stationaryIdle{};
         float gallopLogitBias{};
         std::array<double, MannNetwork::kNumStyles> desiredStyles{};
