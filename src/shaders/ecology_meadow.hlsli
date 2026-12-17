@@ -184,8 +184,10 @@ struct GpuGrassInteractor {
     float4 velPad;          // xyz = world tangent velocity (m/s)
 };
 StructuredBuffer<GpuGrassInteractor> grassInteractors : register(t46);
+static const uint GRASS_FIELD_CELLS = 96;
+StructuredBuffer<float4> grassFieldNodes : register(t47);
 
-float2 grassInteractionPush(float3 bladeRel, float3 right, float3 forward, float3 up, float dist, bool usePrev) {
+float2 grassInteractionPushExact(float3 bladeRel, float3 right, float3 forward, float3 up, float dist, bool usePrev) {
     const uint count = (uint)grassInteract.w;
     const float maxRange = grassInteract.y;
     const float rangeFade = 1.0 - smoothstep(maxRange * 0.78, maxRange, dist);
@@ -212,6 +214,55 @@ float2 grassInteractionPush(float3 bladeRel, float3 right, float3 forward, float
         totalPush += float2(dot(worldPush, right), dot(worldPush, forward)) * influence;
     }
     return totalPush * (rangeFade * grassInteract.z);
+}
+
+uint grassFieldIndex(int x, int y) {
+    return uint(y) * GRASS_FIELD_CELLS + uint(x);
+}
+
+float2 grassFieldPick(float4 value, bool usePrev) {
+    return usePrev ? value.zw : value.xy;
+}
+
+float2 grassInteractionPushField(float3 bladeRel, float3 right, float3 forward, bool usePrev) {
+    const float3 fieldUp = normalize(planetEyeHi.xyz + planetEyeLo.xyz);
+    float3 fieldForward = cross(fieldUp, cameraRight.xyz);
+    const float fieldForwardLength = length(fieldForward);
+    if (fieldForwardLength < 1e-5) return 0;
+    fieldForward /= fieldForwardLength;
+
+    const float2 p = float2(dot(bladeRel, cameraRight.xyz), dot(bladeRel, fieldForward));
+    const float extent = grassField.y;
+    const float cellSize = grassField.z;
+    if (any(abs(p) > extent)) return 0;
+
+    float2 g = (p + extent) / cellSize - 0.5;
+    g = clamp(g, 0.0, float(GRASS_FIELD_CELLS - 1));
+    const int2 i0 = (int2)floor(g);
+    const int2 lastCell = int2(GRASS_FIELD_CELLS - 1, GRASS_FIELD_CELLS - 1);
+    const int2 i1 = min(i0 + 1, lastCell);
+    const float2 f = g - floor(g);
+    const float4 n00 = grassFieldNodes[grassFieldIndex(i0.x, i0.y)];
+    const float4 n10 = grassFieldNodes[grassFieldIndex(i1.x, i0.y)];
+    const float4 n01 = grassFieldNodes[grassFieldIndex(i0.x, i1.y)];
+    const float4 n11 = grassFieldNodes[grassFieldIndex(i1.x, i1.y)];
+    const float2 lowerX = lerp(grassFieldPick(n00, usePrev), grassFieldPick(n10, usePrev), f.x);
+    const float2 upperX = lerp(grassFieldPick(n01, usePrev), grassFieldPick(n11, usePrev), f.x);
+    const float2 cameraPush = lerp(lowerX, upperX, f.y);
+
+    const float3 worldPush = cameraRight.xyz * cameraPush.x + fieldForward * cameraPush.y;
+    return float2(dot(worldPush, right), dot(worldPush, forward));
+}
+
+float2 grassInteractionPush(float3 bladeRel, float3 right, float3 forward, float3 up, float dist, bool usePrev) {
+    const float maxRange = grassInteract.y;
+    const float rangeFade = 1.0 - smoothstep(maxRange * 0.78, maxRange, dist);
+    if (rangeFade <= 0.001) return 0;
+    if (grassField.x > 0.5) {
+        return grassInteractionPushField(bladeRel, right, forward, usePrev) *
+               (rangeFade * grassInteract.z);
+    }
+    return grassInteractionPushExact(bladeRel, right, forward, up, dist, usePrev);
 }
 
 void partGrassBlade(EcologyJoint blade, float2 push, inout float3 p, inout float3 normal) {

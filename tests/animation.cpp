@@ -2,6 +2,7 @@
 #include "voxel_glb.hpp"
 #include "voxel_wildlife.hpp"
 #include "voxel_birds.hpp"
+#include "snow_tracks.hpp"
 
 #include <algorithm>
 #include <array>
@@ -885,6 +886,57 @@ int main(int argc, char** argv) {
                 std::cout << "  Ecological Gobi (Ctrl+5): " << gobiSt.activeWolves << " wolves ("
                           << gobiSt.activePacks << " packs)\n";
                 check(gobiSt.activeWolves >= 2, "wolves spawn ecologically in Biome::Gobi");
+
+                const Vec snowDir=ecologyPlanet.ecologySite(Biome::Snow);
+                const Vec snowSite=ecologyPlanet.surface(snowDir);
+                WildlifeManager winterWolves(ecologyPlanet,42,4);
+                SnowTracks winterTracks;
+                winterTracks.reset(snowSite);
+                winterWolves.updateGpu({snowSite},{snowSite},1.0/60,gpuInst,gpuBones);
+                const auto snowWolf=winterWolves.nearestWolf(snowSite);
+                check(snowWolf.has_value(),"wolves spawn in the Ctrl+3 snow basin");
+                const auto winterWolf=winterWolves.findWolf(*snowWolf);
+                winterWolves.setPlayerControl({*snowWolf,true,winterWolf->forward,2.5,false,false});
+                unsigned liftSeed=0;
+                for (int frame=1; frame<=120; ++frame) {
+                    winterTracks.expire(double(frame)/60);
+                    const auto controlledWolf=winterWolves.findWolf(*snowWolf);
+                    check(controlledWolf.has_value(),"the controlled snow wolf remains active");
+                    winterWolves.updateGpu({snowSite},{snowSite},1.0/60,gpuInst,gpuBones,&winterTracks,controlledWolf->position);
+                    if (!winterTracks.lifts().empty()) liftSeed=winterTracks.lifts().back().seed;
+                }
+                std::cout << "  Ctrl+3 snow contacts: " << winterTracks.stamps().size() << ", lift bursts: " << liftSeed << '\n';
+                check(winterTracks.stamps().size()>=4,"planted wolf paws stamp the snow on the current terrain");
+                check(liftSeed>0,"a moving wolf lifts snow powder from a planted paw");
+                winterTracks.expire(SnowTracks::recoverySeconds+3);
+                check(winterTracks.stamps().empty() && winterTracks.lifts().empty(),"snow contacts and powder expire");
+                SnowTracks::Paw standingPaw;
+                const auto snowForward=frameAt(snowDir)[0];
+                winterTracks.reset(snowSite);
+                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,1.0/60);
+                winterTracks.expire(SnowTracks::recoverySeconds-.5);
+                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,1.0/60);
+                winterTracks.expire(SnowTracks::recoverySeconds+.5);
+                check(winterTracks.stamps().size()==1 && winterTracks.lifts().empty(),
+                      "a stationary paw keeps its depression without spawning powder");
+                winterTracks.stepPaw(standingPaw,snowSite+snowForward*3,snowDir,snowForward,.2,1,1.0/60);
+                check(winterTracks.lifts().empty(),"a teleported paw does not kick up powder");
+                std::array<SnowTracks::Invoker,2> invokersInSnow{};
+                winterTracks.reset(snowSite);
+                for (int frame=0; frame<=40; ++frame) {
+                    winterTracks.expire(double(frame)/60);
+                    for (std::size_t i=0; i<invokersInSnow.size(); ++i) {
+                        const Vec position=snowSite+snowForward*(frame*.042)+cross(snowDir,snowForward)*double(i);
+                        winterTracks.stepInvoker(invokersInSnow[i],position,snowForward,1.0/60);
+                    }
+                }
+                check(invokersInSnow[0].sink>.15 && invokersInSnow[1].sink>.15 &&
+                      winterTracks.stamps().size()>=14 && !winterTracks.lifts().empty(),
+                      "both default invokers settle and move through the snow");
+                const auto powderCount=winterTracks.lifts().size();
+                winterTracks.stepInvoker(invokersInSnow[0],snowSite+snowForward*20,snowForward,1.0/60);
+                check(winterTracks.lifts().size()==powderCount && invokersInSnow[0].sink<.05,
+                      "a teleported invoker starts a new contact without a long trail or a powder burst");
 
                 // Verify ray picking, direct player control, and Shift-sprint speed boost on live MANN wolves.
                 const auto infos = gorgeTest.wolfInfos();

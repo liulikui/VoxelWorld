@@ -41,8 +41,9 @@ MaterialTargets evaluateSurfaceGrad(float3 relative,float3 derivativeX,float3 de
         const float gradientLimit=min(1,footprint*1.8/max(lengths,1e-6));
         float meadow;
         const float stoneExposure=code==251?saturate(normalData.w-1):0;
+        const float packedSnow=code<=224?saturate((float(code)-32)/192):0;
         albedo=ecologyTerrainMaterial(relative,radial,derivativeX*gradientLimit,derivativeY*gradientLimit,
-                                     screenPixel,source.rgb,footprint,stoneExposure,normal,roughness,meadow);
+                                     screenPixel,source.rgb,footprint,stoneExposure,packedSnow,normal,roughness,meadow);
         source.a=meadow;
     } else if(terrainParams.x>0.5 && sunlight.w<0.5)
         albedo=geologyMaterial(radial,relative,source.rgb,footprint,detail,normal,roughness);
@@ -197,11 +198,12 @@ float4 deferredPS(Sky input) : SV_Target {
     const float f0=code==252?.032:glacialIce?.020:(terrainParams.x>1.5 && terrainParams.x<2.5)?.055:.04;
     float3 eyeDirection = -viewDirection;
     float3 radiance=albedo*ambient+pbrDirect(normal,eyeDirection,sunlight.xyz,albedo,roughness,f0,sss,grass)*shadow;
+    if(terrain && terrainParams.x>2.5 && sunlight.w<.5)radiance+=snowFill(relative,normal,albedo,roughness,shadow);
     if(code==250) radiance+=wildlifeFurSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
     if(code==249) radiance+=birdPlumageSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
     if(grass) radiance+=grassMeadowSheen(normal,eyeDirection,sunlight.xyz,albedo,shadow);
-    [branch] if (debugLighting.y>.5 && cameraRight.w>.5)
-        radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness,f0)*(grass?lerp(.35,.72,shadow):1);
+    [branch] if (debugLighting.y>0 && cameraRight.w>.5)
+        radiance+=skyIrradiance(relative,normal,viewDirection,albedo,roughness,f0)*debugLighting.y*(grass?lerp(.35,.72,shadow):1);
     [branch] if (terrainParams.x>2.5 && code<252 && roughness<.61) {
         const float ice=(1-smoothstep(.39,.61,roughness))*smoothstep(.024,.085,albedo.b-albedo.r);
         const float grazing=1-saturate(dot(normal,eyeDirection));

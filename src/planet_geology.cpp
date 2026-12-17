@@ -391,6 +391,7 @@ void Planet::buildGeology(std::uint64_t seed) {
             }
         }
         double scenicScore=-1e9;
+        double winterScore=-1e9;
         for (std::size_t i=0;i<alpineRegions_.size();++i) {
             const auto& r=alpineRegions_[i];
             const double floor=r.canyonFloor(-5900);
@@ -404,7 +405,40 @@ void Planet::buildGeology(std::uint64_t seed) {
                                    2600*std::abs(air.moisture-.65) + (air.temperature>7?780:0);
                 if (score>scenicScore) { scenicScore=score; alpineLookout_=i; }
             }
+            for (const double y : {-7200., -5000., -2800., 0., 2800., 5000., 7200.}) {
+                for (const double offset : {-2300., -1050., 0., 1050., 2300.}) {
+                    const Vec dir=r.direction(r.canyonCenter(y)+offset,y);
+                    const auto surface=sampleSurface(dir,2.5);
+                    const auto weather=climate(dir,surface.elevation);
+                    const double cover=surface.elevation-weather.snowline;
+                    const double grade=dot(surface.normal,dir);
+                    if (cover<120 || cover>650 || weather.temperature<-16 ||
+                        weather.temperature>-2 || grade<.97) continue;
+                    double nearSlope=0;
+                    for (const Vec axis : {r.across,r.across*(-1),r.along,r.along*(-1)}) {
+                        const double nearby=elevation(unit(dir+axis*(135/planetRadius)));
+                        nearSlope=std::max(nearSlope,std::abs(nearby-surface.elevation)/135);
+                    }
+                    if (nearSlope>.29) continue;
+                    double relief=0;
+                    for (unsigned peak=0;peak<r.summitCount;++peak) {
+                        const auto& summit=r.summits[peak];
+                        const double distance=length(dir-r.direction(summit.x,summit.y))*planetRadius;
+                        relief=std::max(relief,(r.floor+1100+summit.relief-surface.elevation)/
+                                                std::max(2200.0,distance));
+                    }
+                    const double score=2.5*std::min(.72,relief)+16*(grade-.97)-3.4*nearSlope-
+                                       std::abs(cover-260)/470-std::abs(weather.temperature+8)/27;
+                    if (score>winterScore) {
+                        winterScore=score;
+                        ecologySites_[std::size_t(Biome::Snow)]=dir;
+                    }
+                }
+            }
         }
+        const Vec snowSite=ecologySite(Biome::Snow);
+        snowBasinElevation_=elevation(snowSite);
+        snowBasinDirection_=snowSite;
         return;
     }
     craterSeed_ = craterHash(std::uint32_t(seed) ^ craterHash(std::uint32_t(seed >> 32)));
@@ -550,16 +584,51 @@ double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double s
         return (crest * crest * crest - 0.35) * amplitude;
     };
     if (preset_ == TerrainPreset::Ecology) {
+        const auto withSnowpack=[&](double height) {
+            if (dot(snowBasinDirection_,snowBasinDirection_)==0) return height;
+            const Vec offset=d-snowBasinDirection_;
+            constexpr double angularReach=snowBasinRadius/planetRadius;
+            const double square=dot(offset,offset);
+            if (square>=angularReach*angularReach) return height;
+            const double distance=std::sqrt(square)*planetRadius;
+            double outerSlope{}, altitudeSlope{};
+            const double outer=1-ramp<withGradient>(1900,snowBasinRadius,distance,outerSlope);
+            const double altitude=ramp<withGradient>(snowBasinElevation_-220,snowBasinElevation_-75,height,altitudeSlope);
+            Vec driftGradient;
+            constexpr double frequency=planetRadius/19;
+            const double drift=geologyNoise<withGradient>(d*frequency+Vec{41,19,37},driftGradient,9);
+            double thickness=.385+.095*drift;
+            Vec thicknessGradient=driftGradient*(.095*frequency);
+            if (distance<150) {
+                double bankSlope{};
+                const double bank=1-ramp<withGradient>(72,150,distance,bankSlope);
+                Vec rippleGradient;
+                constexpr double rippleFrequency=planetRadius/7.5;
+                const double ripple=geologyNoise<withGradient>(d*rippleFrequency+Vec{12,53,16},rippleGradient,4);
+                const double driftHeight=.21*(ripple+.63);
+                thickness+=bank*driftHeight;
+                if constexpr (withGradient) {
+                    thicknessGradient=thicknessGradient+rippleGradient*(.21*bank*rippleFrequency);
+                    if (distance>.01)
+                        thicknessGradient=thicknessGradient-offset*(planetRadius*planetRadius/distance*bankSlope*driftHeight);
+                }
+            }
+            if constexpr (withGradient) {
+                gradient=gradient*(1+thickness*outer*altitudeSlope)+thicknessGradient*(outer*altitude);
+                if (distance>.01) gradient=gradient-offset*(planetRadius*planetRadius/distance*outerSlope*thickness*altitude);
+            }
+            return height+thickness*outer*altitude;
+        };
         const double base=520 + layer(0, 10, {13, 27, 31}, 1120) + ridge(1, 37, {51, 27, 4}, 2250)
              + layer(2, planetRadius / 14700, {16, 31, 27}, 390)
              + layer(3, planetRadius / 2550, {42, 13, 93}, 152)
              + layer(4, planetRadius / 330, {91, 19, 57}, 26)
              + layer(5, planetRadius / 82, {23, 12, 78}, 2.8);
         const auto* region=alpineRegionNear(d,alpineRadius*1.64,true);
-        if (!region) return base;
+        if (!region) return withSnowpack(base);
         const double inverseSpan=planetRadius/region->span;
         const double x=dot(d,region->across)*inverseSpan, y=dot(d,region->along)*inverseSpan;
-        if (x*x+y*y>=alpineRadius*alpineRadius) return base;
+        if (x*x+y*y>=alpineRadius*alpineRadius) return withSnowpack(base);
         double detail=0;
         Vec rockGradient;
         for (unsigned i=0;i<std::size(alpineRockBands);++i) {
@@ -600,9 +669,9 @@ double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double s
         if (height>8250) {
             const double slope=std::exp(-(height-8250)/610);
             if constexpr (withGradient) gradient=gradient*slope;
-            return 8250+610*(1-slope);
+            return withSnowpack(8250+610*(1-slope));
         }
-        return height;
+        return withSnowpack(height);
     }
     const bool mars = preset_ == TerrainPreset::Mars;
     double relief;

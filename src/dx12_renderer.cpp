@@ -11,6 +11,8 @@
 #include "temporal_math.hpp"
 #include "ecology_mesh.hpp"
 #include "ecology_shadow.hpp"
+#include "snow_tracks.hpp"
+#include "world.hpp"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -79,8 +81,9 @@ struct FrameConstants {
     float debugLighting[4]{};
     float tsrDisplay[4]{}, tsrParams[4]{};
     float grassInteract[4]{};
+    float grassField[4]{};
 };
-static_assert(sizeof(FrameConstants) == 356 * sizeof(float));
+static_assert(sizeof(FrameConstants) == 360 * sizeof(float));
 
 struct GpuGrassInteractor {
     float posRadius[4]{};
@@ -89,6 +92,8 @@ struct GpuGrassInteractor {
 };
 static_assert(sizeof(GpuGrassInteractor) == 48);
 constexpr std::size_t maxGrassInteractors = 32;
+constexpr UINT grassFieldCells = 96;
+constexpr UINT grassFieldSrv = 47;
 
 struct EcologyDrawCommand {
     UINT visibleBase, tier;
@@ -269,6 +274,11 @@ struct Dx12Renderer::Impl {
         bool dirty{};
         unsigned fadeGeneration{};
         bool outgoing{};
+        unsigned snowDivisions{};
+        std::vector<GpuVertex> snowSource;
+        Upload snowMesh;
+        std::uint64_t snowMeshRevision{};
+        bool snowDraw{};
     };
     struct Readback { ComPtr<ID3D12Resource> resource; D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{}; };
 
@@ -284,6 +294,11 @@ struct Dx12Renderer::Impl {
         if (debug && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&layer)))) {
             layer->EnableDebugLayer();
             debugLayer = true;
+            ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+            if (!forceWarp && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+                dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            }
         }
         ComPtr<IDXGIFactory4> factory;
         require(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())), "Create DXGI factory");
@@ -793,7 +808,7 @@ struct Dx12Renderer::Impl {
         ranges[6].BaseShaderRegister=overdrawSrv;ranges[6].OffsetInDescriptorsFromTableStart=overdrawSrv;
         ranges[7]=ranges[5];
         ranges[7].BaseShaderRegister=ecologyPbrSrv;ranges[7].OffsetInDescriptorsFromTableStart=ecologyPbrSrv;
-        D3D12_ROOT_PARAMETER parameters[16]{};
+        D3D12_ROOT_PARAMETER parameters[17]{};
         parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameters[0].Descriptor.ShaderRegister = 0;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -814,6 +829,7 @@ struct Dx12Renderer::Impl {
         parameters[13].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[13].Descriptor.ShaderRegister = 44;
         parameters[14].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[14].Descriptor.ShaderRegister = 45;
         parameters[15].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[15].Descriptor.ShaderRegister = 46;
+        parameters[16].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; parameters[16].Descriptor.ShaderRegister = grassFieldSrv;
         D3D12_STATIC_SAMPLER_DESC sampler{};
         sampler.Filter = D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_BORDER;
@@ -957,6 +973,18 @@ struct Dx12Renderer::Impl {
         const auto linePS = compile("linePS", "ps_5_0");
         overlay.PS = linePS.bytecode();
         create(overlay, linePipeline, "Create HDR line overlay pipeline");
+        if (!studio) {
+            auto powder=overlay;
+            const auto powderVS=compile("snowPowderVS","vs_5_0"), powderPS=compile("snowPowderPS","ps_5_0");
+            powder.VS=powderVS.bytecode();
+            powder.PS=powderPS.bytecode();
+            powder.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            auto& powderBlend=powder.BlendState.RenderTarget[0];
+            powderBlend.BlendEnable=TRUE;
+            powderBlend.DestBlend=D3D12_BLEND_INV_SRC_ALPHA;
+            powderBlend.DestBlendAlpha=D3D12_BLEND_INV_SRC_ALPHA;
+            create(powder,snowPowderPipeline,"Create snow powder pipeline");
+        }
         overlay.InputLayout = {};
         overlay.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         const auto screenVS = compile("skyVS", "vs_5_0"), lightingPS = compile(studio?"modelStudioPS":"deferredPS", "ps_5_0");
@@ -1404,6 +1432,31 @@ struct Dx12Renderer::Impl {
         }
     }
 
+    void checkDevice(const char* label) {
+        const HRESULT status=device->GetDeviceRemovedReason();
+        if (SUCCEEDED(status)) return;
+        ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+        if (debugLayer && SUCCEEDED(device.As(&dred))) {
+            std::ostringstream detail;
+            detail<<label<<" (HRESULT 0x"<<std::hex<<unsigned(status)<<')';
+            D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+            if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)) && fault.PageFaultVA)
+                detail<<" GPU page fault address 0x"<<fault.PageFaultVA;
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+            if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs))) {
+                for (const auto* node=breadcrumbs.pHeadAutoBreadcrumbNode; node; node=node->pNext) {
+                    if (node->pLastBreadcrumbValue && *node->pLastBreadcrumbValue<node->BreadcrumbCount) {
+                        detail<<" First incomplete command list at operation "
+                              <<std::dec<<*node->pLastBreadcrumbValue<<" of "<<node->BreadcrumbCount;
+                        break;
+                    }
+                }
+            }
+            throw std::runtime_error(detail.str());
+        }
+        require(status,label);
+    }
+
     void waitFence(ID3D12Fence* targetFence, UINT64 value, const char* label) {
         if (!targetFence || targetFence->GetCompletedValue() >= value) return;
 #if VOXEL_PROFILING
@@ -1414,7 +1467,10 @@ struct Dx12Renderer::Impl {
         }
 #endif
         require(targetFence->SetEventOnCompletion(value, completed), label);
-        if (WaitForSingleObject(completed, 15000) != WAIT_OBJECT_0) throw std::runtime_error("Direct3D 12 frame timed out");
+        if (WaitForSingleObject(completed, 15000) != WAIT_OBJECT_0) {
+            checkDevice(label);
+            throw std::runtime_error(std::string(label)+" timed out");
+        }
         PERF_STAMP(cpuWait.end);
     }
 
@@ -1435,7 +1491,8 @@ struct Dx12Renderer::Impl {
         // Guarantee Copy/Compute allocators and staging buffers are idle before reuse or release.
         waitFence(computeFence.Get(), computeFenceValue, "Wait for compute fence");
         waitFence(copyFence.Get(), copyFenceValue, "Wait for copy fence");
-        require(device->GetDeviceRemovedReason(), "Direct3D 12 device was removed");
+        checkDevice("Direct3D 12 device was removed");
+        inFlightCaptureReads.clear();
         checkValidation();
     }
 
@@ -1559,6 +1616,28 @@ struct Dx12Renderer::Impl {
             operation(y, bytes + SIZE_T(y) * source.footprint.Footprint.RowPitch);
         const D3D12_RANGE noWrites{0,0};
         source.resource->Unmap(0, &noWrites);
+    }
+
+    float readSceneCenterDepth() {
+        completeFrame();
+        require(allocator->Reset(),"Reset depth readback allocator");
+        require(list->Reset(allocator.Get(),nullptr),"Reset depth readback command list");
+        const auto readback=copyReadback(depth.Get(),0,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        require(list->Close(),"Close depth readback command list");
+        checkValidation();
+        inFlightCaptureReads.push_back(readback.resource);
+        ID3D12CommandList* commands[]{list.Get()};
+        queue->ExecuteCommandLists(1,commands);
+        submitted=true;
+        wait();
+        float depthAtCenter{};
+        const auto& footprint=readback.footprint.Footprint;
+        readRows(readback,[&](UINT row,const std::uint8_t* data) {
+            if (row==footprint.Height/2) std::memcpy(&depthAtCenter,data+sizeof(float)*(footprint.Width/2),sizeof(float));
+        });
+        if (!std::isfinite(depthAtCenter) || depthAtCenter<0 || depthAtCenter>1)
+            throw std::runtime_error("Invalid GPU depth at the capture center");
+        return depthAtCenter;
     }
 
     void inspect(const Readback& color, const Readback& sceneDepth, const Readback& normals,
@@ -1916,7 +1995,7 @@ struct Dx12Renderer::Impl {
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
         frame.debugLighting[0]=float(settings.renderDebug);
-        frame.debugLighting[1]=settings.skyLightEnabled?1.0f:0.0f;
+        frame.debugLighting[1]=settings.skyLightEnabled?float(camera.skyLightWeight):0.0f;
         if (weatherInstalled==weatherKey)
             frame.cloudWeather[0]=float(settings.cloudSeaStrength*cloudWeatherVisibility());
         if (camera.selectedEcologyIndex && *camera.selectedEcologyIndex < ecologyCount)
@@ -2038,6 +2117,11 @@ struct Dx12Renderer::Impl {
         frame.tsrParams[2] = float(settings.tsrRcasStrength);
         frame.tsrParams[3] = float(renderScale);
         uploadGrassInteractors(camera, frame);
+        const bool drawSnow=!camera.lodTint && prepareSnowField(camera);
+        if (snowPowderPipeline && !camera.lodTint && !camera.wireframe && settings.renderDebug==RenderDebug::Off)
+            uploadSnowPowder(camera);
+        else snowPowderMesh.count=0;
+        snowFrameVertices=0;
         frame.scattering[0] = float(settings.rayleighStrength);
         frame.scattering[1] = float(settings.mieStrength);
         frame.scattering[2] = float(settings.mieAnisotropy);
@@ -2201,6 +2285,8 @@ struct Dx12Renderer::Impl {
             skinnedInstanceUpload.resource ? skinnedInstanceUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(15,
             grassInteractorUpload.resource ? grassInteractorUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
+        list->SetGraphicsRootShaderResourceView(16,
+            grassFieldUpload.resource ? grassFieldUpload.resource->GetGPUVirtualAddress() : frameUpload->GetGPUVirtualAddress());
         list->SetGraphicsRoot32BitConstant(1, 0, 0);
         list->SetGraphicsRoot32BitConstant(1, 0, 1);
         list->SetGraphicsRoot32BitConstant(1, 0, 4);
@@ -2208,15 +2294,19 @@ struct Dx12Renderer::Impl {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         std::vector<const TerrainPage*> visible;
         std::array<std::vector<const TerrainPage*>, shadowCascadeCount> casters;
-        const auto collectPage = [&](const TerrainPage& page) {
+        const auto collectPage = [&](TerrainPage& page) {
             const RelativeBounds box(page.bounds, camera.eye);
             if (box.visible(camera, xScale, yScale)) visible.push_back(&page);
             if (frame.shadow[0] > 0) for (int i = 0; i < shadowCascadeCount; ++i)
                 if (renderCascade[i] && box.visible(csm.cascades[i])) casters[i].push_back(&page);
+            if (drawSnow && !page.snowSource.empty()) prepareSnowPage(page);
         };
-        for (const auto& [key,page] : terrainPages) collectPage(page);
-        for (const auto& [key,page] : modelPages) collectPage(page);
-        for (const auto& page : retiringTerrain) collectPage(page);
+        for (auto& [key,page] : terrainPages) collectPage(page);
+        for (auto& [key,page] : modelPages) collectPage(page);
+        for (auto& page : retiringTerrain) collectPage(page);
+        const auto useSnowMesh=[&](const TerrainPage& page) {
+            return drawSnow && page.snowDraw && page.snowMeshRevision==snowFieldGeneration;
+        };
         auto geometry = [&](const std::vector<const TerrainPage*>& pages, bool drawDynamicObjects = true) {
             UINT primitiveBase=0;
             const auto drawBatch = [&](const D3D12_VERTEX_BUFFER_VIEW& view, UINT count) {
@@ -2228,11 +2318,12 @@ struct Dx12Renderer::Impl {
             };
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
             drawBatch(terrain.view, terrain.count);
-            if (weight) for (const auto* page : pages) {
+            for (const auto* page : pages) {
                 const unsigned blend=page->fadeGeneration==terrainFadeGeneration ? weight|(page->outgoing?0x80000000u:0u) : 0;
-                list->SetGraphicsRoot32BitConstant(1,blend,4);
-                drawBatch(page->view,page->staging.count);
-            } else for (const auto* page : pages) drawBatch(page->view,page->staging.count);
+                if (weight) list->SetGraphicsRoot32BitConstant(1,blend,4);
+                if (useSnowMesh(*page)) drawBatch(page->snowMesh.view,page->snowMesh.count);
+                else drawBatch(page->view,page->staging.count);
+            }
             list->SetGraphicsRoot32BitConstant(1,0,4);
             if (drawDynamicObjects) {
                 list->SetGraphicsRoot32BitConstant(1, 1, 1);
@@ -2342,7 +2433,10 @@ struct Dx12Renderer::Impl {
                 atlasBatches.push_back({view,base,resource,deviceBuffer});base+=count/3;
             };
             append(terrain.view,terrain.count,terrain.resource.Get(),false);
-            for(const auto* page:visible)append(page->view,page->staging.count,page->vertices.Get(),true);
+            for(const auto* page:visible) {
+                if (useSnowMesh(*page)) append(page->snowMesh.view,page->snowMesh.count,page->snowMesh.resource.Get(),false);
+                else append(page->view,page->staging.count,page->vertices.Get(),true);
+            }
             append(objects.view,objects.count,objects.resource.Get(),false);
             prepareMaterialAtlas(atlasBatches,settings);
         }
@@ -2418,6 +2512,11 @@ struct Dx12Renderer::Impl {
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,4);
         perfBoundary(perf::Post,true);
 #endif
+        if (snowPowderMesh.count) {
+            list->SetPipelineState(snowPowderPipeline.Get());
+            list->IASetVertexBuffers(0,1,&snowPowderMesh.view);
+            list->DrawInstanced(snowPowderMesh.count,1,0,0);
+        }
         if (clipmapLines.count) {
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
             list->SetPipelineState(linePipeline.Get());
@@ -2471,6 +2570,13 @@ struct Dx12Renderer::Impl {
             for (UINT i = 0; i < shadowCascadeCount; ++i)
                 shadowRead[i] = copyReadback(shadows.Get(), i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+        // Keep a renderer-owned reference if Present or the fence wait fails
+        // and unwinds the capture before the direct queue finishes its copies.
+        for (const auto* read : {&screenshot,&hdrRead,&depthRead,&normalRead,&cloudRead,&temporalRead,
+                                 &rawCloudMetadataRead,&resolvedCloudMetadataRead,&motionRead})
+            if (read->resource) inFlightCaptureReads.push_back(read->resource);
+        for (const auto& read:shadowRead) if (read.resource) inFlightCaptureReads.push_back(read.resource);
+        if (ecologyReadback) inFlightCaptureReads.push_back(ecologyReadback);
 #if VOXEL_PROFILING
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,5);
         list->ResolveQueryData(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,gpuTimingQueryCount+(trace ? detailUsed : 0),materialTimestampReadback.Get(),0);
@@ -2516,7 +2622,10 @@ struct Dx12Renderer::Impl {
 #else
         pendingFrame=PendingFrame{copiedTerrain,copiedSkinned};
 #endif
-        require(presented, "Present frame");
+        if (FAILED(presented)) {
+            checkDevice("Present frame");
+            require(presented, "Present frame");
+        }
         ecologyPickReady = drawPlants;
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
         previousCamera = camera; previousJitter = jitterNdc; previousProjection = {xScale, yScale};
@@ -2755,6 +2864,7 @@ struct Dx12Renderer::Impl {
         }
     }
 
+#include "renderer_snow.inl"
     void uploadGrassInteractors(const Camera& camera, FrameConstants& frame) {
         const auto& settings = camera.settings;
         const bool enabled = settings.grassInteractionEnabled && settings.grassInteractionRadiusM > 0.1 &&
@@ -2764,6 +2874,7 @@ struct Dx12Renderer::Impl {
             frame.grassInteract[1] = float(std::max(0.0, settings.grassInteractionRadiusM));
             frame.grassInteract[2] = float(std::max(0.0, settings.grassInteractionStrength));
             frame.grassInteract[3] = 0.0f;
+            frame.grassField[0] = 0.0f;
             return;
         }
         const double maxRange = settings.grassInteractionRadiusM + 6.0;
@@ -2784,6 +2895,7 @@ struct Dx12Renderer::Impl {
         frame.grassInteract[1] = float(settings.grassInteractionRadiusM);
         frame.grassInteract[2] = float(settings.grassInteractionStrength);
         frame.grassInteract[3] = float(count);
+        frame.grassField[0] = 0.0f;
         if (count == 0) return;
 
         std::array<GpuGrassInteractor, maxGrassInteractors> packed{};
@@ -2822,9 +2934,105 @@ struct Dx12Renderer::Impl {
         std::memcpy(mapped, packed.data(), SIZE_T(bytes));
         const D3D12_RANGE written{0, SIZE_T(bytes)};
         grassInteractorUpload.resource->Unmap(0, &written);
+
+        // Aggregate the small actor set into a camera-centered tangent vector field.
+        // Grass VS then bilinearly samples current/previous push instead of looping
+        // over every interactor for every blade vertex. Vertical attenuation is omitted:
+        // grass roots and actor centers are within the same ground-scale band, while
+        // the horizontal radius and velocity response remain identical.
+        const Vec radial = unit(camera.eye - camera.planetCenter);
+        Vec fieldRight = camera.right - radial * dot(camera.right, radial);
+        if (length(fieldRight) < 1e-6) {
+            const Vec fallbackAxis = std::abs(radial.z) < 0.9 ? Vec{0, 0, 1} : Vec{0, 1, 0};
+            fieldRight = unit(cross(fallbackAxis, radial));
+        } else {
+            fieldRight = unit(fieldRight);
+        }
+        const Vec fieldForward = cross(radial, fieldRight);
+        const double fieldExtent = settings.grassInteractionRadiusM + 10.0;
+        const double fieldCellSize = 2.0 * fieldExtent / grassFieldCells;
+        grassFieldPixels.assign(grassFieldCells * grassFieldCells * 4, 0.0f);
+        const auto splatGrassField = [&](const Vec& position, const Vec& velocity, float radius,
+                                         float strength, bool previous) {
+            const double ax = dot(position, fieldRight);
+            const double ay = dot(position, fieldForward);
+            const double vx = dot(velocity, fieldRight);
+            const double vy = dot(velocity, fieldForward);
+            const int ix0 = std::clamp(static_cast<int>(std::floor((ax - radius + fieldExtent) / fieldCellSize - 0.5)),
+                                      0, int(grassFieldCells) - 1);
+            const int ix1 = std::clamp(static_cast<int>(std::ceil((ax + radius + fieldExtent) / fieldCellSize - 0.5)),
+                                      0, int(grassFieldCells) - 1);
+            const int iy0 = std::clamp(static_cast<int>(std::floor((ay - radius + fieldExtent) / fieldCellSize - 0.5)),
+                                      0, int(grassFieldCells) - 1);
+            const int iy1 = std::clamp(static_cast<int>(std::ceil((ay + radius + fieldExtent) / fieldCellSize - 0.5)),
+                                      0, int(grassFieldCells) - 1);
+            const UINT component = previous ? 2u : 0u;
+            for (int iy = iy0; iy <= iy1; ++iy) {
+                const double ny = -fieldExtent + (iy + 0.5) * fieldCellSize;
+                for (int ix = ix0; ix <= ix1; ++ix) {
+                    const double nx = -fieldExtent + (ix + 0.5) * fieldCellSize;
+                    const double dx = nx - ax, dy = ny - ay;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 >= double(radius) * radius) continue;
+                    const double d = std::sqrt(d2);
+                    const double t = 1.0 - d / radius;
+                    const double influence = t * t * (2.0 - t) * strength;
+                    double dirX, dirY;
+                    if (d > 0.03) {
+                        dirX = dx / d;
+                        dirY = dy / d;
+                    } else {
+                        // Matches the stable local diagonal fallback in the original VS.
+                        dirX = 0.731;
+                        dirY = 0.682;
+                    }
+                    const double pushX = (dirX * 1.35 + vx * 0.09) * influence;
+                    const double pushY = (dirY * 1.35 + vy * 0.09) * influence;
+                    float* cell = grassFieldPixels.data() +
+                                  ((UINT(iy) * grassFieldCells + UINT(ix)) * 4 + component);
+                    cell[0] += float(pushX);
+                    cell[1] += float(pushY);
+                }
+            }
+        };
+        for (std::size_t k = 0; k < count; ++k) {
+            const auto& cur = packed[k];
+            const Vec velocity{cur.velPad[0], cur.velPad[1], cur.velPad[2]};
+            const float radius = cur.posRadius[3];
+            const float strength = cur.prevPosStrength[3];
+            splatGrassField(Vec{cur.posRadius[0], cur.posRadius[1], cur.posRadius[2]},
+                            velocity, radius, strength, false);
+            splatGrassField(Vec{cur.prevPosStrength[0], cur.prevPosStrength[1], cur.prevPosStrength[2]},
+                            velocity, radius, strength, true);
+        }
+        const UINT64 fieldBytes = UINT64(grassFieldPixels.size() * sizeof(float));
+        if (!grassFieldUpload.resource || fieldBytes > grassFieldUpload.capacity) {
+            const auto properties = heap(D3D12_HEAP_TYPE_UPLOAD);
+            const auto desc = buffer(fieldBytes);
+            grassFieldUpload.resource.Reset();
+            require(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&grassFieldUpload.resource)),
+                    "Allocate grass interaction field upload");
+            grassFieldUpload.capacity = fieldBytes;
+        }
+        void* fieldMapped = nullptr;
+        require(grassFieldUpload.resource->Map(0, &noReads, &fieldMapped), "Map grass interaction field");
+        std::memcpy(fieldMapped, grassFieldPixels.data(), SIZE_T(fieldBytes));
+        const D3D12_RANGE fieldWritten{0, SIZE_T(fieldBytes)};
+        grassFieldUpload.resource->Unmap(0, &fieldWritten);
+        frame.grassField[0] = 1.0f;
+        frame.grassField[1] = float(fieldExtent);
+        frame.grassField[2] = float(fieldCellSize);
+        frame.grassField[3] = float(grassFieldCells);
     }
 
     ComPtr<ID3D12PipelineState> lightingPipeline, tonePipeline, surfacePipeline, depthPipeline, shadowPipeline, wireframePipeline, linePipeline, cloudPipeline;
+    SnowField snowField;
+    Upload snowPowderMesh;
+    ComPtr<ID3D12PipelineState> snowPowderPipeline;
+    std::uint64_t snowFieldGeneration{};
+    std::size_t snowFrameVertices{};
+    std::vector<ComPtr<ID3D12Resource>> inFlightCaptureReads;
     ComPtr<ID3D12PipelineState> skinnedPipeline, skinnedWireframePipeline, skinnedShadowPipeline;
     struct SkinnedLodBuffer {
         ComPtr<ID3D12Resource> resource;
@@ -2837,7 +3045,8 @@ struct Dx12Renderer::Impl {
     static constexpr std::size_t maxSkinnedSpecies = 4;
     std::array<std::array<SkinnedLodBuffer, 3>, maxSkinnedSpecies> skinnedLods{};
     bool skinnedCopiesPending{};
-    Upload skinnedBoneUpload, skinnedInstanceUpload, grassInteractorUpload;
+    Upload skinnedBoneUpload, skinnedInstanceUpload, grassInteractorUpload, grassFieldUpload;
+    std::vector<float> grassFieldPixels;
     std::vector<GrassInteractor> pendingGrassInteractors;
     std::vector<GpuSkinnedInstance> pendingSkinnedInstances;
     std::vector<GpuSkinMatrix> pendingSkinnedBones;
@@ -2909,11 +3118,16 @@ void Dx12Renderer::clearTerrain() {
     impl_->pagedTerrain = true;
     impl_->terrain = {};
 }
-void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices, bool snow) {
     impl_->completeFrame();
     impl_->pagedTerrain = true;
     auto& entry = impl_->stagedTerrainPages[page];
     impl_->upload(entry.staging, vertices);
+    if (snow) {
+        entry.snowSource=vertices;
+        entry.snowDivisions=unsigned(std::clamp(std::lround(16*gridSpacing(page.densityShift)),2l,16l));
+        entry.snowMeshRevision=0;
+    }
     entry.bounds = bounds;
     entry.dirty = !vertices.empty();
     impl_->terrainCopiesPending |= entry.dirty;
@@ -2921,12 +3135,16 @@ void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuV
 bool Dx12Renderer::terrainUploadsReady() const {
     return !impl_->terrainCopiesPending && !(impl_->pendingFrame && impl_->pendingFrame->copiedTerrain);
 }
-void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices) {
+void Dx12Renderer::setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices, bool snow) {
     impl_->completeFrame();
     impl_->terrainPages.erase(page);
     if (vertices.empty()) return;
     auto& entry = impl_->terrainPages[page];
     impl_->upload(entry.staging, vertices);
+    if (snow) {
+        entry.snowSource=vertices;
+        entry.snowDivisions=unsigned(std::clamp(std::lround(16*gridSpacing(page.densityShift)),2l,16l));
+    }
     entry.bounds = bounds;
     entry.dirty = true;
     impl_->terrainCopiesPending = true;
@@ -3026,6 +3244,9 @@ void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects
     impl_->draw(camera, objects, capture, inspectPipeline);
 }
 RenderDiagnostics Dx12Renderer::diagnostics() const { return impl_->lastDiagnostics; }
+float Dx12Renderer::readSceneCenterDepth() { return impl_->readSceneCenterDepth(); }
+std::size_t Dx12Renderer::snowDrawVertices() const { return impl_->snowFrameVertices; }
+std::size_t Dx12Renderer::snowPowderQuads() const { return impl_->snowPowderMesh.count/6; }
 #if VOXEL_PROFILING
 CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return impl_->lastCloudTiming; }
 #else

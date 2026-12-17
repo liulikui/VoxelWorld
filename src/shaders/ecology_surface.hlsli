@@ -45,10 +45,11 @@ float alpineFracture(float3 relative,int band,uint salt,out float3 gradient) {
 // Four exposed surfaces share continuous climate and topographic weights.
 // Small texture heights perturb those weights without creating a hard contour.
 float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,float2 pixel,
-                              float3 climate,float footprint,float stoneExposure,inout float3 normal,inout float roughness,out float canopy) {
+                              float3 climate,float footprint,float stoneExposure,float packedSnow,
+                              inout float3 normal,inout float roughness,out float canopy) {
     const float3 position=planetEyeHi.xyz+(planetEyeLo.xyz+relative);
     const float altitude=length(position)-atmosphere.x;
-    const float slope=1-saturate(dot(normal,radial));
+    const float slope=(1-saturate(dot(normal,radial)))*(1-.87*packedSnow);
     const float warm=climate.r*55-25, wet=climate.g;
     const float province=ecologyCoverageNoise(relative,9,footprint);
     const float bench=ecologyCoverageNoise(relative,3,footprint);
@@ -74,7 +75,8 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float windScour=smoothstep(.13,.49,slope+.21*(1-lee)+.18*(bench-.5)+.09*(patch-.5));
     const float chute=smoothstep(.29,.72,lee+.37*(patch-.5))*(1-smoothstep(.43,.65,slope));
     const float glacialSnow=saturate((1-windScour)*(.84+.17*patch)+.23*chute*(.5+.5*shadedFace));
-    const float snow=snowEntry*lerp(1-escarpment*(.69+.24*patch),glacialSnow,glacial);
+    const float deposit=snowEntry*lerp(1-escarpment*(.69+.24*patch),glacialSnow,glacial);
+    const float snow=max(.98*packedSnow,lerp(deposit,smoothstep(.025,.88,deposit),.48));
     const float exposed=saturate(escarpment*(.55+.43*mountain)+smoothstep(.56,.91,climate.b+.35*(bench-.5))*.34);
     const float turf=saturate(ecologyCanopy(climate,slope)*(.92+.39*(patch-.5)+.18*(province-.5)))*
                      (1-exposed*.89)*(1-snowEntry);
@@ -144,8 +146,8 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float iceShelter=.58*lee+.30*patch+.23*bench;
     const float iceCover=crust*smoothstep(.49-.10*closeFace,.75,iceShelter)*lerp(.69+.31*blueIce,1,closeFace);
     const float3 ice=lerp(float3(.156,.304,.391),float3(.499,.663,.716),.21+.65*patch);
-    const float3 powder=lerp(float3(.705,.759,.805),float3(.887,.913,.916),.29+.58*patch);
-    const float3 snowTint=lerp(powder,ice,saturate(.19+.47*blueIce+.22*escarpment));
+    const float3 powder=lerp(float3(.835,.875,.916),float3(.967,.983,.997),patch);
+    const float3 snowTint=lerp(powder,ice,saturate(.45*blueIce+.13*escarpment));
     const float3 palette[4]={growth,rubble,stone,snowTint};
 
     float3 gradient=0;
@@ -157,7 +159,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     uint b=(a+1)%4;
     [unroll] for(uint j=0;j<4;++j) if(j!=a && weights[j]>weights[b]) b=j;
     float4 refinedWeights=weights, modulation=1;
-    const float4 bump=float4(.62,.92,1.18,.42);
+    const float4 bump=float4(.62,.92,1.18,.29);
     roughness=dot(weights,float4(.92,.82,.74,lerp(.88,.54,blueIce)));
     float texRoughSum=0, texRoughWeight=0, creviceAo=1;
     [branch] if (materialMode.x>=.5 && detail>.012) {
@@ -173,16 +175,17 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
                 const float4 mask=float4(layer==0,layer==1,layer==2,layer==3);
                 const float refined=weights[layer]*(1+microHeight*.95*(1-weights[layer]));
                 refinedWeights+=(refined-weights[layer])*mask;
-                modulation+=(clamp(1+((tex.color.r-.48)*resolved+microHeight*.56)*materialDetail.z*1.45,.52,1.55)-1)*mask;
+                const float contrast=layer==3 ? .76 : 1.45;
+                modulation+=(clamp(1+((tex.color.r-.48)*resolved+microHeight*.56)*materialDetail.z*contrast,.52,1.55)-1)*mask;
                 const float normalWeight=resolved*bump[layer]*refined*materialDetail.y;
                 const float grainWeight=normalWeight*(1-iceCover*.90)*(1-.42*glacial);
                 gradient+=tex.gradient*grainWeight;
                 variance+=max(0,tex.moment-dot(tex.gradient,tex.gradient))*grainWeight*grainWeight;
-                const float layerRough=layer==3 ? lerp(tex.color.a*.95,.46,blueIce) : tex.color.a;
+                const float layerRough=layer==3 ? lerp(.87,.50,blueIce) : tex.color.a;
                 const float rw=resolved*refined;
                 texRoughSum+=layerRough*rw;
                 texRoughWeight+=rw;
-                const float layerAo=lerp(1.0,smoothstep(.05,.62,tex.height),resolved*(layer==2?.55:layer==1?.45:.32));
+                const float layerAo=lerp(1.0,smoothstep(.05,.62,tex.height),resolved*(layer==3?.14:layer==2?.55:layer==1?.45:.32));
                 creviceAo=min(creviceAo,lerp(1.0,layerAo,saturate(refined*1.4)));
             }
         }
@@ -212,7 +215,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
             gradient+=macroGrad*macroBump;
             reliefTone*=1+(macroVal-.5)*(.24*materialDetail.z)*macroFade;
         }
-        color*=clamp(reliefTone,.72,1.30);
+        color*=lerp(clamp(reliefTone,.72,1.30),1,.36*weights.w);
     }
     [branch] if (closeFace>.016) {
         // Trace thin mineral seams through the face, then break them up with

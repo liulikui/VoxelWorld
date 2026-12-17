@@ -1,5 +1,6 @@
 #include "voxel_wildlife.hpp"
 #include "voxel_glb.hpp"
+#include "snow_tracks.hpp"
 
 #include "../third_party/marching_cases.hpp"
 
@@ -1145,7 +1146,26 @@ WildlifeManager::WildlifeManager(const Planet& planet, std::uint64_t seed, int a
       rngState_(seed ^ 0x576f6c665061636bull),
       asset_(makeWolfAsset()),
       animation_(animationThreads),
-      mannArena_(std::make_unique<MannArena>(std::max(4, std::min(8, animationThreads > 4 ? animationThreads : 6)))) {}
+      mannArena_(std::make_unique<MannArena>(std::max(4, std::min(8, animationThreads > 4 ? animationThreads : 6)))) {
+    constexpr int mannPaws[]{9,14,19,23};
+    constexpr int proceduralPaws[]{J_FrontPawR,J_FrontPawL,J_BackPawR,J_BackPawL};
+    const auto& skeleton=asset_.skeleton;
+    snowJoints_.resize(skeleton.jointCount());
+    for (unsigned paw=0; paw<snowPawJoints_.size(); ++paw) {
+        const int joint=asset_.usingMann ? asset_.mannBinding.mannToSkel[mannPaws[paw]] : proceduralPaws[paw];
+        snowPawJoints_[paw]=joint;
+        if (joint<0 || std::size_t(joint)>=skeleton.jointCount()) continue;
+        for (std::size_t j=0; j<skeleton.jointCount(); ++j) {
+            for (int ancestor=int(j); ancestor>=0; ancestor=skeleton.joint(ancestor).parent) {
+                if (ancestor!=joint) continue;
+                snowJoints_[j]={paw,1};
+                break;
+            }
+        }
+        const int ankle=skeleton.joint(joint).parent;
+        if (ankle>=0) snowJoints_[ankle]={paw,.55};
+    }
+}
 
 WildlifeManager::~WildlifeManager() = default;
 
@@ -1164,6 +1184,8 @@ bool WildlifeManager::isGrasslandBiomeAt(Vec dir, double elevation) const {
     if (planet_.preset() != TerrainPreset::Ecology) return false;
     const auto climate = planet_.climate(dir, elevation);
     const Biome biome = climate.biome();
+    if (biome == Biome::Snow)
+        return climate.temperature > -19 && elevation < climate.snowline + 720;
     if (biome != Biome::Grassland && biome != Biome::Forest && biome != Biome::Gobi) return false;
     const auto bands = vegetationElevationBands(climate, elevation);
     return bands.grass > 0.35;
@@ -1924,7 +1946,7 @@ std::array<std::vector<GpuSkinnedVertex>, 3> WildlifeManager::gpuLodMeshes() con
 
 WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, const std::vector<Vec>& threatSources,
                                          double dt, std::vector<GpuSkinnedInstance>& outInstances,
-                                         std::vector<GpuSkinMatrix>& outBones) {
+                                         std::vector<GpuSkinMatrix>& outBones, SnowTracks* snow, Vec snowFocus) {
     outInstances.clear();
     outBones.clear();
     WildlifeStats stats{};
@@ -2118,10 +2140,28 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         const auto& skins = inst.palette.skinMatrices;
         if (skins.size() != jCount) continue;
 
+        const bool nearSnow=snow && !w.dormant && length(w.position-snowFocus)<32 &&
+                            snow->canCompress(planet_,w.position);
+        if (nearSnow && clampedDt>0) updateSnowPaws(*snow,w,inst,clampedDt);
+        if (!nearSnow && w.snowActive) w.snowPaws={};
+        w.snowActive=nearSnow;
+        double bodySink=0;
+        Vec localDown{};
+        if (nearSnow) {
+            for (const auto& paw:w.snowPaws) bodySink+=paw.sink*.075;
+            bodySink=std::min(bodySink,.055*inst.worldScale);
+            const Vec up=unit(inst.worldOrigin);
+            localDown={-dot(up,inst.worldRight),-dot(up,inst.worldForward),-dot(up,inst.worldUp)};
+        }
         const std::uint32_t curOffset = std::uint32_t(outBones.size());
         for (std::size_t j = 0; j < jCount; ++j) {
             GpuSkinMatrix gm{};
             for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) gm.m[r * 4 + c] = float(skins[j].m[r][c]);
+            if (nearSnow) {
+                const auto joint=snowJoints_[j];
+                const double sink=bodySink+(w.snowPaws[joint.paw].sink-bodySink)*joint.weight;
+                for (int row=0; row<3; ++row) gm.m[row*4+3]+=float(localDown[row]*sink/inst.worldScale);
+            }
             outBones.push_back(gm);
         }
 
@@ -2183,6 +2223,21 @@ std::vector<WolfInfo> WildlifeManager::wolfInfos() const {
         });
     }
     return out;
+}
+
+void WildlifeManager::updateSnowPaws(SnowTracks& snow, WolfAgent& wolf, const AnimatedInstance& pose, double dt) const {
+    const auto& matrices=pose.palette.modelMatrices;
+    for (std::size_t paw=0; paw<snowPawJoints_.size(); ++paw) {
+        const int joint=snowPawJoints_[paw];
+        if (joint<0 || std::size_t(joint)>=matrices.size()) continue;
+        Vec sole=matrices[joint].transformPoint({});
+        sole.z-=asset_.usingMann ? asset_.mannBinding.pawSoleClearance[paw] : .042;
+        const Vec foot=pose.worldOrigin+(pose.worldRight*sole.x+pose.worldForward*sole.y+
+                                         pose.worldUp*sole.z)*pose.worldScale;
+        const Vec up=unit(foot);
+        const Vec ground=planet_.surface(up);
+        snow.stepPaw(wolf.snowPaws[paw],ground,up,pose.worldForward,dot(foot-ground,up),pose.worldScale,dt);
+    }
 }
 
 std::optional<WolfInfo> WildlifeManager::findWolf(std::uint64_t id) const {

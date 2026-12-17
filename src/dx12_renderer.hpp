@@ -11,6 +11,7 @@
 
 namespace voxel {
 
+class SnowTracks;
 #if VOXEL_PROFILING
 namespace perf { struct Frame; struct Header; }
 #endif
@@ -35,6 +36,8 @@ struct Camera {
     std::optional<unsigned> ecologyPreviewLod;
     std::uint64_t cloudWeatherSeed{};
     std::uint32_t meadowSeed{};
+    const SnowTracks* snowTracks{};
+    double skyLightWeight{1};
 };
 
 struct EcologyDrawStats {
@@ -112,10 +115,10 @@ public:
     void setTerrain(const std::vector<Vertex>& terrain);
     bool usingTerrainPages() const;
     void clearTerrain();
-    void stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
+    void stageTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices, bool snow = false);
     // Recreate a visible page from the already published CPU generation. This
     // must not publish any pending replacement terrain/collision generation.
-    void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices);
+    void setResidentTerrainPage(Key page, Box bounds, const std::vector<GpuVertex>& vertices, bool snow = false);
     void setResidentModel(std::uint64_t instance, Box bounds, const std::vector<GpuVertex>& vertices);
     void setEcology(const EcologySnapshot* ecology);
     // Hardware GPU skinning: upload static bind-pose LOD meshes per species (0=Wolf, 1=Bird), then update only bone palettes per frame.
@@ -143,6 +146,9 @@ public:
     void setFramePipelining(bool enabled);
     void setCaptureResolution(unsigned width, unsigned height);
     void draw(const Camera& camera, const std::vector<Vertex>& objects, const std::filesystem::path& capture = {}, bool inspectPipeline = false);
+    float readSceneCenterDepth();
+    std::size_t snowDrawVertices() const;
+    std::size_t snowPowderQuads() const;
     RenderDiagnostics diagnostics() const;
     CloudGpuTiming cloudGpuTiming() const;
     MaterialGpuTiming materialGpuTiming() const;

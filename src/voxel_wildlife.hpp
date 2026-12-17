@@ -2,6 +2,7 @@
 
 #include "voxel_animation.hpp"
 #include "voxel_mann.hpp"
+#include "snow_tracks.hpp"
 
 #include <array>
 #include <cstdint>
@@ -96,7 +97,7 @@ public:
     std::array<std::vector<GpuSkinnedVertex>, 3> gpuLodMeshes() const;
     WildlifeStats updateGpu(const std::vector<Vec>& spawnSources, const std::vector<Vec>& threatSources,
                             double dt, std::vector<GpuSkinnedInstance>& outInstances,
-                            std::vector<GpuSkinMatrix>& outBones);
+                            std::vector<GpuSkinMatrix>& outBones, SnowTracks* snow = nullptr, Vec snowFocus = {});
 
     std::size_t activeWolves() const { return wolves_.size(); }
     const WolfAsset& asset() const { return asset_; }
@@ -175,12 +176,15 @@ private:
         double actualWorldSpeed{};
         std::array<double, MannNetwork::kNumStyles> desiredStyles{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
         std::array<FootState, 4> feet{};
+        std::array<SnowTracks::Paw, 4> snowPaws{};
+        bool snowActive{};
         WolfBehavior behavior{WolfBehavior::Idle};
     };
 
     void spawnPacksNear(const std::vector<Vec>& invokers);
     void despawnFar(const std::vector<Vec>& invokers);
     void stepBehavior(double dt, const std::vector<Vec>& spawnSources, const std::vector<Vec>& threatSources);
+    void updateSnowPaws(SnowTracks& snow, WolfAgent& wolf, const AnimatedInstance& pose, double dt) const;
     bool isGrasslandHabitat(Vec dir, double& outElevation) const;
     bool isGrasslandBiomeAt(Vec dir, double elevation) const;
     Vec randomGrasslandPoint(Vec origin, double minDist, double maxDist);
@@ -193,6 +197,9 @@ private:
     std::uint64_t nextWolfId_{1};
     std::uint64_t nextPackId_{1};
     WolfAsset asset_;
+    struct SnowJoint { unsigned paw{}; double weight{}; };
+    std::array<int,4> snowPawJoints_{};
+    std::vector<SnowJoint> snowJoints_;
     AnimationSystem animation_;
     std::unique_ptr<MannArena> mannArena_;
     std::vector<std::size_t> batchWolfIdx_;

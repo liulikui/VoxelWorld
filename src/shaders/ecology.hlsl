@@ -223,11 +223,16 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float3 substrate=float3(climate&255u,(climate>>8)&255u,(climate>>16)&255u)/255;
     const float colony=item.kind<5 && item.shade>=65536?float((uint(item.shade)>>8)&255u)/255:0;
     const float3 undertone=lerp(float3(1,1,1),float3(1.26,.98,.74),colony);
-    const float tone=grass?ecologyHerbTone(item.shade):item.shade;
+    const bool snowyPine=item.kind==11u && item.shade>=131072;
+    const float tone=grass || snowyPine?ecologyHerbTone(item.shade):item.shade;
     // Deep shadowed canopy base -> sunlit blade crests & luminous silvergrass plumes
     const float rootTone=grass?lerp(.13,1.14,pow(saturate((input.position.z+.05)/.94),1.6)):1;
     result.material=rock?float4(substrate,251.0/255):
         float4(input.color.rgb*undertone*(lerp(tone,.98,filter*.59)*sheen*rootTone),solidLeaf ? 252.0/255 : input.color.a);
+    if (snowyPine && input.color.a<253.0/255) {
+        const float sheltered=smoothstep(.24,.66,n.z+.34*ecologyNoise(input.position,item.yaw));
+        result.material.rgb=lerp(result.material.rgb,float3(.77,.84,.91),sheltered*.91);
+    }
     const float3 oldRelative=(anchor+eyeDeltaLo.xyz)+eyeDeltaHi.xyz+ecologyTransform(old*instScale,right,forward,item.up);
     result.previous=previousClip(oldRelative);
     const PlantRanges range=ecologyRanges(item.kind,item.shade);

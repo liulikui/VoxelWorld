@@ -54,6 +54,20 @@ float3 skyIrradiance(float3 relative,float3 normal,float3 view,float3 albedo,flo
     return (1.0-fresnel)*albedo*diffuse+specular;
 }
 
+// Light scattered by the surrounding snow and sky reaches the bottom of a
+// track even when direct sunlight is blocked. Dry powder is the bright,
+// matte material in the Ecology palette, including in the material atlas.
+float3 snowFill(float3 relative,float3 normal,float3 albedo,float roughness,float shadow) {
+    const float powder=smoothstep(.46,.81,min(albedo.r,min(albedo.g,albedo.b)))*
+                       smoothstep(.46,.77,roughness);
+    [branch] if (powder<=0) return 0;
+    const float3 up=normalize(planetEyeHi.xyz+(planetEyeLo.xyz+relative));
+    const float day=smoothstep(-.065,.33,dot(up,sunlight.xyz));
+    const float hemisphere=.66+.34*saturate(dot(up,normal));
+    const float3 scattered=lerp(float3(.29,.38,.49),float3(.09,.115,.16),saturate(shadow));
+    return albedo*scattered*(powder*day*hemisphere);
+}
+
 float furHash3(float3 p) {
     p=frac(p*float3(.1031,.1030,.0973));
     p+=dot(p,p.yxz+33.33);

@@ -233,6 +233,18 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                     size=.72+.53*r;
                 }
                 probability *= elevation.tree;
+                const double snowHeight=surface.elevation-climate.snowline;
+                if (snowHeight>35 && snowHeight<540 && climate.temperature<2 && climate.temperature>-18 &&
+                    length(dir-planet.ecologySite(Biome::Snow))*planetRadius<snowBasinRadius) {
+                    const double shelter=smooth(.40,.73,patch)*smooth(.19,.46,climate.moisture);
+                    const double winterGrove=.53*shelter*(1-smooth(310,540,snowHeight));
+                    if (winterGrove>probability) {
+                        probability=winterGrove;
+                        kind=PlantKind::Pine;
+                        size=.62+.87*r;
+                        shade=131072+std::lround(255*shadeRandom);
+                    }
+                }
             } else if (family == 1) {
                 probability = (0.68 * fertile * plant + 0.27 * dry * (0.3 + 0.7 * plant)) * smooth(0.23, 0.70, patch);
                 const double meadow = smooth(.27,.36,climate.moisture) * (1-smooth(.49,.59,climate.moisture)) * plant;

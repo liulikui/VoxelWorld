@@ -134,6 +134,7 @@ bool intersectsPlanetShell(Key key, TerrainElevationRange range = elevationRange
 struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial; };
 enum class Biome { Grassland, Forest, Snow, Desert, Gobi };
 constexpr std::array biomes{Biome::Grassland, Biome::Forest, Biome::Snow, Biome::Desert, Biome::Gobi};
+constexpr double snowBasinRadius = 4500.0;
 const char* name(Biome biome);
 struct EcologyClimate {
     double temperature, moisture, rock, elevation, snowline;
@@ -218,6 +219,8 @@ private:
     std::uint32_t craterSeed_{};
     std::uint64_t geologyGeneration_{};
     std::array<Vec, biomes.size()> ecologySites_{};
+    Vec snowBasinDirection_{};
+    double snowBasinElevation_{};
     std::vector<AlpineRegion> alpineRegions_;
     std::vector<unsigned> alpineOffsets_, alpineIndices_;
     std::size_t alpineLookout_{};
