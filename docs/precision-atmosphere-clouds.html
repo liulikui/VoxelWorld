@@ -580,6 +580,13 @@ radiance * transmittance + inscatter</pre>
   <h2><span class="no">7</span>体积云：一个 RDR2 式实时云层的完整链路</h2>
   <p>代码分三块：<code>cloud_density.hlsli</code>（密度场 + 光照模型）、<code>clouds.hlsl</code>（视线求交、步进、合成）、<code>clouds_composite.hlsl</code>（上采样、地面云影、曙暮光）。最新提交（<code>3bd6789</code>“Overhaul RDR2 volumetric clouds across altitudes…”）把它从“轨道上的一层薄膜”改造成了低空积云 ↔ 轨道云海无缝过渡的版本。参数：云底 <code>6 km</code>、厚度 <code>8 km</code>、覆盖率 <code>0.5</code>、密度 <code>1</code>（消光系数 = <code>0.00035 m⁻¹</code>）、天气尺度 <code>1400 km</code>、云形尺度 <code>45 km</code>、步数 <code>64</code>。</p>
 
+  <h3>整个体积云渲染流程一览（动图）</h3>
+  <p>体积云不是“在天空里画一朵云”，而是对屏幕上的每个像素打一条视线，沿着视线在球形云层里一步一步往前走，把沿途每个小格子的密度和受光累加起来，最后再交给延迟光照合成进画面。下面这张自动循环的流程图把一帧体积云拆成 7 步：顶部是数据流，当前步骤高亮；下方左侧用一两句话说明这一步在做什么，右侧小动画把这一步画出来。</p>
+  <div class="box">
+    <canvas class="cv" id="cv-cloudpipe" style="aspect-ratio:900/400"></canvas>
+    <div class="cap">按 <b>① → ⑦</b> 的顺序读：① 不透明场景先渲染好，给出每条视线的深度上限 <code>limit</code> → ② 视线与云壳（云底球、云顶球）求交，得到 0～2 段有效区间 → ③ 在半分辨率上沿区间走 64 步，起点每像素抖动，每帧只真正步进 1/2 或 1/4 的像素 → ④ 每个样本先算密度（天气 → 剖面 → 形状 → 细节），再算它被太阳照到什么程度（光深 + 多散射 + 相函数 + powder） → ⑤ 把这一步的云按 <code>alpha</code> 盖到已有结果上，<code>T</code> 越来越小，透射率跌破 0.005 就提前停 → ⑥ 本帧没采的像素用上一帧的重投影结果补上（历史校验 + 邻域裁剪 + 反馈权重），等价于全分辨率 → ⑦ <code>deferredPS</code> 读半分辨率云，2×2 深度感知上采样后与背景合成，同时算地面云影和曙暮光，之后才进 TAA 与色调映射。</div>
+  </div>
+
   <h3>7.1 几何：两个同心球之间的空心壳</h3>
   <pre><span class="c">// cloud_density.hlsli:16 —— 外壳球区间减去内壳球区间，保留两段</span>
 float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
@@ -597,6 +604,20 @@ float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
     <li><b>limit 由谁定：</b>取 <code>min(不透明几何深度, 参考球与地面的交点)</code>（<code>clouds.hlsl:21-27</code>）。云 pass 不写场景深度，遮挡关系完全交给之后的光照合成。</li>
     <li><b>风暴单体：</b><code>stormRaySpan / traceStorm</code> 额外叠加最多 3 个局地雷暴柱（先画云层再按前/后合并），复用同一套密度与光照，只是密度更高、消光更强。</li>
   </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-cloudshell" style="aspect-ratio:900/380"></canvas>
+    <div class="ctl">
+      <label>相机高度</label>
+      <input id="rg-shell-alt" type="range" min="0" max="80" step="0.5" value="2">
+      <span class="val" id="rg-shell-alt-v">2.0 km</span>
+      <label>视线仰角</label>
+      <input id="rg-shell-ang" type="range" min="-40" max="75" step="0.5" value="15">
+      <span class="val" id="rg-shell-ang-v">15.0°</span>
+      <button class="btn on" id="bt-shell-auto">自动扫过</button>
+    </div>
+    <div class="cap">左：行星局部剖面（水平/垂直比例不同，云层厚度已放大示意）。橙色弧 = 云顶球（离地 14 km），紫色虚线弧 = 云底球（离地 6 km），两者之间就是“空心壳”；灰弧是地面。白色细线是从相机出发的视线，<b>粗橙段 = 第一段、粗绿段 = 第二段</b>（<code>cloudIntervals</code> 返回的有效区间），段上的小圆点是 64 步采样点的示意位置——区间之外（云上、云下、云底以下的空腔）一个点都不采。右：这条视线得到几段区间、每段的起止 <code>t</code>（沿视线距离，km）与长度。拖滑块，或点“自动扫过”让相机高度在 2～32 km 之间来回：<b>相机在云底以下</b>时向上看只穿壳一次（一段）；<b>相机在云层里</b>或<b>在云顶以上的轨道上</b>斜看时，视线会先穿壳、再钻进云底以下的空腔、然后从另一侧穿出壳，得到<b>两段</b>；视线朝下被地面挡住时，<code>limit</code> 会把区间截断。</div>
+  </div>
 
   <h3>7.2 密度场：天气 → 高度剖面 → 形状 → 细节，四级递进</h3>
   <div class="tw">
@@ -1891,6 +1912,297 @@ run('cv-cloudtemporal',function(g,W,H,t){
   box(g,bx,by,bw*(tcFrame/140),7,4,C.cy,null);
   txt(g,'收敛曲线：噪声 σ ∝ √((1−w)/(1+w))，约 30~50 帧后肉眼稳定（引擎里 age 上限 64 帧，并用邻域方差裁剪兜底）',bx,by-8,C.dim,11.5);
 });
+
+/* ========== 7-总览：体积云渲染流程动图 ========== */
+var CP_STAGES=[
+  {k:'①',n:'深度上限',col:C.am,lines:['先渲染不透明场景，得到每条视线的深度上限 limit。','云 pass 只读 G-Buffer 深度，自己不写场景深度。']},
+  {k:'②',n:'球壳求交',col:C.cy,lines:['云层 = 云底球与云顶球之间的空心壳。','视线与两球求交，得到 0～2 段有效区间；','区间外（云上、云下）不采样，直接跳过 64 步。']},
+  {k:'③',n:'步进采样',col:C.vi,lines:['沿区间走 64 步：近处密远处疏，起点每像素抖动。','半分辨率渲染，每帧只对 1/2 或 1/4 的像素步进。']},
+  {k:'④',n:'密度 + 光照',col:C.vi,lines:['密度 cloudSample：天气 → 剖面 → 形状 → 细节。','光照 cloudSun：太阳光深 + 三阶多散射 + 相函数。']},
+  {k:'⑤',n:'累积',col:C.gr,lines:['alpha = 1 − exp(−ρ·σ·Δs)，把这一步的云盖上去。','radiance += T·alpha·light；T *= 1 − alpha','T < 0.005 提前结束；最后叠一次大气空气透视。']},
+  {k:'⑥',n:'时域重建',col:C.gr,lines:['本帧没采的像素（alpha = −1）用上一帧重投影补上。','先过深度校验 + 3×3 邻域裁剪，再按 ≤0.92 权重混合。']},
+  {k:'⑦',n:'合成画面',col:C.am,lines:['deferredPS 读半分辨率云：2×2 深度感知上采样。','color = 云.rgb + 云.a · 背景；再叠云影与曙暮光。']}
+];
+function cpArcs(x0,y0,w,h){
+  var cx=x0+w*0.5, gb=y0+h*0.48, kc=0.0009;
+  function yG(x){ return gb+(x-cx)*(x-cx)*kc; }
+  return {cx:cx,yG:yG,yB:function(x){return yG(x)-16;},yT:function(x){return yG(x)-40;}};
+}
+function cpDrawArcs(g,A,xa,xb,yBot){
+  g.fillStyle='rgba(79,195,247,.13)'; g.beginPath();
+  for(var x=xa;x<=xb;x+=5) g.lineTo(x,A.yT(x));
+  for(var x=xb;x>=xa;x-=5) g.lineTo(x,A.yB(x));
+  g.closePath(); g.fill();
+  g.fillStyle='#1d2833'; g.beginPath(); g.moveTo(xa,yBot);
+  for(var x=xa;x<=xb;x+=5) g.lineTo(x,A.yG(x));
+  g.lineTo(xb,yBot); g.closePath(); g.fill();
+  function stroke(fn,col,lw,dash){ g.strokeStyle=col; g.lineWidth=lw; g.setLineDash(dash||[]); g.beginPath(); for(var x=xa;x<=xb;x+=5){ if(x===xa) g.moveTo(x,fn(x)); else g.lineTo(x,fn(x)); } g.stroke(); g.setLineDash([]); }
+  stroke(A.yT,'rgba(79,195,247,.8)',1.4); stroke(A.yB,C.vi,1.3,[5,4]); stroke(A.yG,'#6f8194',1.3);
+  txt(g,'云顶球',xa+5,A.yT(xa+24)-5,C.cy,10);
+  txt(g,'云底球',xa+5,A.yB(xa+24)+13,C.vi,10);
+}
+function cpDemo(g,idx,x0,y0,w,h,t,lt){
+  var xa=x0+10, xb=x0+w-10;
+  if(idx===0){
+    function gyAt(x){ var u=(x-x0)/w; return y0+h-22-10-26*Math.pow(Math.sin(u*Math.PI*1.15+0.1),2)-8*Math.sin(u*23+1); }
+    g.fillStyle='#16242f'; g.beginPath(); g.moveTo(x0,gyAt(x0)); for(var x=x0;x<=x0+w;x+=4) g.lineTo(x,gyAt(x)); g.lineTo(x0+w,y0+h); g.lineTo(x0,y0+h); g.closePath(); g.fill();
+    g.strokeStyle=C.dim; g.lineWidth=1.3; g.beginPath(); for(var x=x0;x<=x0+w;x+=4){ if(x===x0) g.moveTo(x,gyAt(x)); else g.lineTo(x,gyAt(x)); } g.stroke();
+    var cx0=x0+34, cy0=y0+30, sw=0.5+0.5*Math.sin(t*1.5), sel=Math.round(sw*4);
+    for(var q=0;q<5;q++){
+      var tx=x0+60+(w-92)*(q/4), tyv=gyAt(tx), on=(q===sel);
+      line(g,cx0,cy0,tx,tyv,on?'rgba(255,183,77,.9)':'rgba(130,150,168,.2)',on?1.7:1);
+      if(on){ dot(g,tx,tyv,3.2,C.am); txt(g,'limit：撞到地形，步进到此为止',Math.min(tx+10,x0+w-8),tyv-8,C.am,11,700,tx>x0+w*0.6?'right':'left'); }
+    }
+    dot(g,cx0,cy0,3.6,C.txt); txt(g,'相机',cx0+8,cy0+4,C.dim,10.5);
+    txt(g,'不透明几何 → G-Buffer 深度；云 pass 只读不写',x0+12,y0+15,C.dim,11);
+  } else if(idx===1 || idx===2){
+    var A=cpArcs(x0,y0,w,h); cpDrawArcs(g,A,xa,xb,y0+h);
+    var p0x=xa, p1x=xb, rayY=A.yB(A.cx)+5;
+    function rY2(x){ return rayY; }
+    line(g,p0x,rayY,p1x,rayY,'rgba(223,233,242,.4)',1.2);
+    var segs=[], ins=false, s=0;
+    for(var x=p0x;x<=p1x;x+=1){ var y=rY2(x); var sh=(y>=A.yT(x) && y<A.yB(x) && y<A.yG(x)); if(sh && !ins){ ins=true; s=x; } if((!sh||x===p1x) && ins){ ins=false; segs.push([s,x]); } }
+    for(var i=0;i<segs.length;i++){
+      var col=i%2===0?C.am:C.gr;
+      g.strokeStyle=i%2===0?'rgba(255,183,77,.62)':'rgba(125,220,154,.62)'; g.lineWidth=3.8; g.lineCap='round'; g.beginPath(); g.moveTo(segs[i][0],rY2(segs[i][0])); g.lineTo(segs[i][1],rY2(segs[i][1])); g.stroke(); g.lineCap='butt';
+      if(idx===1 && segs[i][1]-segs[i][0]>54) txt(g,i===0?'第一段':'第二段',(segs[i][0]+segs[i][1])/2,rY2((segs[i][0]+segs[i][1])/2)-7,col,11,700,'center');
+    }
+    dot(g,p0x,rayY,3,C.txt);
+    if(idx===1){
+      for(var i=0;i<segs.length;i++){ dot(g,segs[i][0],rY2(segs[i][0]),2.8,C.txt); dot(g,segs[i][1],rY2(segs[i][1]),2.8,C.txt); }
+      txt(g,'两球求交 → 0～2 段有效区间（壳内才采样）',x0+12,y0+15,C.dim,11);
+    } else {
+      var tot=0; for(var i=0;i<segs.length;i++) tot+=segs[i][1]-segs[i][0];
+      var done=Math.floor(lt*64), step=0;
+      for(var i=0;i<segs.length;i++){
+        var len=segs[i][1]-segs[i][0], n=Math.max(1,Math.round(64*len/Math.max(1,tot)));
+        for(var k=0;k<n && step<64;k++,step++){
+          if(step>done) continue;
+          var jit=(h2(k*1.7+i*13.1,3.3)-0.5)*0.55, u=Math.max(0.02,Math.min(0.98,(k+0.5+jit)/n));
+          var px2=segs[i][0]+len*u, py2=rY2(px2);
+          dot(g,px2,py2,1.9,i%2===0?C.am:C.gr);
+        }
+      }
+      txt(g,'第 '+Math.min(64,done)+' / 64 步（半分辨率 · 起点抖动）',x0+12,y0+15,C.vi,11,700);
+    }
+  } else if(idx===3){
+    var chips=[['① 天气（1400 km）','哪里有云'],['② 高度剖面','平底圆顶'],['③ 形状（45 km）','阈值侵蚀成团'],['④ 细节 Worley','啃出花椰菜边']];
+    var hi=Math.min(3,Math.floor(lt*4)), cw=Math.min(268,w*0.50), cxA=x0+16, cyA=y0+16, chh=Math.max(24,(h-46)/4-6);
+    for(var i=0;i<4;i++){
+      var yy=cyA+i*(chh+6), on=i<=hi;
+      box(g,cxA,yy,cw,chh,6,on?'rgba(183,140,255,.16)':'#0f1822',on?C.vi:'#22303f');
+      txt(g,chips[i][0],cxA+10,yy+chh/2+4,on?C.txt:C.dim,11.5,on?700:500);
+      txt(g,chips[i][1],cxA+cw-8,yy+chh/2+4,C.dim,10.5,500,'right');
+    }
+    var rx0=cxA+cw+26, sx2=rx0+26, sy2=y0+38, px3=rx0+(w-cw-16)*0.42, py3=y0+h*0.52;
+    dot(g,sx2,sy2,11,'rgba(255,183,77,.9)'); txt(g,'太阳',sx2,sy2+26,C.am,10.5,700,'center');
+    line(g,sx2+10,sy2+8,px3-4,py3-4,'rgba(255,183,77,.8)',1.5,[4,4]);
+    dot(g,px3,py3,4.5,C.vi); txt(g,'样本点',px3+9,py3+4,C.txt,10.5);
+    txt(g,'cloudSample() → 密度 ρ',rx0,y0+h-46,C.dim,11);
+    txt(g,'cloudSun() → 受光 L',rx0,y0+h-28,C.am,11,700);
+    txt(g,'（光深 + 多散射 + 相函数）',rx0,y0+h-12,C.dim,10.5);
+  } else if(idx===4){
+    var T=Math.exp(-5.2*lt), E=1-T;
+    txt(g,'透射率 T（云后面还剩多少能透过来）',x0+18,y0+32,C.dim,11.5);
+    var bx=x0+18, bw=w-112, by=y0+44, bh=20;
+    box(g,bx,by,bw,bh,5,'#131c26','#22303f'); box(g,bx,by,Math.max(4,bw*T),bh,5,C.cy,null);
+    for(var k=1;k<16;k++) line(g,bx+bw*k/16,by+1,bx+bw*k/16,by+bh-1,'rgba(11,16,22,.55)',1);
+    txt(g,T.toFixed(3),bx+bw+10,by+15,C.cy,13,700);
+    txt(g,'累积辐射 radiance（一路攒下来的受光）',x0+18,y0+92,C.dim,11.5);
+    box(g,bx,by+50,bw,bh,5,'#131c26','#22303f'); box(g,bx,by+50,Math.max(4,bw*E),bh,5,C.am,null);
+    txt(g,E.toFixed(2),bx+bw+10,by+65,C.am,13,700);
+    txt(g,'每步：alpha = 1 − exp(−ρ·σ·Δs)；radiance += T·alpha·light；T *= 1 − alpha',x0+18,y0+h-32,C.txt,11.5);
+    txt(g,'小格代表若干步；T 跌破 0.005 就提前退出，后面的步全省掉',x0+18,y0+h-13,C.dim,11);
+  } else if(idx===5){
+    var cols=14, rows=5, cw2=Math.min((w-36)/cols,(h-86)/rows), gx=x0+(w-cols*cw2)/2, gy2=y0+54;
+    var pf=Math.floor(t*4)%4;
+    for(var yy=0;yy<rows;yy++) for(var xx=0;xx<cols;xx++){
+      var samp=((xx+yy+pf)&1)===0;
+      box(g,gx+xx*cw2+1,gy2+yy*cw2+1,cw2-2,cw2-2,3,samp?'rgba(79,195,247,.55)':'rgba(125,220,154,.16)',samp?'rgba(79,195,247,.9)':'rgba(125,220,154,.4)');
+    }
+    txt(g,'青色 = 本帧真正步进的像素（1/2 棋盘，随帧轮换）',x0+14,y0+17,C.cy,11);
+    txt(g,'绿色 = 本帧没采，由上一帧重投影的历史补上',x0+14,y0+35,C.gr,11);
+    txt(g,'反馈权重 ≤ 0.92（约 12.5 帧记忆）；历史先过深度校验与 3×3 邻域裁剪',x0+14,y0+h-8,C.dim,11);
+  } else if(idx===6){
+    var pad=14, gap2=14, pw=(w-pad*2-gap2)/2, ph=h-52, py0=y0+26, lx=x0+pad, rx=lx+pw+gap2;
+    function scene(px){
+      box(g,px,py0,pw,ph,6,'#16283a','#22303f');
+      g.fillStyle='#3b3327'; g.fillRect(px+1,py0+ph*0.72,pw-2,ph*0.28-1);
+    }
+    scene(lx); scene(rx);
+    // 左：半分辨率块
+    var cols3=9, rows3=5, cw3=pw/cols3, ch3=ph*0.62/rows3;
+    for(var r=0;r<rows3;r++) for(var c=0;c<cols3;c++){
+      var u=(c+0.5)/cols3, v=(r+0.5)/rows3/0.62;
+      var dd=Math.sqrt(Math.pow((u-0.5)/0.40,2)+Math.pow((v-1.0)/0.42,2));
+      var a=1-sstep(0.72,1.05,dd);
+      if(a>0.05){ g.fillStyle='rgba(223,233,242,'+(a*0.8).toFixed(2)+')'; g.fillRect(lx+c*cw3+1,py0+r*ch3+1,cw3-1.2,ch3-1.2); }
+    }
+    // 右：全分辨率平滑云 + 云影
+    var ccx=rx+pw*0.5, ccy=py0+ph*0.38, rr=pw*0.27;
+    var blob=[[-0.85,0.05,0.68],[0.0,-0.12,0.92],[0.85,0.06,0.72],[-0.4,0.24,0.58],[0.42,0.26,0.6],[0.05,0.1,0.78]];
+    for(var i=0;i<blob.length;i++){ dot(g,ccx+blob[i][0]*rr,ccy+blob[i][1]*rr,blob[i][2]*rr,'rgba(223,233,242,.20)'); }
+    g.fillStyle='rgba(0,0,0,.38)'; g.beginPath(); g.ellipse(rx+pw*0.52,py0+ph*0.84,pw*0.30,ph*0.075,0,0,6.2832); g.fill();
+    txt(g,'半分辨率云缓冲（云.rgb, 云.a）',lx,py0-7,C.cy,10.5,700);
+    txt(g,'合成后：云.rgb + 云.a·背景',rx+pw,py0-7,C.gr,10.5,700,'right');
+    txt(g,'云',rx+8,py0+18,C.dim,10.5);
+    txt(g,'云影',rx+pw*0.52+46,py0+ph*0.86,C.am,10.5,700);
+    g.fillStyle=C.dim; g.beginPath(); g.moveTo(lx+pw+gap2/2-4,py0+ph*0.42-5); g.lineTo(lx+pw+gap2/2+5,py0+ph*0.42); g.lineTo(lx+pw+gap2/2-4,py0+ph*0.42+5); g.closePath(); g.fill();
+    txt(g,'2×2 上采样 → 与背景合成；再叠地面云影与曙暮光',x0+14,y0+h-7,C.dim,11);
+  }
+}
+run('cv-cloudpipe',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var NS=CP_STAGES.length, SL=2.6;
+  var active=Math.floor(t/SL)%NS, lt=(t%SL)/SL;
+  var MX=26, GAP=8, NW=(W-2*MX-GAP*(NS-1))/NS, NY=18, NH=40;
+  for(var i=0;i<NS;i++){
+    var s=CP_STAGES[i], x=MX+i*(NW+GAP), on=(i===active);
+    box(g,x,NY,NW,NH,8,on?'rgba(79,195,247,.15)':'#111a24',on?s.col:'#22303f');
+    if(on){ g.strokeStyle=s.col; g.lineWidth=1.6; g.beginPath(); g.roundRect(x,NY,NW,NH,8); g.stroke(); }
+    txt(g,s.k+' '+s.n,x+NW/2,NY+25,on?C.txt:C.dim,on?12.5:12,on?700:500,'center');
+    if(i<NS-1) txt(g,'›',x+NW+GAP/2,NY+26,C.dim,14,700,'center');
+  }
+  var ax=MX+active*(NW+GAP)+NW/2, ac=CP_STAGES[active].col;
+  g.fillStyle=ac; g.beginPath(); g.moveTo(ax-6,NY+NH+2); g.lineTo(ax+6,NY+NH+2); g.lineTo(ax,NY+NH+9); g.closePath(); g.fill();
+  var st=CP_STAGES[active], TX=28, TY=NY+NH+36;
+  txt(g,st.k+' '+st.n,TX,TY+10,st.col,15,700);
+  for(var j=0;j<st.lines.length;j++) txt(g,st.lines[j],TX,TY+34+j*19,C.txt,12,500);
+  txt(g,'第 '+(active+1)+' / '+NS+' 步（自动循环，每步约 2.6 秒）',TX,TY+34+st.lines.length*19+16,C.dim,11.5);
+  var mx0=Math.min(430,Math.max(W*0.42,392)), my0=TY-6, mw=W-24-mx0, mh=H-50-my0;
+  box(g,mx0,my0,mw,mh,8,'#0b141d',C.line);
+  g.save(); g.beginPath(); g.roundRect(mx0,my0,mw,mh,6); g.clip();
+  cpDemo(g,active,mx0,my0,mw,mh,t,lt);
+  g.restore();
+  var px=28, py=H-24, pw=W-56;
+  box(g,px,py,pw,5,3,'#131c26',null);
+  box(g,px,py,Math.max(3,pw*(active+lt)/NS),5,3,C.cy,null);
+});
+
+/* ========== 7b. 云壳球壳求交 ========== */
+var shAuto=true;
+run('cv-cloudshell',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var R=6371,HB=6,HT=14,Rb=R+HB,Rt=R+HT;
+  if(shAuto){
+    var altA=2+30*(0.5-0.5*Math.cos(t*0.33));
+    var angA=-6+54*(0.5-0.5*Math.cos(t*0.47+0.6));
+    $('rg-shell-alt').value=altA.toFixed(1); $('rg-shell-ang').value=angA.toFixed(1);
+  }
+  var alt=parseFloat($('rg-shell-alt').value), ang=parseFloat($('rg-shell-ang').value);
+  $('rg-shell-alt-v').textContent=alt.toFixed(1)+' km';
+  $('rg-shell-ang-v').textContent=ang.toFixed(1)+'°';
+  var th=ang*Math.PI/180, dx=Math.cos(th), dy=Math.sin(th), Y0=alt+R;
+  function sph(S){ var c=Y0*Y0-S*S, b=Y0*dy, disc=b*b-c; if(disc<0) return null; var sq=Math.sqrt(disc); return [-b-sq,-b+sq]; }
+  var outer=sph(Rt), inner=sph(Rb), gr=sph(R);
+  var groundHit=(gr && gr[1]>1e-6 && gr[0]>1e-6)? gr[0] : Infinity;
+  var clipped=false, segs=[];
+  if(outer){
+    var a=Math.max(0,outer[0]), b=Math.min(groundHit,outer[1]);
+    if(b>a+1e-4){
+      if(b<outer[1]-1e-4) clipped=true;
+      if(inner && inner[1]>a && inner[0]<b){
+        var f=[a,Math.min(b,inner[0])], s2=[Math.max(a,inner[1]),b];
+        if(f[1]>f[0]+1e-4) segs.push(f);
+        if(s2[1]>s2[0]+1e-4) segs.push(s2);
+      } else segs.push([a,b]);
+    }
+  }
+  var tRayEnd=isFinite(groundHit)? Math.min(groundHit,950) : (segs.length? segs[segs.length-1][1] : 70);
+  var xEnd=Math.max(34,dx*tRayEnd);
+  var PX0=24, PX1=W-268, PW=PX1-PX0;
+  var span=Math.max(40,Math.min(700,xEnd*1.10));
+  var camFrac=0.14, kx=PW*(1-camFrac)/span, camPx=PX0+PW*camFrac;
+  var topPad=44, ymax=Math.max(17,alt+5), curDrop=span*span/(2*R);
+  var ky=(H-10-topPad)/(ymax+curDrop), baseY=topPad+ymax*ky;
+  function X(x){ return camPx+x*kx; }
+  function Yp(y){ return baseY-y*ky; }
+  function yS(S,x){ return Math.sqrt(Math.max(0,S*S-x*x))-R; }
+  for(var px=PX0;px<PX1;px+=1){
+    var x=(px-camPx)/kx;
+    var Yt=Yp(yS(Rt,x)), Yb=Yp(yS(Rb,x)), Yg=Yp(yS(R,x));
+    g.fillStyle='#0e1621'; g.fillRect(px,Yt,1,H-Yt);
+    g.fillStyle='rgba(79,195,247,.15)'; g.fillRect(px,Yt,1,Math.max(1,Yb-Yt));
+    g.fillStyle='#1b2531'; g.fillRect(px,Yg,1,H-Yg);
+  }
+  function drawArc(S,col,lw,dash){ g.strokeStyle=col; g.lineWidth=lw; g.setLineDash(dash||[]); g.beginPath(); for(var q=PX0;q<=PX1;q+=2){ var xx=(q-camPx)/kx, yy=Yp(yS(S,xx)); if(q===PX0) g.moveTo(q,yy); else g.lineTo(q,yy); } g.stroke(); g.setLineDash([]); }
+  drawArc(Rt,'rgba(79,195,247,.85)',1.5);
+  drawArc(Rb,C.vi,1.4,[5,4]);
+  drawArc(R,'#6f8194',1.4);
+  var lxr=PX1-8, xr=(lxr-camPx)/kx;
+  function tag(s,y,col){ F(g,10.5,700); var tw=g.measureText(s).width; g.fillStyle='rgba(11,16,22,.82)'; g.fillRect(lxr-tw-10,y-11,tw+6,14); txt(g,s,lxr,y,col,10.5,700,'right'); }
+  function P(tk){ return [X(dx*tk), Yp(alt+dy*tk)]; }
+  var pA=P(0), pB=P(tRayEnd);
+  line(g,pA[0],pA[1],pB[0],pB[1],'rgba(223,233,242,.45)',1.2);
+  var segCols=[C.am,C.gr], segBand=['rgba(255,183,77,.30)','rgba(125,220,154,.28)'];
+  for(var s=0;s<segs.length;s++){
+    var qa=P(segs[s][0]), qb=P(segs[s][1]);
+    g.strokeStyle=segBand[s]; g.lineWidth=7; g.lineCap='round'; g.beginPath(); g.moveTo(qa[0],qa[1]); g.lineTo(qb[0],qb[1]); g.stroke(); g.lineCap='butt';
+  }
+  var totalLen=0; for(var s=0;s<segs.length;s++) totalLen+=segs[s][1]-segs[s][0];
+  var counts=[];
+  if(segs.length){
+    if(segs.length===1) counts.push(64);
+    else { var c0=Math.max(1,Math.min(63,Math.round(64*(segs[0][1]-segs[0][0])/Math.max(1e-6,totalLen)))); counts.push(c0,64-c0); }
+    for(var s=0;s<segs.length;s++){
+      var a0=segs[s][0], len=segs[s][1]-a0, n=counts[s];
+      for(var k=0;k<n;k++){
+        var jit=(h2(k*1.7+s*13.1,3.3)-0.5)*0.55, u=Math.max(0.015,Math.min(0.985,(k+0.5+jit)/n));
+        var pp=P(a0+len*u);
+        if(pp[0]>PX0-4 && pp[0]<PX1+4) dot(g,pp[0],pp[1],1.9,segCols[s]);
+      }
+      var qa2=P(a0), qb2=P(segs[s][1]);
+      dot(g,qa2[0],qa2[1],3,C.txt); dot(g,qb2[0],qb2[1],3,C.txt);
+      if(Math.hypot(qb2[0]-qa2[0],qb2[1]-qa2[1])>56) txt(g,s===0?'第一段':'第二段',(qa2[0]+qb2[0])/2,(qa2[1]+qb2[1])/2-11,segCols[s],11.5,700,'center');
+    }
+  }
+  dot(g,pA[0],pA[1],3.8,C.txt);
+  txt(g,'相机 '+alt.toFixed(1)+' km',pA[0]-8,pA[1]+(dy>=-0.02?-9:18),C.txt,11,700,'right');
+  tag('云顶球（离地 14 km）',Yp(yS(Rt,xr))-6,C.cy);
+  tag('云底球（离地 6 km）',Yp(yS(Rb,xr))-6,C.vi);
+  tag('地面 R = 6371 km',Yp(yS(R,xr))-6,'#8fa2b3');
+  // 右侧面板
+  var qx0=W-248, qx1=W-24;
+  box(g,qx0-8,24,qx1-qx0+18,H-48,10,'#0d141c','#1b2633');
+  var ty=48;
+  txt(g,'这条视线穿过云壳的哪几段',qx0+2,ty,C.txt,12.5,700);
+  ty+=20;
+  var caseTxt, caseCol;
+  if(!segs.length){ caseTxt='0 段：不穿过云层'; caseCol=C.dim; }
+  else if(segs.length===1){ caseTxt='1 段：只穿过壳一次'; caseCol=C.am; }
+  else { caseTxt='2 段：中途钻进云底以下空腔'; caseCol=C.gr; }
+  box(g,qx0-2,ty-13,qx1-qx0+2,23,6,'#111a24',caseCol);
+  txt(g,caseTxt,qx0+6,ty+2,caseCol,11.5,700);
+  ty+=32;
+  for(var s=0;s<segs.length;s++){
+    dot(g,qx0+3,ty-4,4,segCols[s]);
+    txt(g,'第'+(s===0?'一':'二')+'段',qx0+13,ty,segCols[s],11.5,700);
+    txt(g,'t ∈ ['+segs[s][0].toFixed(1)+', '+segs[s][1].toFixed(1)+'] km',qx0+58,ty,C.txt,11.5,600);
+    ty+=17;
+    txt(g,'长度 '+(segs[s][1]-segs[s][0]).toFixed(1)+' km · 采样点约 '+counts[s]+' 个',qx0+13,ty,C.dim,11);
+    ty+=22;
+  }
+  if(segs.length){
+    txt(g,'有效区间总长 '+totalLen.toFixed(1)+' km',qx0,ty,C.txt,11.5,600); ty+=17;
+    txt(g,'→ 64 步只花在这些区间里',qx0,ty,C.gr,11,600); ty+=21;
+  } else {
+    txt(g,'区间为空：该像素省下 64 步',qx0,ty,C.dim,11.5); ty+=21;
+  }
+  if(isFinite(groundHit)){
+    txt(g,'地面挡住：limit = '+groundHit.toFixed(1)+' km',qx0,ty,C.am,11,600); ty+=17;
+    if(clipped){ txt(g,'外侧区间被 limit 截断',qx0,ty,C.dim,11); ty+=17; }
+  }
+  var ly=H-82;
+  g.strokeStyle='rgba(255,183,77,.8)'; g.lineWidth=5; g.beginPath(); g.moveTo(qx0+2,ly); g.lineTo(qx0+22,ly); g.stroke();
+  txt(g,'第一段',qx0+28,ly+4,C.am,11,500);
+  g.strokeStyle='rgba(125,220,154,.8)'; g.beginPath(); g.moveTo(qx0+84,ly); g.lineTo(qx0+104,ly); g.stroke();
+  txt(g,'第二段',qx0+110,ly+4,C.gr,11,500);
+  dot(g,qx0+5,ly+19,2,C.am); txt(g,'64 步采样点（示意）',qx0+14,ly+23,C.dim,11);
+  txt(g,'区间外一个点都不采',qx0,ly+42,C.dim,11);
+});
+$('bt-shell-auto').addEventListener('click',function(){ shAuto=!shAuto; this.classList.toggle('on',shAuto); });
+$('rg-shell-alt').addEventListener('input',function(){ shAuto=false; $('bt-shell-auto').classList.remove('on'); });
+$('rg-shell-ang').addEventListener('input',function(){ shAuto=false; $('bt-shell-auto').classList.remove('on'); });
 
 })();
 </script>
