@@ -308,6 +308,23 @@
   </div>
 
   <p>历史上大家先用的是 <b>Beckmann 分布</b>（高斯型）。它在高光中心附近挺准，但有个致命毛病：<b>尾巴掉得太快</b>。现实中的粗糙表面，微面朝向的分布有一条长长的尾巴——总有一小撮微面歪得很厉害。这条尾巴决定了"高光外圈那层淡淡的光晕"，少了它，材质看起来就像塑料玩具。</p>
+
+  <div class="stage">
+    <canvas class="cv" data-scene="tail" height="360"></canvas>
+    <div class="ctrl">
+      <label>粗糙度 <input id="rTlR" type="range" min="15" max="100" value="34"><output id="oTlR">0.34</output></label>
+      <span class="hint">左边的白色扫描线会自己左右扫，读数是扫描角处的两个 D 值</span>
+    </div>
+    <p class="cap">动图：左边纵轴是对数刻度——每往下走一格就是差 10 倍，只有这样才看得见尾巴。蓝线 GGX 从峰顶一路缓缓滑下来，到 85° 还停在 10⁻³ 附近；橙色虚线 Beckmann 过了 20° 就几乎垂直掉出图底。右边两颗球是同一盏灯、同一个粗糙度，只把公式里的 D 换成 Beckmann：高光外面那圈光晕没了，边缘一刀切。</p>
+  </div>
+
+  <p>把这张图读一遍，只要抓住三件事：</p>
+  <ul>
+    <li><b>头部（0°～12°）两条线几乎叠在一起。</b>高光最亮的核心，Beckmann 画得并不差——所以老公式从 1970 年代起统治了三十多年。</li>
+    <li><b>尾巴差的是数量级，不是零头。</b>以粗糙度 0.34 为例：θh=20° 时 GGX 比 Beckmann 高约 170 倍，30° 时高约 10⁸ 倍；再往后 Beckmann 已经等于 0，GGX 还拖着一条慢慢下降的尾巴。对数坐标上一眼就看得出：蓝线是一条斜线（幂律），橙线是悬崖（指数）。</li>
+    <li><b>尾巴就是光晕的来源。</b>θh 大，意思是有微面歪得很厉害。歪得厉害的微面，会把光反射到离高光中心很远的地方——哪怕 1000 个微面里只有 1 个这样歪，也足够凑出我们眼里那圈淡淡的晕光。没有尾巴，高光就是一颗边缘硬邦邦的小白点，看起来像塑料玩具。</li>
+  </ul>
+
   <p><b>Trowbridge–Reitz 分布</b>（1975 年提出）的尾巴更厚。2007 年，Walter、Marschner、Li、Torrance 在研究粗糙表面透射时重新把它挖出来，命名为 <b>GGX</b>（Ground Glass eXtrapolation 的缩写，名字来源见参考资料），并配套给出了 G 的解析式和采样方法。今天所有引擎说"GGX"，指的就是这一套：<b>分布 + 遮蔽 + 采样</b>。</p>
 
   <div class="stage">
@@ -662,7 +679,7 @@
   var S = { ltA:34, ltR:0.42, alb:0.55, lit:1.0, hue:45,
             sun:38, tilt:0, mic:0.35, micL:-32,
             hl:62, hv:118, dpR:0.30, dpA:26,
-            ndR:0.34, ndA:18, blkA:30, blkR:0.40,
+            ndR:0.34, ndA:18, blkA:30, blkR:0.40, tlR:0.34,
             f0:0.04, fsR:0.26, matR:0.28, matI:1.2,
             enR:0.40, tnE:1.0, blR:0.30, blL:48, blM:0 };
 
@@ -1011,6 +1028,133 @@
     label(ctx,"θh（微面法线与 N 的夹角，0~80°）→",p.r-230,p.b+20,C.dim,10.5);
     label(ctx,"D / D(0)　（纵轴开方以看清长尾）",p.l-8,p.t-10,C.dim,10.5);
     label(ctx,"α="+alpha(r).toFixed(3)+"　峰值 D(0)="+peak.toFixed(1)+"　（纵轴开了方，尾巴才看得见）",p.l+14,p.b-12,C.text,12);
+  }
+
+  /* =====================================================
+     ⑦b 长尾：Beckmann 掉得太快，GGX 拖着一条尾巴
+     ===================================================== */
+  var TAIL_L=null, TAIL_H=null;
+  function tailSetup(){
+    if(!TAIL_L){ TAIL_L=norm3([-0.42,0.55,0.72]); TAIL_H=norm3([TAIL_L[0],TAIL_L[1],TAIL_L[2]+1]); }
+  }
+  function makeTailShade(useBeck){
+    tailSetup();
+    var r=S.tlR;
+    return function(nx,ny,nz,rad){
+      var N=[nx,ny,nz];                    /* 球面法线（球心原点，视点在 +Z） */
+      var nl=Math.max(dot3(N,TAIL_L),0);
+      var nh=Math.max(dot3(N,TAIL_H),0);
+      var vh=TAIL_H[2];                    /* V 恒为 (0,0,1)，V·H 就是 H.z */
+      var nv=Math.max(nz,0.002);
+      var D=useBeck?dBeck(nh,r):dGGX(nh,r);
+      var Vv=visSmith(nl,nv,r);
+      var F=fresnel(0.04,vh);
+      var spec=D*Vv*F*nl;
+      /* 为了看清“尾巴”：只画镜面项并提亮曝光，再垫一层很暗的漫反射让球有轮廓 */
+      var s=1-Math.exp(-spec*22);
+      var base=0.045*Math.max(nl,0)+0.012;
+      return [base+s*0.96, base+s*0.97, base*1.12+s*1.0];
+    };
+  }
+  var SUPCH={"-":"⁻","0":"⁰","1":"¹","2":"²","3":"³","4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹"};
+  function supStr(x){ return String(x).split("").map(function(c){ return SUPCH[c]||c; }).join(""); }
+  function fmtLogVal(v){
+    if(v<1e-4) return "< 10"+supStr(-4);
+    var e=Math.floor(Math.log(v)/Math.LN10), m=v/Math.pow(10,e);
+    if(m>=9.995){ m/=10; e+=1; }
+    return m.toFixed(2)+" × 10"+supStr(e);
+  }
+  function drawTail(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var split=Math.round(w*0.55);
+    /* ---------- 左：对数刻度的 D(θh) ---------- */
+    var p=padOf(w,h,62,w-split+22,50,52);
+    var YMIN=-4, YMAX=3, SPAN=YMAX-YMIN, MAXANG=85;
+    frame(ctx,p);
+    function xOf(a){ return p.l+p.w*a/MAXANG; }
+    function yOf(v){ var lg=Math.log(Math.max(v,1e-30))/Math.LN10; return p.b-p.h*(clamp(lg,YMIN,YMAX)-YMIN)/SPAN; }
+    for(var d=YMIN; d<=YMAX; d++){
+      var yy=p.b-p.h*(d-YMIN)/SPAN;
+      ctx.strokeStyle=(d===YMIN||d===YMAX)?"rgba(124,196,255,.16)":C.grid;
+      ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(p.l,yy); ctx.lineTo(p.r,yy); ctx.stroke();
+      label(ctx,d===0?"1":("10"+supStr(d)),p.l-8,yy+4,C.dim,10,"right");
+    }
+    for(var a2=0;a2<=80;a2+=20){
+      var xx=xOf(a2);
+      ctx.strokeStyle=C.grid; ctx.beginPath(); ctx.moveTo(xx,p.t); ctx.lineTo(xx,p.b); ctx.stroke();
+      label(ctx,a2+"°",xx,p.b+16,C.dim,10.5,"center");
+    }
+    function plotD(fn,color,dash,lw){
+      ctx.strokeStyle=color; ctx.lineWidth=lw; ctx.setLineDash(dash||[]);
+      ctx.beginPath(); var started=false, prevA=0, prevLg=null;
+      for(var k=0;k<=MAXANG*2;k++){
+        var ang=k/2, v=fn(Math.cos(ang*DEG),S.tlR);
+        var lg=Math.log(Math.max(v,1e-30))/Math.LN10;
+        if(lg<YMIN){
+          if(started && prevLg!==null && prevLg>=YMIN){
+            var f=(prevLg-YMIN)/Math.max(prevLg-lg,1e-9);
+            ctx.lineTo(xOf(prevA+(ang-prevA)*f),p.b);
+          }
+          break;
+        }
+        var X=xOf(ang), Y=p.b-p.h*(lg-YMIN)/SPAN;
+        if(!started){ ctx.moveTo(X,Y); started=true; } else ctx.lineTo(X,Y);
+        prevA=ang; prevLg=lg;
+      }
+      ctx.stroke(); ctx.setLineDash([]);
+    }
+    plotD(dBeck,"rgba(255,183,77,.9)",[6,4],1.9);
+    plotD(dGGX,C.accent,[],2.6);
+    /* 扫描线 */
+    var sweep = RM ? 32 : (function(){ var u=(t*0.12)%2; return (u<1?u:2-u)*MAXANG; })();
+    var xs=xOf(sweep), nhs=Math.cos(sweep*DEG);
+    var dg=dGGX(nhs,S.tlR), db=dBeck(nhs,S.tlR);
+    ctx.strokeStyle="rgba(255,255,255,.16)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(xs,p.t); ctx.lineTo(xs,p.b); ctx.stroke();
+    ctx.fillStyle=C.accent; ctx.beginPath(); ctx.arc(xs,yOf(dg),4.5,0,Math.PI*2); ctx.fill();
+    var lb=Math.log(Math.max(db,1e-30))/Math.LN10;
+    if(lb>=YMIN){ ctx.fillStyle="rgba(255,183,77,.95)"; ctx.beginPath(); ctx.arc(xs,yOf(db),4,0,Math.PI*2); ctx.fill(); }
+    /* 读数盒（图内右上角，那里是空的） */
+    var bx=p.r-254, by=p.t+8, bw=246, bh=84;
+    ctx.fillStyle="rgba(11,16,22,.94)"; ctx.fillRect(bx,by,bw,bh);
+    ctx.strokeStyle="rgba(255,255,255,.07)"; ctx.lineWidth=1; ctx.strokeRect(bx,by,bw,bh);
+    label(ctx,"扫描 θh = "+sweep.toFixed(0)+"°",p.r-14,by+19,C.text,12,"right");
+    label(ctx,"D GGX  = "+fmtLogVal(dg),p.r-14,by+38,C.accent,12,"right");
+    label(ctx,"D Beckmann = "+fmtLogVal(db),p.r-14,by+57,"rgba(255,183,77,.95)",12,"right");
+    var rr=dg/Math.max(db,1e-300), rtxt;
+    if(rr<1.5) rtxt="两者几乎一样";
+    else if(rr<1e4) rtxt="GGX 是它的 "+Math.round(rr)+" 倍";
+    else { var od=Math.log(rr)/Math.LN10; rtxt="GGX 高出 "+(od>=12?"12 个数量级以上":Math.floor(od)+" 个数量级"); }
+    label(ctx,rtxt,p.r-14,by+76,C.text,12,"right");
+    /* 标题与图例 */
+    label(ctx,"把 D(θh) 画在对数坐标上：每往下走一格，就是差 10 倍",14,20,C.dim,11.5);
+    var lx=14, ly=39;
+    ctx.strokeStyle=C.accent; ctx.lineWidth=2.6;
+    ctx.beginPath(); ctx.moveTo(lx,ly-4); ctx.lineTo(lx+22,ly-4); ctx.stroke();
+    label(ctx,"GGX（长尾）",lx+28,ly,C.accent,11.5);
+    ctx.strokeStyle="rgba(255,183,77,.9)"; ctx.setLineDash([6,4]); ctx.lineWidth=1.9;
+    ctx.beginPath(); ctx.moveTo(lx+118,ly-4); ctx.lineTo(lx+140,ly-4); ctx.stroke(); ctx.setLineDash([]);
+    label(ctx,"Beckmann（高斯，短尾）",lx+146,ly,"rgba(255,183,77,.95)",11.5);
+    label(ctx,"θh：微面法线歪离 N 的角度 →",p.r-248,p.b+34,C.dim,10.5);
+    /* ---------- 右：两颗球，只换 D ---------- */
+    ctx.strokeStyle="rgba(255,255,255,.06)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(split,22); ctx.lineTo(split,h-22); ctx.stroke();
+    var rw=w-split;
+    label(ctx,"同一颗球 · 同一盏灯 · 只换 D（只画镜面项并提亮）",split+rw/2,20,C.dim,11.5,"center");
+    var R=Math.min(rw*0.215,h*0.285);
+    var cy=h*0.44;
+    var cx1=split+rw*0.27, cx2=split+rw*0.73;
+    var size=Math.max(48,Math.round(R*2));
+    var key="tail|"+size+"|"+S.tlR.toFixed(3);
+    ctx.drawImage(sphereSprite(key+"g",size,makeTailShade(false)),cx1-R,cy-R,size,size);
+    ctx.drawImage(sphereSprite(key+"b",size,makeTailShade(true)),cx2-R,cy-R,size,size);
+    ctx.strokeStyle="rgba(255,255,255,.10)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(cx1,cy,R,0,Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx2,cy,R,0,Math.PI*2); ctx.stroke();
+    label(ctx,"GGX",cx1,cy+R+22,C.accent,13,"center");
+    label(ctx,"高光外有一圈慢慢淡下去的光晕",cx1,cy+R+41,C.text,11,"center");
+    label(ctx,"Beckmann",cx2,cy+R+22,"rgba(255,183,77,.95)",13,"center");
+    label(ctx,"高光边缘一刀切 → 塑料玩具感",cx2,cy+R+41,C.text,11,"center");
   }
 
   /* =====================================================
@@ -1443,7 +1587,7 @@
      ===================================================== */
   var SCENES = {
     light:drawLight, albedo:drawAlbedo, hemi:drawHemi, micro:drawMicro,
-    half:drawHalf, dept:drawDept, ndf:drawNdf, block:drawBlock,
+    half:drawHalf, dept:drawDept, ndf:drawNdf, tail:drawTail, block:drawBlock,
     fres:drawFres, mat:drawMat, energy:drawEnergy, tone:drawTone, bill:drawBill
   };
   var sceneObjs = [];
@@ -1490,6 +1634,7 @@
   bindRange("rDpA","oDpA",{map:function(v){return v;},text:function(v){return v+"°";}},"dpA");
   bindRange("rNdR","oNdR",{map:function(v){return v/100;},text:function(v){return (v/100).toFixed(2);}},"ndR");
   bindRange("rNdA","oNdA",{map:function(v){return v;},text:function(v){return v+"°";}},"ndA");
+  bindRange("rTlR","oTlR",{map:function(v){return v/100;},text:function(v){return (v/100).toFixed(2);}},"tlR");
   bindRange("rBlkA","oBlkA",{map:function(v){return v;},text:function(v){return v+"°";}},"blkA");
   bindRange("rBlkR","oBlkR",{map:function(v){return v/100;},text:function(v){return (v/100).toFixed(2);}},"blkR");
   bindRange("rFs","oFs",{map:function(v){return v/100;},text:function(v){return (v/100).toFixed(2);}},"f0");

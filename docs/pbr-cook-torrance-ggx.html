@@ -283,6 +283,27 @@
   <p><b>为什么强调尾巴？</b>因为高光的外圈就是尾巴。Beckmann 是高斯型，尾部掉得极快，于是“粗糙金属”会显得高光收得太干净、边缘发假；GGX 的 1/θ⁴ 长尾让高光核心窄、外圈拖得远，粗糙表面的“湿感/金属感”才成立。这也是 2007 年那篇论文的实测结论：对喷砂玻璃，GGX 对微面分布的拟合明显优于 Beckmann。</p>
 
   <div class="box" style="margin-top:16px">
+    <canvas id="cvTail" class="cv" style="height:400px" aria-label="GGX 与 Beckmann：粗糙金属球高光光晕对比，以及同一角度下两个 D 的倍数曲线动画"></canvas>
+    <div class="ctl">
+      <label for="rTail">roughness</label>
+      <input id="rTail" type="range" min="0.20" max="0.70" step="0.01" value="0.45">
+      <span class="val" data-for="rTail" data-dp="2"></span>
+      <span class="hint">左：两颗金属球只把公式里的 D 换成 Beckmann；右：同一 θh 下 D<sub>GGX</sub> / D<sub>Beckmann</sub> 的倍数（对数轴）</span>
+    </div>
+    <div class="legend"><span class="l1">GGX</span><span class="l2">Beckmann</span><span class="l3">当前扫描的 θh</span></div>
+  </div>
+
+  <p><b>把右边那条曲线读一遍，就知道“GGX 优于 Beckmann”到底优在哪：</b></p>
+  <ul>
+    <li><b>核心（θh ≲ 15°）两者打平，Beckmann 甚至略高。</b>同一个 α 下 Beckmann 的中心反而稍宽（最多约 1.4 倍）。所以只看“高光中心亮不亮、圆不圆”，根本分不出这两个模型的好坏。</li>
+    <li><b>外圈（θh ≈ 20°–40°）差出两三个数量级。</b>以 roughness 0.45 为例：30° 处 GGX 是 Beckmann 的 41 倍，35° 处 900 多倍，40° 处约 8 万倍，50° 处约 10¹² 倍。落到球面上，就是左边那圈“高光外面淡淡的光晕”——只有 GGX 画得出来。</li>
+    <li><b>“湿感 / 金属感”就来自这圈晕。</b>真实粗糙金属的高光从来不是一颗边界清晰的小白点，而是窄核心加一条拖得很远的裙边。把 GGX 换成 Beckmann，裙边立刻被剪掉：高光收得太干净、边缘发硬，粗糙金属看上去像刚喷了漆的塑料。这就是“塑料玩具感”的来源。</li>
+    <li><b>换成实测数据，差距同样明显。</b>Walter 等人在 2007 年论文里量了喷砂玻璃（ground glass）、磨砂玻璃等四个样本的透射数据，再反解微面分布 D：图 10 的地面玻璃样本上 GGX 几乎贴着数据点，论文原话是“provides an excellent fit … much closer than the Beckmann fit”；图 12 给出的最佳拟合参数是 Beckmann α<sub>b</sub> = 0.344（缩放 0.542）、GGX α<sub>g</sub> = 0.394（缩放 0.755）。两边都能调自己的最佳参数，但 Beckmann 就是画不出那条长尾——这是“GGX 更优”的原始依据。</li>
+  </ul>
+
+  <p class="sub" style="margin-top:12px">补充一句看图的边界：左图是为看清光晕而做的示意渲染——单方向光、暗背景、金色金属（F0≈(1.00, 0.77, 0.34)，没有漫反射来抢戏），并适度拉高了曝光，否则饱和的高光核心会把外圈那几十级灰阶的差别盖住。右图是纯解析计算，不含任何夸张。</p>
+
+  <div class="box" style="margin-top:16px">
     <canvas id="cvPolar" class="cv" style="height:320px" aria-label="固定视角下的高光叶瓣极坐标动画"></canvas>
     <div class="ctl">
       <label for="rPolar">roughness</label>
@@ -907,6 +928,215 @@ float3 pbrDirect(float3 N,float3 V,float3 L,float3 albedo,float roughness,float 
     ctx.fillText("D = "+dV.toFixed(2), Math.min(X(ang)+10,w-110), Math.max(pad.t+16,Y(dV)-8));
     ctx.fillStyle=C.dim; ctx.font='11.5px "Microsoft YaHei",sans-serif';
     ctx.fillText("α = "+a.toFixed(3)+"　　D(0) = 1/(πα²) = "+(1/(Math.PI*a*a)).toFixed(1), pad.l+10, pad.t+ph-10);
+  });
+
+  /* =====================================================
+     ④b 为什么 GGX 优于 Beckmann：光晕 + D 比值
+     ===================================================== */
+  makeScene("cvTail", function(ctx,w,h,t){
+    ctx.clearRect(0,0,w,h);
+    var bg=ctx.createLinearGradient(0,0,0,h);
+    bg.addColorStop(0,"#0c131b"); bg.addColorStop(1,"#0a0f15");
+    ctx.fillStyle=bg; ctx.fillRect(0,0,w,h);
+
+    var inp=document.getElementById("rTail");
+    var rough=inp?parseFloat(inp.value):0.45, a=rough*rough;
+    var Lw=Math.round(w*0.60);
+
+    /* ---------- 左：两颗金属球，只差一个 D ---------- */
+    ctx.strokeStyle="rgba(159,178,194,.12)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(Lw,18); ctx.lineTo(Lw,h-18); ctx.stroke();
+
+    var az=t*0.55+0.9, el=0.52+0.18*Math.sin(t*0.33);
+    var Lx=Math.cos(el)*Math.sin(az), Ly=Math.sin(el), Lz=Math.cos(el)*Math.cos(az);
+    var hx=Lx, hy=Ly, hz=Lz+1, hl=Math.sqrt(hx*hx+hy*hy+hz*hz)||1e-6;
+    hx/=hl; hy/=hl; hz/=hl;
+    var fw=pow5(sat(hz));
+    var F0=[1.00,0.77,0.34];
+    var Fc=[F0[0]+(1-F0[0])*fw, F0[1]+(1-F0[1])*fw, F0[2]+(1-F0[2])*fw];
+    var sunI=4.2, expo=1.2;
+
+    var R=Math.round(Math.min(Lw*0.205,h*0.295));
+    var size=R*2;
+    var cy=Math.round(h*0.475);
+    var cx1=Math.round(Lw*0.27), cx2=Math.round(Lw*0.73);
+
+    var st=this.data;
+    if(!st || st.size!==size){
+      var cG=document.createElement("canvas"), cB=document.createElement("canvas");
+      cG.width=cB.width=size; cG.height=cB.height=size;
+      st=this.data={size:size, cG:cG, cB:cB, gG:cG.getContext("2d"), gB:cB.getContext("2d"),
+                    iG:null, iB:null};
+      st.iG=st.gG.createImageData(size,size); st.iB=st.gB.createImageData(size,size);
+    }
+    var dG=st.iG.data, dB=st.iB.data, half=size/2, inv=1/half;
+    var bgR=11, bgG=16, bgB=22;
+    function write(arr, o, k, nyv, rim, alpha){
+      var amb=0.035+0.075*sat(nyv*0.5+0.5)+0.14*rim;
+      var r=1-Math.exp(-(k*Fc[0]+amb*F0[0])*expo);
+      var g=1-Math.exp(-(k*Fc[1]+amb*F0[1])*expo);
+      var b=1-Math.exp(-(k*Fc[2]+amb*F0[2])*expo);
+      arr[o]  =Math.round(r*255*alpha+bgR*(1-alpha));
+      arr[o+1]=Math.round(g*255*alpha+bgG*(1-alpha));
+      arr[o+2]=Math.round(b*255*alpha+bgB*(1-alpha));
+      arr[o+3]=255;
+    }
+    for(var spy=0;spy<size;spy++){
+      var ny=-(spy+0.5-half)*inv;
+      for(var spx=0;spx<size;spx++){
+        var nx=(spx+0.5-half)*inv, r2=nx*nx+ny*ny, o=(spy*size+spx)*4;
+        if(r2>1){ dG[o+3]=0; dB[o+3]=0; continue; }
+        var nz=Math.sqrt(1-r2);
+        var NoV=Math.max(nz,1e-4);
+        var NoL=nx*Lx+ny*Ly+nz*Lz, lit=Math.max(NoL,0);
+        var NoH=clamp(nx*hx+ny*hy+nz*hz,0,1);
+        var Vs=V_Smith(NoV,Math.max(lit,1e-4),a);
+        var common=Vs*lit*sunI;
+        var rim=Math.pow(1-nz,2.2);
+        var alpha=clamp((1-Math.sqrt(r2))*R*1.5,0,1);
+        write(dG, o, D_GGX(NoH,a)*common, ny, rim, alpha);
+        write(dB, o, D_Beck(NoH,a)*common, ny, rim, alpha);
+      }
+    }
+    st.gG.putImageData(st.iG,0,0);
+    st.gB.putImageData(st.iB,0,0);
+    ctx.drawImage(st.cG,cx1-R,cy-R);
+    ctx.drawImage(st.cB,cx2-R,cy-R);
+    ctx.strokeStyle="rgba(159,178,194,.20)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(cx1,cy,R,0,Math.PI*2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(cx2,cy,R,0,Math.PI*2); ctx.stroke();
+
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.dim; ctx.fillText("同一盏环绕灯 · 同一颗金属球 · 只把 D 换成 Beckmann",14,20);
+    ctx.fillText("roughness "+rough.toFixed(2)+"　α = "+a.toFixed(3)+"　金色金属 F0 ≈ (1.00, 0.77, 0.34)",14,39);
+
+    ctx.textAlign="center";
+    ctx.font='13.5px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.accent; ctx.fillText("GGX",cx1,cy+R+24);
+    ctx.fillStyle="#c2ccd6"; ctx.fillText("Beckmann",cx2,cy+R+24);
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.text;
+    ctx.fillText("核心窄，外圈拖着一层淡淡的光晕",cx1,cy+R+43);
+    ctx.fillText("核心略宽，外圈却一刀切 → 塑料玩具感",cx2,cy+R+43);
+    ctx.textAlign="left";
+    ctx.fillStyle=C.dim; ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillText("只改 D，F 与 Smith G 完全相同；为看清光晕对曝光略作拉伸（纯解析对比，无任何夸张）",14,h-12);
+
+    /* ---------- 右：D_GGX / D_Beckmann 随 θh 的倍数 ---------- */
+    var x0=Lw+58, x1=w-18, y0=58, y1=h-50;
+    var LMIN=-0.5, LMAX=6, MAXANG=55;
+    function px(a1){ return x0+(x1-x0)*a1/MAXANG; }
+    function py(lg){ return y1-(y1-y0)*(clamp(lg,LMIN,LMAX)-LMIN)/(LMAX-LMIN); }
+    function logRatio(deg){
+      var c=Math.cos(deg*DEG);
+      return Math.log10(D_GGX(c,a)/Math.max(D_Beck(c,a),1e-300));
+    }
+    var SUP={"-":"⁻","0":"⁰","1":"¹","2":"²","3":"³","4":"⁴","5":"⁵","6":"⁶","7":"⁷","8":"⁸","9":"⁹"};
+    function sup(n){ return String(n).split("").map(function(ch){ return SUP[ch]||ch; }).join(""); }
+
+    ctx.font='11.5px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.dim; ctx.fillText("同一 θh 下，D 的倍数：D_GGX / D_Beckmann（对数轴）",Lw+14,20);
+
+    /* 网格 */
+    ctx.lineWidth=1; ctx.font='11px Consolas,monospace';
+    var yl=["1×","10²×","10⁴×","10⁶×"];
+    for(var lv=0; lv<=LMAX; lv+=2){
+      var yy=py(lv);
+      ctx.strokeStyle=(lv===0)?"rgba(232,238,244,.30)":C.grid;
+      ctx.beginPath(); ctx.moveTo(x0,yy); ctx.lineTo(x1,yy); ctx.stroke();
+      ctx.fillStyle=(lv===0)?"rgba(232,238,244,.75)":C.dim;
+      ctx.fillText(yl[lv/2],x0-42,yy+4);
+    }
+    for(var dg=0; dg<=50; dg+=10){
+      var xx=px(dg);
+      ctx.strokeStyle=C.grid;
+      ctx.beginPath(); ctx.moveTo(xx,y0); ctx.lineTo(xx,y1); ctx.stroke();
+      ctx.fillStyle=C.dim; ctx.font='11px Consolas,monospace';
+      ctx.fillText(dg+"°",xx-8,y1+16);
+    }
+    ctx.strokeStyle=C.axis;
+    ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x0,y1); ctx.lineTo(x1,y1); ctx.stroke();
+
+    /* 曲线与填充：涨出 10⁶× 顶线就收笔，避免贴边被误读成“平台” */
+    ctx.save();
+    ctx.beginPath(); ctx.rect(x0,y0,x1-x0,y1-y0); ctx.clip();
+    var lastD=0;
+    function curvePath(){
+      ctx.beginPath();
+      var started=false;
+      for(var d=0;d<=MAXANG;d+=0.25){
+        var lg2=logRatio(d);
+        if(lg2>LMAX+0.02) break;
+        var X=px(d), Y=py(lg2);
+        if(!started){ ctx.moveTo(X,Y); started=true; } else ctx.lineTo(X,Y);
+        lastD=d;
+      }
+    }
+    curvePath();
+    ctx.lineTo(px(lastD),y1); ctx.lineTo(px(0),y1); ctx.closePath();
+    ctx.fillStyle="rgba(79,195,247,.09)"; ctx.fill();
+    curvePath();
+    ctx.strokeStyle=C.accent; ctx.lineWidth=2.4; ctx.stroke();
+    /* 出界处画一个小箭头，表示还在往上涨 */
+    if(lastD<MAXANG-0.5){
+      var axp=px(lastD), ayp=y0+4;
+      ctx.fillStyle=C.accent;
+      ctx.beginPath(); ctx.moveTo(axp,ayp-4); ctx.lineTo(axp-4.5,ayp+4); ctx.lineTo(axp+4.5,ayp+4); ctx.closePath(); ctx.fill();
+    }
+
+    /* 扫描标记 */
+    var th = RM ? 30 : (function(){ var u=(t*0.19)%2; return (u<1?u:2-u)*MAXANG; })();
+    var lr=logRatio(th), Xm=px(th), Ym=py(lr);
+    ctx.strokeStyle="rgba(255,183,77,.38)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(Xm,y0); ctx.lineTo(Xm,y1); ctx.stroke();
+    if(lr<=LMAX+0.02 && lr>=LMIN){
+      ctx.beginPath(); ctx.arc(Xm,Ym,4.5,0,Math.PI*2); ctx.fillStyle=C.warm; ctx.fill();
+    }
+
+    /* 交叉点：比值 = 1 */
+    var cross=-1;
+    for(var cd=0.25; cd<=MAXANG; cd+=0.25){ if(logRatio(cd)>=0){ cross=cd; break; } }
+    if(cross>0){
+      ctx.strokeStyle="rgba(232,238,244,.25)"; ctx.setLineDash([3,4]); ctx.lineWidth=1;
+      ctx.beginPath(); ctx.moveTo(px(cross),y0); ctx.lineTo(px(cross),y1); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(px(cross),py(0),4,0,Math.PI*2);
+      ctx.fillStyle="#0b1016"; ctx.fill();
+      ctx.strokeStyle="rgba(232,238,244,.8)"; ctx.setLineDash([]); ctx.lineWidth=1.5; ctx.stroke();
+    }
+    ctx.restore();
+
+    /* 注释：左上角放两行结论，带半透明底，压在曲线上也读得清 */
+    ctx.font='11px "Microsoft YaHei",sans-serif';
+    var an1 = (cross>0) ? ("θh < "+cross.toFixed(0)+"°：核心几乎打平（Beckmann 略高一点）")
+                        : "整个 0–55° 范围内两条 D 几乎打平";
+    var rEnd=Math.pow(10,logRatio(MAXANG)), rEndTxt;
+    if(rEnd<10) rEndTxt=rEnd.toFixed(1)+" 倍";
+    else if(rEnd<1e4) rEndTxt=Math.round(rEnd)+" 倍";
+    else rEndTxt="10"+sup(Math.floor(Math.log10(rEnd)+1e-9))+" 倍";
+    var an2 = (cross>0 && cross<MAXANG-0.5) ? ("θh > "+cross.toFixed(0)+"°：外圈 GGX 遥遥领先，到 55° 差 "+rEndTxt)
+                        : "";
+    var anw=Math.max(ctx.measureText(an1).width, an2?ctx.measureText(an2).width:0);
+    ctx.fillStyle="rgba(11,16,22,.80)";
+    ctx.fillRect(x0+3,y0+3,anw+14, an2?38:20);
+    ctx.fillStyle=C.dim;
+    ctx.fillText(an1,x0+10,y0+17);
+    if(an2) ctx.fillText(an2,x0+10,y0+34);
+
+    /* 读数：右上角一行 */
+    var rr=Math.pow(10,lr), rtxt;
+    if(rr<0.985) rtxt="θh="+th.toFixed(0)+"°　Beckmann 反而高 "+(1/rr).toFixed(2)+" 倍";
+    else if(rr<1.02) rtxt="θh="+th.toFixed(0)+"°　两者一样亮（1.00 倍）";
+    else if(rr<10) rtxt="θh="+th.toFixed(0)+"°　GGX 高 "+rr.toFixed(2)+" 倍";
+    else if(rr<1e4) rtxt="θh="+th.toFixed(0)+"°　GGX 高 "+Math.round(rr)+" 倍";
+    else { var e=Math.floor(Math.log10(rr)), m=rr/Math.pow(10,e); rtxt="θh="+th.toFixed(0)+"°　GGX 高 "+m.toFixed(1)+"×10"+sup(e)+" 倍"; }
+    ctx.font='12.5px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.text; ctx.textAlign="right";
+    ctx.fillText(rtxt,x1,42);
+    ctx.textAlign="left";
+
+    ctx.font='11px "Microsoft YaHei",sans-serif';
+    ctx.fillStyle=C.dim;
+    ctx.fillText("θh：微面法线偏离 N 的角度（0° 即高光核心正中心）→",x0,y1+34);
   });
 
   /* =====================================================
