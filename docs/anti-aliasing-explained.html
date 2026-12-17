@@ -54,6 +54,10 @@ strong{color:#fff;font-weight:700}
 .hl{color:var(--cy);font-weight:500}
 .tag-am{color:var(--am);font-weight:500}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;background:#161d2c;padding:1px 6px;border-radius:4px;color:#cfd8e8}
+.fml{margin:8px 0 18px;padding:13px 18px;background:var(--panel2);border:1px solid var(--line);
+  border-left:3px solid rgba(90,209,224,.55);border-radius:0 10px 10px 0;
+  font-size:15.5px;color:#e2eaf7;letter-spacing:.3px;overflow-x:auto;white-space:nowrap}
+.fml sub{font-size:11px}
 
 .note{border-left:3px solid var(--am);background:rgba(255,180,84,.07);padding:14px 18px;border-radius:0 10px 10px 0;margin:22px 0;font-size:15px}
 .note b{color:var(--am)}
@@ -234,6 +238,41 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#
     <canvas id="cv-msaa"></canvas>
     <figcaption><b>看这里：</b>每条白色斜线切过的像素里都画了 4 个子样本点。内部像素 4 个点全亮（纯色，不需要混合），外部像素全灭，<b>只有被边缘切到的像素（琥珀色边框）才需要按 2/4、1/4 的比例混合</b>。整张画面 25 个像素，着色只跑了 25 次——而不是 100 次。</figcaption>
   </figure>
+
+  <h3>拆开看：覆盖率这个数字到底是怎么算出来的</h3>
+
+  <p>上面那张图里，每个像素有 4 个小点，"落在三角形里的点数 ÷ 4"就是覆盖率。这句话背后藏着三个硬件层面的约定，理解了它们，MSAA 的优点和缺点你就能自己推出来。</p>
+
+  <p><b>约定一：子样本的位置是"写死"的一张表。</b>硬件不会随机取点，也不会对面积做积分。每像素 4 个样本时，Direct3D / OpenGL 规定的标准图案叫 <b>rotated grid</b>（旋转网格）：4 个点固定落在四个象限的内侧，坐标是 <span class="hl">(3/8, 1/8)、(7/8, 3/8)、(5/8, 7/8)、(1/8, 5/8)</span>，单位是像素宽高的比例。全部量化到 1/8 像素的格点上，是为了让任意角度的斜边都不会"恰好同时擦过"四个点——否则一条接近 45° 的边在旋转时，覆盖率会整块跳变。</p>
+
+  <p><b>约定二：判定"在不在里面"用的是边方程（edge function）。</b>三角形的每条边都能写成一个线性函数：</p>
+
+  <p class="fml">E<sub>i</sub>(x, y) = a<sub>i</sub> · x + b<sub>i</sub> · y + c<sub>i</sub></p>
+
+  <p>它的<b>符号</b>说明这个点在边的哪一侧，<b>数值大小</b>正比于点到这条边的距离。光栅化时，把某个子样本的坐标代进三条边的 E：<b>三个值同号</b>，这个样本就算被该三角形覆盖。<span class="hl">一个样本只做 3 次乘加</span>——这就是 MSAA 便宜的根本原因：它不做多边形求交（那要算真实面积），只做点测试。</p>
+
+  <p><b>约定三：覆盖率是"数点"，不是"算面积"。</b>所以它只能落在 k/N 这几档上：4× 只有 0、0.25、0.5、0.75、1 五档，8× 九档，16× 十七档。而真实的面积覆盖率是连续值，两者之差就是<b>量化误差</b>，上限约为 1/(2N)——4× 时是 0.125。</p>
+
+  <p>覆盖率最后以<b>位掩码</b>形式存进帧缓冲：4× 就是 4 位，一个边缘像素可能是 <span class="hl">0111</span>（3 个样本在三角形内，1 个在外）。Resolve 时把这 4 个样本的颜色平均；由于 MSAA 的颜色只算一次，4 个样本里 3 个是前景色、1 个是背景色，平均值恰好等于：</p>
+
+  <p class="fml">C = (k / N) · C<sub>前景</sub> + (1 − k / N) · C<sub>背景</sub></p>
+
+  <p>也就是按覆盖率混合。这个等式说明了一件很关键的事：<b>Resolve 阶段并不需要"更多颜色信息"，它只需要覆盖率和每个样本的深度</b>。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-coverage"></canvas>
+    <figcaption><b>看这里：</b>左边是 5×5 个像素，一条白边正在斜着扫过。每格里的 4 个点是硬件固定位置的子样本：<b>青点 = 被三角形覆盖，灰点 = 没覆盖</b>。中间把当前位置的那个像素放大，你能数出"命中 3 / 4 → 覆盖率 0.75"；旁边的<b>琥珀色数字是真实面积覆盖率和数点得到的覆盖率之差</b>——这就是量化误差，它会随边缘扫过而反复出现。</figcaption>
+  </figure>
+
+  <p>这几个约定能直接推出 MSAA 的全部特征：</p>
+  <ul class="tight">
+    <li><b>为什么 4× 的斜边还有轻微台阶感？</b>因为只有 5 档灰。8×、16× 把档位切细，台阶才消失——<b>平滑程度由样本数决定，而不是由"开没开 AA"决定</b>。</li>
+    <li><b>为什么 MSAA 的边缘遮挡是对的？</b>因为<b>深度和模板是 per-sample 存的</b>：4× 就存 4 份深度，每个子样本独立做深度测试。颜色 per-pixel、覆盖率和深度 per-sample，这条"存储粒度不一致"既是 MSAA 能力的来源，也是它带宽开销的来源。</li>
+    <li><b>centroid sampling：</b>着色默认发生在像素中心。若某个像素只在角落被切到、中心其实落在三角形外，驱动会把着色点挪进"确实被覆盖的区域"，否则纹理坐标会外插到三角形之外，边缘出现拉丝。这是 MSAA 边缘常见的细节瑕疵，也是采样位置带来的副作用。</li>
+    <li><b>alpha-to-coverage：</b>把 alpha 值当覆盖率去"打孔"子样本，用于给树叶、铁丝网这类镂空贴图做 AA。这解释了为什么 MSAA 能治 alpha test，却治不了真正的半透明叠加——后者要求每个样本有独立的颜色，而 MSAA 每像素只有一份颜色。</li>
+    <li><b>顺带一个省钱的变体：</b>NVIDIA 驱动面板里的「8×」很多时候是 4 个颜色样本 + 8 个覆盖率样本（CSAA 思路），着色开销只按 4× 算，这就是 CSAA / EQAA 的由来。</li>
+  </ul>
 
   <h3>为什么现在几乎没人用了</h3>
   <p>MSAA 在 2005–2015 年是绝对主流，但现代渲染管线把它逼到了死角：</p>
@@ -1020,6 +1059,218 @@ function paintScene(g,W,H,ang,lw){
       ctx.fillStyle='#66748c';
       ctx.font='500 12px "Noto Sans SC",sans-serif';
       ctx.fillText('每格 = 1 个像素，格内 4 个点是子样本', x0, y0-14);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO 3b —— MSAA 覆盖率是怎么数出来的
+   ========================================================= */
+(function(){
+  var SUB=[[0.375,0.125],[0.875,0.375],[0.625,0.875],[0.125,0.625]];
+  var A=0.62, B=0.86, N=5;
+
+  // 保留 A*ux+B*vy <= kk 的那半，裁出单位方格内的多边形
+  function clipSquare(kk){
+    var poly=[[0,0],[1,0],[1,1],[0,1]], out=[];
+    for(var i=0;i<poly.length;i++){
+      var p=poly[i], q=poly[(i+1)%poly.length];
+      var fp=A*p[0]+B*p[1]-kk, fq=A*q[0]+B*q[1]-kk;
+      if(fp<=0) out.push(p);
+      if((fp<0&&fq>0)||(fp>0&&fq<0)){
+        var tt=fp/(fp-fq);
+        out.push([p[0]+(q[0]-p[0])*tt, p[1]+(q[1]-p[1])*tt]);
+      }
+    }
+    return out;
+  }
+
+  // 真实面积覆盖率（解析式数值积分，够精确）
+  function trueArea(kk){
+    var st=64, sum=0;
+    for(var s=0;s<st;s++){
+      var vy=(s+0.5)/st;
+      sum += Math.min(1, Math.max(0, (kk-B*vy)/A));
+    }
+    return sum/st;
+  }
+
+  mount('cv-coverage',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12'; ctx.fillRect(0,0,w,h);
+
+      var k=(0.5-0.5*Math.cos((t%7)/7*TAU))*(A+B);
+
+      var cell=Math.min((h-104)/N, (w*0.38)/N);
+      var gw=cell*N, x0=32, y0=48;
+
+      /* ---- 左：5x5 像素 ---- */
+      for(var i=0;i<N;i++){
+        for(var j=0;j<N;j++){
+          var X=x0+i*cell, Y=y0+j*cell, cov=0;
+          for(var s=0;s<4;s++){
+            if(A*(i+SUB[s][0])/N + B*(j+SUB[s][1])/N < k) cov++;
+          }
+          ctx.fillStyle='#0f1626';
+          ctx.fillRect(X,Y,cell,cell);
+          if(cov>0){
+            ctx.fillStyle='rgba(233,238,251,'+(cov/4*0.93).toFixed(3)+')';
+            ctx.fillRect(X,Y,cell,cell);
+          }
+          for(var q2=0;q2<4;q2++){
+            var on=(A*(i+SUB[q2][0])/N + B*(j+SUB[q2][1])/N < k);
+            ctx.beginPath();
+            ctx.arc(X+SUB[q2][0]*cell, Y+SUB[q2][1]*cell, Math.max(1.6,cell*0.05),0,TAU);
+            ctx.fillStyle = on ? 'rgba(90,209,224,.98)' : 'rgba(150,164,190,.34)';
+            ctx.fill();
+          }
+        }
+      }
+
+      // 边界线
+      var pts=[];
+      var vv=k/B, vv2=(k-A)/B, uu=k/A, uu2=(k-B)/A;
+      if(vv>=0&&vv<=1) pts.push([0,vv]);
+      if(vv2>=0&&vv2<=1) pts.push([1,vv2]);
+      if(uu>=0&&uu<=1) pts.push([uu,0]);
+      if(uu2>=0&&uu2<=1) pts.push([uu2,1]);
+      if(pts.length>=2){
+        // 先描一层深色底，保证在纯白像素上也看得见
+        ctx.strokeStyle='rgba(8,11,18,.55)';
+        ctx.lineWidth=3.6;
+        ctx.beginPath();
+        ctx.moveTo(x0+pts[0][0]*gw, y0+pts[0][1]*gw);
+        ctx.lineTo(x0+pts[1][0]*gw, y0+pts[1][1]*gw);
+        ctx.stroke();
+        ctx.strokeStyle='rgba(255,255,255,.95)';
+        ctx.lineWidth=1.6;
+        ctx.beginPath();
+        ctx.moveTo(x0+pts[0][0]*gw, y0+pts[0][1]*gw);
+        ctx.lineTo(x0+pts[1][0]*gw, y0+pts[1][1]*gw);
+        ctx.stroke();
+      }
+
+      // 网格线
+      ctx.strokeStyle='rgba(255,255,255,.10)';
+      ctx.lineWidth=1;
+      for(var g=0;g<=N;g++){
+        ctx.beginPath(); ctx.moveTo(x0+g*cell,y0); ctx.lineTo(x0+g*cell,y0+gw); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x0,y0+g*cell); ctx.lineTo(x0+gw,y0+g*cell); ctx.stroke();
+      }
+
+      /* ---- 选定被线穿过的那个像素 ---- */
+      var hi=2, hj=2;
+      if(pts.length>=2){
+        var mu=(pts[0][0]+pts[1][0])/2, mv=(pts[0][1]+pts[1][1])/2;
+        hi=clamp(Math.floor(mu*N),0,N-1);
+        hj=clamp(Math.floor(mv*N),0,N-1);
+      }
+      ctx.strokeStyle='rgba(255,180,84,.95)';
+      ctx.lineWidth=2;
+      ctx.strokeRect(x0+hi*cell+1, y0+hj*cell+1, cell-2, cell-2);
+
+      // 从该像素引一条指示线到放大图
+      var zs=Math.min(150, h-176, w-(x0+gw)-150);
+      if(zs<72) zs=72;
+      var block=zs+30+150;
+      var zx=x0+gw+Math.max(20, (w-x0-gw-block)/2);
+      var zy=y0+6;
+
+      ctx.strokeStyle='rgba(255,180,84,.35)';
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.moveTo(x0+hi*cell+cell/2, y0+hj*cell+cell/2);
+      ctx.lineTo(zx, zy+zs/2);
+      ctx.stroke();
+
+      /* ---- 中：放大单个像素 ---- */
+      var cov=0, s3;
+      for(s3=0;s3<4;s3++){
+        if(A*(hi+SUB[s3][0])/N + B*(hj+SUB[s3][1])/N < k) cov++;
+      }
+      var kk=k*N - A*hi - B*hj;
+      var cvr=cov/4;
+      var tru=trueArea(kk);
+
+      ctx.fillStyle='#0f1626';
+      ctx.fillRect(zx,zy,zs,zs);
+
+      var poly=clipSquare(kk);
+      if(poly.length>2){
+        ctx.beginPath();
+        ctx.moveTo(zx+poly[0][0]*zs, zy+poly[0][1]*zs);
+        for(var p2=1;p2<poly.length;p2++) ctx.lineTo(zx+poly[p2][0]*zs, zy+poly[p2][1]*zs);
+        ctx.closePath();
+        ctx.fillStyle='rgba(90,209,224,.16)';
+        ctx.fill();
+        ctx.strokeStyle='rgba(255,255,255,.85)';
+        ctx.lineWidth=1.8;
+        ctx.stroke();
+      }
+
+      for(s3=0;s3<4;s3++){
+        var ox=zx+SUB[s3][0]*zs, oy=zy+SUB[s3][1]*zs;
+        var on2=(A*SUB[s3][0]+B*SUB[s3][1] < kk);
+        ctx.beginPath();
+        ctx.arc(ox,oy,7,0,TAU);
+        ctx.fillStyle = on2 ? 'rgba(90,209,224,.98)' : 'rgba(150,164,190,.35)';
+        ctx.fill();
+        ctx.strokeStyle='rgba(8,11,18,.9)';
+        ctx.lineWidth=1.5;
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle='rgba(255,255,255,.22)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(zx+0.5,zy+0.5,zs,zs);
+
+      /* ---- 右：算式与对比 ---- */
+      var rx=zx+zs+30;
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('放大一个像素', zx, zy-12);
+      ctx.fillText('4 个样本位置是硬件固定的', zx, zy+zs+20);
+
+      ctx.font='700 15px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('命中 '+cov+' / 4', rx, zy+26);
+
+      ctx.font='500 13px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#dfe6f2';
+      ctx.fillText('覆盖率 = '+cov+'/4 = '+cvr.toFixed(2), rx, zy+54);
+
+      // 五档滑动标尺
+      var ladY=zy+66, ladW=Math.max(96, Math.min(150, w-rx-20));
+      var lx, on3;
+      for(var L=0;L<5;L++){
+        lx=rx+L*(ladW/5);
+        on3=(L===cov);
+        ctx.fillStyle = on3 ? 'rgba(90,209,224,.95)' : 'rgba(255,255,255,.09)';
+        ctx.fillRect(lx, ladY, ladW/5-4, 9);
+        ctx.font='400 10px "Noto Sans SC",sans-serif';
+        ctx.fillStyle = on3 ? '#5ad1e0' : '#5d6a80';
+        ctx.fillText(['0','¼','½','¾','1'][L], lx+2, ladY+24);
+      }
+      ctx.font='400 10.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#5d6a80';
+      ctx.fillText('4× 只能取这 5 档', rx, ladY+44);
+
+      ctx.font='500 13px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('真实面积 '+tru.toFixed(2), rx, zy+146);
+      ctx.font='400 12px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#8b97ab';
+      ctx.fillText('差 '+(Math.abs(cvr-tru)).toFixed(2)+' ← 量化误差', rx, zy+168);
+
+      ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('每格 1 像素 · 每像素 4 个样本', x0, y0-14);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('青点 = 被覆盖的样本', x0, y0+gw+22);
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('琥珀框 = 正在放大的像素', x0, y0+gw+40);
     }
   });
 })();
