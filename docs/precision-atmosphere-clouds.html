@@ -168,7 +168,7 @@
 <!-- ===================== 2 ===================== -->
 <section id="s2">
   <h2><span class="no">2</span>DF64 是什么：一对 float，48 位有效数字</h2>
-  <p>GPU 上没有（或不宜依赖）原生的 64 位 float，于是用一个 <b>double-float</b> 对来表示一个更精确的数：<code>value ≈ hi + lo</code>。hi 是普通的 float32（拿到前 24 位有效数字），lo 是“hi 舍入时丢掉的那一点尾巴”，也是 float32。两者叠加，有效数字约 24 + 24 = <b>48 位</b>，大约是 double（53 位）的九成。实现来自 A. Thall, <i>Extended-Precision Floating-Point Numbers for GPU Computation</i>（2007），<code>src/shaders/df64.hlsli</code> 开头就写着这个出处。</p>
+  <p>先回答一个绕不开的问题：<b>HLSL 里本来就有 <code>double</code>（Shader Model 6），为什么不直接用它？</b>一句话——能写，但不划算也不可靠：游戏 GPU 的双精度单元只有 FP32 的 1/32~1/64 速率，数据布局和硬件插值也都和图形管线对不上，而 VoxelWorld 只需要 48 位有效数字。于是用一个 <b>double-float</b> 对来表示一个更精确的数：<code>value ≈ hi + lo</code>。hi 是普通的 float32（拿到前 24 位有效数字），lo 是“hi 舍入时丢掉的那一点尾巴”，也是 float32。两者叠加，有效数字约 24 + 24 = <b>48 位</b>，大约是 double（53 位）的九成，但全程只跑在最普通的 float 指令上。实现来自 A. Thall, <i>Extended-Precision Floating-Point Numbers for GPU Computation</i>（2007），<code>src/shaders/df64.hlsli</code> 开头就写着这个出处。（为什么不直接用 GPU 的 double，2 节末尾逐条对比。）</p>
 
   <div class="box">
     <canvas class="cv" id="cv-df64bits" style="aspect-ratio:900/300"></canvas>
@@ -183,6 +183,37 @@
 
   <div class="callout warn">
     <p><strong>一个常见误解：</strong>“DF64 能表示 double 的全部范围”。不能。它保留的是 float32 的指数（8 位），扩展的是尾数（24 → 48 位）。行星渲染恰好只需要尾数：数值量级永远在 1 ~ 10⁷ 米之间。</p>
+  </div>
+
+  <h3>为什么不直接在 GPU 上用 <code>double</code>，而要自己拼 DF64？</h3>
+  <p>HLSL 里的确有 <code>double</code>，写 <code>double3 pos</code> 也能编译通过。但“能编译”和“能以合理代价、在所有目标上稳定地算”是两回事。原因按重要性排有四个：</p>
+
+  <div class="grid2">
+    <div class="card"><span class="k">① 吞吐：游戏 GPU 的 FP64 只有 FP32 的 1/32~1/64</span><h3>坐标运算直接掉到 1/64 算力</h3><p>GPU 的 ALU 是按 FP32 设计的。NVIDIA 消费卡（RTX 20/30/40）的 FP64 常年是 FP32 的 <b>1/32 ~ 1/64</b>，AMD 游戏卡大致 1/16 ~ 1/32；主机、Steam Deck、手机/平板 GPU 往往更弱甚至没有硬件 FP64。只有 A100/H100 这类数据中心卡才给到 1/2 速率。拿 RTX 4090 举例：FP32 约 82.6 TFLOPS，FP64 只有约 1.3 TFLOPS。一旦在着色器里写 double，位置相关的那段代码就按 1/64 的速率跑；而且每个 double 占 8 字节、吃掉两个 32 位寄存器，寄存器和带宽压力都翻倍。</p></div>
+    <div class="card"><span class="k">② 可用性：写 double ≠ 拿到硬件 double</span><h3>不支持时编译失败或被软件模拟</h3><p><code>double</code> 依赖 SM6 的双精度支持，D3D 对 double 也只规定了加、乘、除、开方这类基础运算，三角、指数等数学函数基本靠库函数慢速模拟。在不支持 FP64 的目标上（移动端、部分主机或低端显卡，或 Vulkan 没开 <code>shaderFloat64</code>），要么直接编译失败，要么被驱动/编译器拆成 float 对来模拟——性能和行为都不由你掌握。DF64 只用最普通的 float 加、乘、比较（加 <code>precise</code> 阻止融合改写），任何支持基础浮点的 GPU 上行为都一致。</p></div>
+    <div class="card"><span class="k">③ 数据布局：图形管线是按 32 位浮点长出来的</span><h3>顶点、插值、cbuffer 都塞不进 double</h3><p>顶点缓冲区里的位置本来就是 <code>float3</code> 通道（DF64 拆成 <code>POSITION0 = hi</code>、<code>POSITION1 = lo</code>）；光栅化硬件插值的是 32 位 float，<code>double</code> 不能作为 VS→PS 的 varying。cbuffer 里放 double 要 8 字节对齐、数组步幅 16 字节对齐，C++ 结构体和 HLSL 打包规则很容易对不上，上传带宽还要翻倍。法线、颜色、矩阵仍然是 float，double 混进去只会到处加显式转换。DF64 就是两个 float，和现有顶点/缓冲布局天然同构。</p></div>
+    <div class="card"><span class="k">④ 需求：48 位够用，多出的 5 位买不到任何画面</span><h3>精度只要“够”，不要“满”</h3><p>世界坐标量级最大约 1.3×10⁷ m（行星半径 + 轨道），48 位有效数字在 6,371 km 处的绝对误差约 3×10⁻⁸ m，到 1.3×10⁷ m 处约 5×10⁻⁸ m。毫米级网格只需要约 34 位有效数字，微米级约 44 位，48 位留了 3~4 个数量级的余量。double 的 53 位把相对误差从 3.6×10⁻¹⁵ 压到 1.1×10⁻¹⁶，对渲染没有任何可见收益。DF64 还能按字段控制：位置和射线求交用 DF64，法线、颜色、光照继续用普通 float。</p></div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>维度</th><th>直接在 GPU 上用 double</th><th>用 DF64（float-float 对）</th></tr></thead>
+      <tbody>
+        <tr><td>硬件要求</td><td>SM6 + 硬件 FP64；部分目标不支持或在驱动里模拟</td><td>只要支持普通的 float 加/乘，所有 DX12 显卡一致</td></tr>
+        <tr><td>消费级 GPU 吞吐</td><td>FP32 的 1/32 ~ 1/64（数据卡才 1/2）</td><td>走 FP32 单元：一次 dfAdd 约 9 条 float 指令，dfMul 约 10~12 条，比 float 慢约一个数量级，但远快于 1/64 的 double</td></tr>
+        <tr><td>寄存器 / 带宽</td><td>8 字节，双倍寄存器与对齐开销</td><td>两个 float3，跟顶点格式、cbuffer 布局同构</td></tr>
+        <tr><td>顶点输入与插值</td><td>硬件不插值 double，VS→PS 仍要回到 float</td><td>VS 里用 DF64 减完立刻塌缩成相对 float3，varying 全是 float</td></tr>
+        <tr><td>有效精度</td><td>53 位（相对误差 ≈ 1.1×10⁻¹⁶）</td><td>48 位（相对误差 ≈ 3.6×10⁻¹⁵，6,371 km 处 ≈ 3×10⁻⁸ m）</td></tr>
+        <tr><td>指数范围</td><td>11 位（±10³⁰⁸）</td><td>8 位（±3.4×10³⁸）；坐标只需要 10⁷ 量级</td></tr>
+        <tr><td>行为一致性</td><td>随驱动、后端、显卡型号变化</td><td>纯 float 误差无损变换，跨卡位级一致；可写 <code>tests/gpu_precision.hlsl</code> 回归</td></tr>
+        <tr><td>成本可控性</td><td>整段着色器只要沾上 double 就按 double 跑</td><td>只有位置/射线/采样锚点用 DF64，其余照常 float</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout">
+    <p><strong>那 DF64 的代价到底有多大？</strong>DF64 不是免费的：twoSum 一次加法要 6 条 float 指令，dfAdd 再加 quickTwoSum 共约 9 条，dfMul 约 10~12 条。但拿它和消费卡上 1/64 速率的 double 相比，用约 1/8 的指令量就换到了 48 位精度，而且只出现在真正需要的几处——顶点相对坐标、视线-球求交、大气与云采样的锚点，不是每个像素的每条指令都要算。若是在 A100/H100（FP64 = 1/2 FP32）上做科学计算或离线渲染，直接用 double 反而合适；实时游戏不是那个世界。</p>
+    <p>所以 VoxelWorld 的分工是：<b>CPU 端全程用 C++ <code>double</code></b>（桌面 CPU 的 FP64 是全速的，不用白不用）；<b>只在跨过 GPU 边界的那一刻</b>用 <code>splitDouble</code> 拆成 hi/lo 两个 float，在 GPU 上再用 DF64 把它们当作一个 48 位有效数字的数来运算。下面第 3 节讲那几个误差无损变换，第 4 节讲这条边界上的具体传法。</p>
   </div>
 </section>
 
@@ -287,7 +318,7 @@
   </div>
 
   <div class="callout warn">
-    <p><strong>为什么不用 HLSL 的 <code>double</code>：</strong>Shader Model 6 虽允许 double，但它在多数 GPU 上按 1/32~1/64 速率执行、双精度 SM 不支持时还会直接编译失败；且顶点输入本身就是 32 位 float，cbuffer 里的 double 对齐/支持也随驱动而异。hi/lo 对只用最普通的 float 指令，行为在任何 DX12 显卡上都一致，而且“精度给到哪里”完全由代码控制（想省就只对位置做 DF64）。</p>
+    <p><strong>为什么不直接用 HLSL 的 <code>double</code>：</strong>简要版——消费级 GPU 的 FP64 只有 FP32 的 1/32~1/64，部分目标（移动端/主机/Vulkan 未开 fp64）不支持只能软件模拟；顶点缓冲、光栅化插值、cbuffer 又都是按 32 位 float 设计的。hi/lo 对只用最普通的 float 指令，任何 DX12 显卡上行为一致。完整对比见第 2 节末尾的“为什么不直接在 GPU 上用 double”。</p>
   </div>
 
   <div class="callout ok">
