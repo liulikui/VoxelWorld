@@ -1,4 +1,4 @@
-#include "perf_analysis.hpp"
+#include "perf_nvidia.hpp"
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -58,6 +58,9 @@ class App {
     HFONT body{},title{},mono{};
     Trace trace;
     Path path;
+    std::unique_ptr<NvidiaCapture> capture;
+    W captureStatus;
+    static constexpr UINT_PTR captureTimer=1;
     int selected{},tab{},width{},height{},scroll{},hoverX{-1},hoverY{-1};
     double zoom{1},center{.5};
     Summary wall,span,wait,cpu[CpuCount],passes[PassCount],queues[LaneCount];
@@ -111,6 +114,66 @@ class App {
                 exportCsv(trace,name);
             }
         } else if (GetOpenFileNameW(&d)) open(name);
+    }
+    void captureError(const std::exception& e,const NvidiaCapture& session) {
+        W message=utf8(e.what());
+        if (!session.diagnostics.empty()) message+=L"\n\nDiagnostics\n"+session.diagnostics.wstring();
+        MessageBoxW(hwnd,message.c_str(),L"NVIDIA capture",MB_ICONERROR);
+    }
+    void startCapture() {
+        if (capture) return;
+        const auto viewer=NvidiaCapture::worldViewer();
+        auto ngfx=NvidiaCapture::findNsight();
+        wchar_t file[32768]{};
+        OPENFILENAMEW d{};
+        d.lStructSize=sizeof(d); d.hwndOwner=hwnd;
+        d.lpstrFile=file; d.nMaxFile=DWORD(std::size(file));
+        if (ngfx.empty()) {
+            d.lpstrTitle=L"Locate NVIDIA Nsight Graphics (ngfx.exe)";
+            d.lpstrFilter=L"Nsight Graphics CLI\0ngfx.exe\0";
+            d.Flags=OFN_NOCHANGEDIR|OFN_FILEMUSTEXIST;
+            if (!GetOpenFileNameW(&d)) return;
+            ngfx=file;
+        }
+        lstrcpyW(file,L"Ecology5060.vperf");
+        d.lpstrTitle=L"Capture Ecology / Invoker 1    -    180 warm-up frames, 12 GPU trace frames";
+        d.lpstrFilter=L"Voxel capture\0*.vperf\0";
+        d.lpstrDefExt=L"vperf";
+        d.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;
+        if (!GetSaveFileNameW(&d)) return;
+        auto session=std::make_unique<NvidiaCapture>();
+        try {
+            session->start(ngfx,viewer,file);
+            captureStatus=session->status();
+            if (!SetTimer(hwnd,captureTimer,250,nullptr)) throw std::runtime_error("Cannot monitor GPU capture.");
+            capture=std::move(session);
+            redraw();
+        } catch (const std::exception& e) { captureError(e,*session); }
+    }
+    void pollCapture() {
+        if (!capture) return;
+        try {
+            if (!capture->finishIfReady()) {
+                const auto status=capture->status();
+                if (status!=captureStatus) { captureStatus=status; redraw(); }
+                return;
+            }
+            open(capture->output);
+        } catch (const std::exception& e) {
+            captureError(e,*capture);
+        }
+        KillTimer(hwnd,captureTimer);
+        capture.reset();
+        redraw();
+    }
+    bool cancelCapture() {
+        if (!capture) return true;
+        if (MessageBoxW(hwnd,L"Stop this capture and its Ecology window?",L"NVIDIA capture",
+                        MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES) return false;
+        KillTimer(hwnd,captureTimer);
+        capture.reset();
+        redraw();
+        return true;
     }
     void history(Canvas c,const Frame& f) const {
         const auto area=width-40;
@@ -216,7 +279,7 @@ class App {
         bool hw=tab==3;
         if (hw && trace.hardware.empty()) {
             c.label(32,386,width-64,L"Hardware throughput requires an NVIDIA GPU Trace capture.",ink,title);
-            c.label(32,420,width-64,L"Use scripts\\capture-nvidia.ps1 on the recording PC. Pipeline shows portable D3D12 counts and sample rates.",muted);
+            c.label(32,420,width-64,L"Choose NVIDIA capture (Ctrl+N) on the recording PC. Pipeline shows portable D3D12 counts and sample rates.",muted);
             return;
         }
         if (hw) grid(c,tableTop,L"Peak throughput %",{L"SM",L"Raster",L"Color",L"Depth",L"L1/TEX",L"L2",L"DRAM",L"VAF",L"PES"},muted);
@@ -312,16 +375,23 @@ class App {
         c.box(0,0,width,height,bg);
         c.box(0,0,width,44,panel);
         c.label(20,11,200,L"VoxelPerfViewer",mint,title);
+        c.box(width-458,7,190,30,capture?amber:mint);
+        c.label(width-446,11,170,capture?L"Cancel capture":L"NVIDIA capture   Ctrl+N",bg);
+        if (capture) c.label(210,11,width-680,captureStatus+L"   /   "+capture->output.filename().wstring(),amber);
         c.label(width-244,11,114,L"Open   Ctrl+O");
         c.label(width-122,11,120,L"CSV   Ctrl+E");
         if (!count()) {
             c.label(40,118,width-80,L"Open a .vperf capture or drop it anywhere in this window.",ink,title);
             c.label(40,152,width-80,L"Record with Ctrl+Shift+P in VoxelWorldViewer.",muted);
+            c.label(40,221,width-80,L"NVIDIA GPU Trace   /   Ecology, Invoker 1",mint,title);
+            if (capture) c.label(40,254,width-80,L"Saving to "+capture->output.wstring(),ink);
+            else c.label(40,254,width-80,L"Press Ctrl+N to launch Ecology and open the hardware counters automatically after capture.",ink);
+            c.label(40,281,width-80,L"180 warm-up frames   /   12 trace frames   /   Requires Nsight Graphics and the Release game on this PC.",muted);
             return;
         }
         const auto& f=trace.frames[selected];
         const wchar_t* terrains[]{L"Classic",L"Mars",L"Volcanic",L"Ecology"};
-        c.label(210,11,width-470,utf8(trace.header.adapter)+L"   /   "+
+        if (!capture) c.label(190,11,width-660,utf8(trace.header.adapter)+L"   /   "+
             (f.terrain<4?terrains[f.terrain]:L"Other")+(f.selected ? L"   /   Invoker "+to_wstring(f.selected)+L" of "+to_wstring(f.invokers) :
             L"   /   Free target, "+to_wstring(f.invokers)+L" invokers")+
             L"   /   "+to_wstring(f.width)+L" x "+to_wstring(f.height)+L"   /   CSM "+to_wstring(f.csmResolution)+
@@ -352,6 +422,10 @@ class App {
             : L"Incomplete file    /    Showing verified frames only",trace.complete ? muted:amber);
     }
     void click(int x,int y) {
+        if (y>=7 && y<37 && x>=width-458 && x<width-268) {
+            if (capture) cancelCapture(); else startCapture();
+            return;
+        }
         if (y<44 && x>=width-256) { browse(x>=width-132); return; }
         if (!count()) return;
         if (y>=82 && y<=148) { SetCapture(hwnd); scrub(x); }
@@ -376,6 +450,7 @@ class App {
     void key(WPARAM k) {
         if (k>='1' && k<='4') changeTab(int(k-'1'));
         if (GetKeyState(VK_CONTROL)&0x8000) {
+            if (k=='N') startCapture();
             if (k=='O') browse(false);
             if (k=='E') browse(true);
         }
@@ -386,6 +461,9 @@ class App {
     LRESULT dispatch(UINT msg,WPARAM w,LPARAM l) {
         int x=GET_X_LPARAM(l),y=GET_Y_LPARAM(l);
         switch (msg) {
+        // A modal save or cancellation dialog runs its own message loop.
+        case WM_TIMER: if (w==captureTimer && IsWindowEnabled(hwnd)) pollCapture(); return 0;
+        case WM_CLOSE: if (cancelCapture()) DestroyWindow(hwnd); return 0;
         case WM_GETMINMAXINFO: reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={1130,690}; return 0;
         case WM_ERASEBKGND: return 1;
         case WM_SIZE: width=LOWORD(l); height=HIWORD(l); scroll=std::min(scroll,maxScroll()); redraw(); return 0;

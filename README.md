@@ -47,7 +47,7 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 
 ## Windows 查看器
 
-**离线性能分析**　Release 下按 Ctrl+Shift+P 录制或停止，拷贝生成的 `.vperf` 和 `VoxelPerfViewer.exe` 即可异机分析。NVIDIA 硬件吞吐率可用 `capture-nvidia.ps1` 采集。发行时用 `-Configuration Publish` 在编译期移除分析钩子。详见[性能采集、队列依赖和硬件指标说明](docs/performance.md)。
+**离线性能分析**　Release 下按 Ctrl+Shift+P 录制或停止，拷贝生成的 `.vperf` 和 `VoxelPerfViewer.exe` 即可异机分析。采集机安装 Nsight Graphics 后，在 `VoxelPerfViewer.exe` 按 Ctrl+N 即可采集 Ecology 的 NVIDIA 硬件吞吐率。发行时用 `-Configuration Publish` 在编译期移除分析钩子。详见[性能采集、队列依赖和硬件指标说明](docs/performance.md)。
 
 ### 延迟着色、HDR 与 CSM
 

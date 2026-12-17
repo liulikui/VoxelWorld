@@ -14,7 +14,13 @@
 
 ## NVIDIA 硬件阶段
 
-要把硬件吞吐率写入同一个文件，在**采集机**安装支持该 GPU 的 NVIDIA Nsight Graphics，确保 GPU Trace 可访问性能计数器。在解压后的 Release 目录运行以下命令，输出路径须为新文件。
+在**采集机**安装支持该 GPU 的 NVIDIA Nsight Graphics，确保 GPU Trace 可访问性能计数器。解压完整 Release 包，保留同目录的 `VoxelWorldViewer.exe` 和资源文件。
+
+1. 打开 `VoxelPerfViewer.exe`，点击顶部 **NVIDIA capture** 或按 **Ctrl+N**。如果没有自动找到 Nsight Graphics，请在弹出的窗口选择其安装目录下的 `ngfx.exe`。
+2. 选择保存位置，默认文件名为 `Ecology5060.vperf`。已有同名文件时请换一个名字。查看器会启动新的 Ecology 窗口并跟随 Invoker 1，预热 180 帧后采集最多 12 帧硬件数据。顶部显示进度，点击 **Cancel capture** 可停止本次采集并关闭它启动的游戏。
+3. 采集完成后查看器自动合并数据并打开 **Hardware %** 页，定位到首个带硬件数据的帧。此流程无需 PowerShell。原始记录、Nsight 报告和 `ngfx.log` 保存在 `%TEMP%\vperf-*`，出错时查看器会显示诊断目录。
+
+如需自定义预热帧数或采集长度，仍可在 Release 目录运行脚本，输出路径须为新文件。
 
 ```powershell
 .\capture-nvidia.ps1 -OutFile .\ecology-gpu.vperf -StartFrame 180 -Frames 12
