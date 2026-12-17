@@ -1,0 +1,1227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>从 DF64 到体积云：VoxelWorld 行星渲染的精度、坐标与天空实现</title>
+<style>
+  :root{
+    --bg:#0f141b; --panel:#182029; --panel2:#1f2a35; --line:#2e3d4c;
+    --text:#e8eef4; --muted:#9fb2c2; --accent:#4fc3f7; --warm:#ffb74d;
+    --ok:#7ddc9a; --bad:#ff7b7b; --violet:#b78cff;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif;
+    line-height:1.72}
+  a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(79,195,247,.3)}
+  a:hover{border-bottom-color:var(--accent)}
+  header{padding:34px 32px 24px;border-bottom:1px solid var(--line);
+    background:radial-gradient(860px 280px at 15% -20%,rgba(79,195,247,.16),transparent 70%),
+               radial-gradient(600px 220px at 85% -10%,rgba(183,140,255,.10),transparent 70%)}
+  .kicker{font-size:12px;letter-spacing:.16em;color:var(--ok);text-transform:uppercase;margin-bottom:10px}
+  header h1{margin:0 0 12px;font-size:27px;letter-spacing:.3px;line-height:1.42}
+  header p.lede{margin:0;color:var(--muted);font-size:15px;max-width:1020px}
+  header p.lede b{color:var(--text);font-weight:700}
+  .tldr{margin-top:18px;padding:14px 18px;border:1px solid rgba(79,195,247,.28);border-radius:12px;
+    background:rgba(79,195,247,.055);max-width:1020px}
+  .tldr h3{margin:0 0 6px;font-size:12.5px;letter-spacing:.12em;color:var(--accent)}
+  .tldr ol{margin:0;padding-left:20px;font-size:14px;color:var(--muted)}
+  .tldr li{margin:4px 0}
+  .tldr b{color:var(--text)}
+  nav.toc{position:sticky;top:0;z-index:5;background:rgba(15,20,27,.94);backdrop-filter:blur(6px);
+    border-bottom:1px solid var(--line);padding:9px 32px;display:flex;gap:6px 16px;flex-wrap:wrap;font-size:12.5px}
+  nav.toc a{color:var(--muted);text-decoration:none;white-space:nowrap}
+  nav.toc a:hover,nav.toc a:focus-visible{color:var(--accent)}
+  main{max-width:1180px;margin:0 auto;padding:8px 32px 72px}
+  section{margin-top:50px;scroll-margin-top:58px}
+  h2{font-size:20px;margin:0 0 8px;line-height:1.4}
+  h2 .no{display:inline-block;min-width:26px;height:26px;line-height:26px;text-align:center;border-radius:8px;
+    background:rgba(79,195,247,.15);color:var(--accent);font-size:14px;margin-right:8px;font-variant-numeric:tabular-nums}
+  h3{font-size:15px;margin:26px 0 6px;color:var(--text)}
+  p{margin:10px 0;color:var(--muted);font-size:14.5px}
+  p b,li b,td b{color:var(--text);font-weight:700}
+  ul,ol{margin:10px 0 0;padding-left:20px;font-size:14.3px;color:var(--muted)}
+  li{margin:6px 0}
+  .box{background:#131a22;border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:16px}
+  .box .cap{font-size:12px;color:#6f8496;margin-top:9px;line-height:1.55}
+  .box .cap b{color:var(--muted)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:16px}
+  @media(max-width:880px){.grid2,.grid3{grid-template-columns:1fr}}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+  .card .k{font-size:11.5px;letter-spacing:.08em;color:var(--ok);display:block;margin-bottom:4px}
+  .card h3{margin:0 0 4px;font-size:15px}
+  .card p{margin:0;font-size:13px}
+  canvas.cv{width:100%;display:block;border-radius:10px;background:#0b1016}
+  .ctl{display:flex;align-items:center;gap:10px;margin-top:10px;font-size:12.5px;color:var(--muted);flex-wrap:wrap}
+  .ctl label{color:var(--text)}
+  input[type=range]{flex:1 1 140px;max-width:260px;accent-color:#4fc3f7;height:18px}
+  .val{font-variant-numeric:tabular-nums;color:var(--text);min-width:52px;font-size:12.5px}
+  .btn{background:#0b1016;border:1px solid var(--line);color:var(--text);border-radius:8px;
+    padding:5px 11px;font-size:12.5px;cursor:pointer;font-family:inherit}
+  .btn:hover{border-color:var(--accent);color:var(--accent)}
+  .btn.on{border-color:var(--accent);color:var(--accent);background:rgba(79,195,247,.1)}
+  .callout{background:var(--panel2);border-left:3px solid var(--accent);border-radius:10px;
+    padding:12px 16px;margin-top:16px;color:var(--muted);font-size:14px}
+  .callout.warn{border-left-color:var(--warm)}
+  .callout.ok{border-left-color:var(--ok)}
+  .callout.bad{border-left-color:var(--bad)}
+  .callout p{margin:6px 0}
+  .callout strong{color:var(--text)}
+  .formula{font-family:"Cambria Math","Latin Modern Math","Times New Roman",serif;
+    background:#0b1016;border:1px solid var(--line);border-radius:12px;
+    padding:14px 18px;margin:14px 0;overflow-x:auto;font-size:17px;color:#dfe9f2;text-align:center;white-space:nowrap}
+  .formula .tag{display:block;font-family:inherit;font-size:12.5px;color:#6f8496;margin-top:8px;white-space:normal}
+  .formula i{font-style:italic}
+  .formula sub,.formula sup{font-size:.68em}
+  code{background:#0b1016;color:var(--accent);border-radius:4px;padding:1px 5px;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:.9em}
+  pre{background:#0b1016;border:1px solid var(--line);border-radius:12px;padding:14px 16px;overflow-x:auto;
+    font-family:Consolas,"SFMono-Regular",Menlo,monospace;font-size:12.6px;line-height:1.62;color:#cfdbe8;margin:12px 0}
+  pre .c{color:#6f8496}
+  pre .k{color:var(--violet)}
+  pre .f{color:var(--accent)}
+  pre .n{color:var(--warm)}
+  pre .g{color:var(--ok)}
+  .tw{overflow-x:auto;margin-top:16px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{border-bottom:1px solid var(--line);padding:8px 11px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:700;font-size:12.5px;letter-spacing:.04em}
+  td:first-child{color:var(--text)}
+  td code{white-space:nowrap}
+  .tag{display:inline-block;font-size:11.5px;border-radius:999px;padding:1px 9px;border:1px solid var(--line);color:var(--muted);white-space:nowrap}
+  .tag.cy{color:var(--accent);border-color:rgba(79,195,247,.4)}
+  .tag.am{color:var(--warm);border-color:rgba(255,183,77,.4)}
+  .tag.gr{color:var(--ok);border-color:rgba(125,220,154,.4)}
+  .tag.vi{color:var(--violet);border-color:rgba(183,140,255,.4)}
+  .pipe{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap;margin-top:14px}
+  .pipe .st{flex:1 1 150px;background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:9px 11px;font-size:12.5px;color:var(--muted);position:relative}
+  .pipe .st b{display:block;color:var(--text);font-size:13px;margin-bottom:2px}
+  .pipe .st .tag{margin-bottom:5px}
+  .pipe .ar{display:flex;align-items:center;color:#4a6070;font-size:16px}
+  @media(max-width:880px){.pipe .ar{display:none}}
+  .legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;color:#6f8496;margin-top:8px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+  footer{margin-top:60px;padding-top:18px;border-top:1px solid var(--line);color:#6f8496;font-size:12.5px}
+</style>
+</head>
+<body>
+<header>
+  <div class="kicker">VOXELWORLD · 渲染实现解剖（源码对照）</div>
+  <h1>从 DF64 到体积云：行星级渲染的精度、坐标与天空</h1>
+  <p class="lede">一颗半径 <b>6,371 km</b> 的星球，地面按 1 m 甚至更细采样，镜头又会在 0 m 与近地轨道之间来回飞。
+  这一个前提同时逼出了三件事：<b>float32 的 0.5 m 台阶</b>要用 DF64 顶住；<b>所有几何变换</b>要先平移到摄像机眼前再做；
+  <b>天空与云</b>要走真实的大气与体积散射，而不是贴图。本文按 <code>src/</code> 当前实现逐层拆开，配可交互动图。</p>
+  <div class="tldr">
+    <h3>先看结论</h3>
+    <ol>
+      <li><b>DF64 ≠ double。</b>它是两个 float32 拼出的 (hi, lo) 对，约 48 位有效数字、指数范围仍是 float；只在 GPU 边界把 CPU 的 double 拆一次。</li>
+      <li><b>相对摄像机渲染</b>：顶点与大气求交先在 DF64 里减去摄像机，塌缩成 float3 的相对坐标，之后所有光照、阴影、TAA 回溯都用小数值算。</li>
+      <li><b>大气</b>是逐像素解析单次散射：DF64 求交 → 锚点 → 径向增量积分，16 点余弦采样 + 6 步太阳光深，没有 LUT。</li>
+      <li><b>体积云</b>是 RDR2 式实时方案：球壳区间 + 多尺度天气/形状/细节 + 三阶多次散射 + 半分辨率抖动步进 + 时域重投影。</li>
+    </ol>
+  </div>
+</header>
+<nav class="toc">
+  <a href="#s1">1 精度起点</a><a href="#s2">2 DF64 是什么</a><a href="#s3">3 DF64 算法</a>
+  <a href="#s4">4 CPU double → GPU</a><a href="#s5">5 相对摄像机渲染</a><a href="#s6">6 天空大气</a>
+  <a href="#s7">7 体积云</a><a href="#s8">8 总览与索引</a>
+</nav>
+
+<main>
+<!-- ===================== 1 ===================== -->
+<section id="s1">
+  <h2><span class="no">1</span>问题的起点：为什么 float32 不够用</h2>
+  <p>VoxelWorld 的行星半径是 <code>planetRadius = 6371000.0</code> 米（<code>terrain.hpp</code>）。世界坐标直接以米为单位、以行星中心为原点存成 <code>double</code>。到了 GPU 上，float32 只有 24 位有效数字：在 6.371×10⁶ 这个量级，相邻两个 float 的距离（ulp）是 <b>0.5 米</b>。顶点在 0.5 m 的格子上一格一格地跳，地形一动就抖；更糟的是两栋“几乎相等”的位置相减，结果会被抹成 0。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-float" style="aspect-ratio:900/360"></canvas>
+    <div class="ctl">
+      <label>镜头世界坐标（离行星中心）</label>
+      <input id="rg-alt" type="range" min="0" max="6371000" step="10" value="6371000">
+      <span class="val" id="rg-alt-v">6,371,000.0 m</span>
+      <span class="tag cy">青色 = 精确值（DF64）</span><span class="tag am">橙色 = float32 量化后的世界坐标</span>
+    </div>
+    <div class="cap">拖动滑块，把镜头所在的世界坐标从 0 滑到 6,371,000 m（行星半径），就能看到精度随数值尺度变化：1 m 量级时 float32 的 ulp 只有约 1×10⁻⁵ cm，和 DF64 完全重合；100 km 量级约 0.8 cm；到 6,371,000 m 量级变成 50 cm，地形顶点只能在 50 cm 的台阶上跳，单点量化误差最大 ±25 cm——这就是“抖动 / 游泳”的来源。右下角小图是 float32 ulp（单位 cm）随世界坐标量级的台阶曲线，橙点标出当前滑块位置；DF64 的 ulp 始终是 float32 的 2⁻²⁴（此量级约 3×10⁻⁶ cm），肉眼等同连续。</div>
+  </div>
+
+  <div class="tw">
+    <table>
+      <thead><tr><th>量级</th><th>float32 ulp</th><th>double ulp</th><th>在渲染里的含义</th></tr></thead>
+      <tbody>
+        <tr><td>1 m（人物、草叶）</td><td>≈ 0.12 μm</td><td>≈ 2×10⁻¹⁶ m</td><td>局部细节绰绰有余</td></tr>
+        <tr><td>1 km（山谷）</td><td>≈ 0.12 mm</td><td>≈ 2×10⁻¹³ m</td><td>相对坐标下够用</td></tr>
+        <tr><td>100 km（大气顶层）</td><td>≈ 7.8 mm</td><td>≈ 1.5×10⁻¹¹ m</td><td>相对坐标仍够用</td></tr>
+        <tr><td>6,371 km（行星半径）</td><td><b>0.5 m</b></td><td>≈ 9.3×10⁻¹⁰ m</td><td>世界坐标必须 double / DF64</td></tr>
+        <tr><td>6,371 km + 400 km 轨道</td><td>0.5 m</td><td>≈ 1×10⁻⁹ m</td><td>同上；且两数相减会灾难性抵消</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>灾难性抵消：不是“精度不够”，是“有效位被吃掉了”</h3>
+  <p>电离层高度、云层厚度、射线与地面球交点这些量，都是“两个 6.4×10⁶ 量级的大数之差”。float32 下两个大数各自先被舍入到 0.5 m 的格点，差值就只剩 ±0.25 m 的随机误差——求出来的云底高度、地形高度会出现整格跳变。DF64 的价值就在这一步：<b>用 48 位有效数字做“大数减小数”</b>，差出来的小数保留了约 3×10⁻⁸ m 的精度。</p>
+</section>
+
+<!-- ===================== 2 ===================== -->
+<section id="s2">
+  <h2><span class="no">2</span>DF64 是什么：一对 float，48 位有效数字</h2>
+  <p>GPU 上没有（或不宜依赖）原生的 64 位 float，于是用一个 <b>double-float</b> 对来表示一个更精确的数：<code>value ≈ hi + lo</code>。hi 是普通的 float32（拿到前 24 位有效数字），lo 是“hi 舍入时丢掉的那一点尾巴”，也是 float32。两者叠加，有效数字约 24 + 24 = <b>48 位</b>，大约是 double（53 位）的九成。实现来自 A. Thall, <i>Extended-Precision Floating-Point Numbers for GPU Computation</i>（2007），<code>src/shaders/df64.hlsli</code> 开头就写着这个出处。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-df64bits" style="aspect-ratio:900/300"></canvas>
+    <div class="cap"><b>上：</b>三种数字的位布局。float32 = 1 符号 + 8 指数 + 23 尾数；double = 1 + 11 + 52；DF64 = 一个 float 的指数域，配 24 + 24 位尾数（hi 与 lo 各有自己的符号与指数，但量级受 hi 约束）。<b>下：</b>表示一个坐标时的绝对误差随量级的变化（对数坐标）。</div>
+  </div>
+
+  <div class="grid3">
+    <div class="card"><span class="k">结构</span><h3><code>float2 (hi, lo)</code></h3><p>约定 |lo| ≤ ½·ulp(hi)，hi 承载“值”，lo 承载“修正”。三维就是 <code>DF3 { float3 hi, lo; }</code>。</p></div>
+    <div class="card"><span class="k">精度</span><h3>≈ 48 bit ≈ 14 位十进制</h3><p>相对误差 2⁻⁴⁸ ≈ 3.6×10⁻¹⁵；在 6,371 km 处绝对误差约 3×10⁻⁸ m。</p></div>
+    <div class="card"><span class="k">边界</span><h3>指数范围仍是 float</h3><p>±3.4×10³⁸、最小 1.2×10⁻³⁸。它是“扩展精度”，<b>不是</b> IEEE binary64，不能存 10³⁰⁰ 这种量。</p></div>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>一个常见误解：</strong>“DF64 能表示 double 的全部范围”。不能。它保留的是 float32 的指数（8 位），扩展的是尾数（24 → 48 位）。行星渲染恰好只需要尾数：数值量级永远在 1 ~ 10⁷ 米之间。</p>
+  </div>
+</section>
+
+<!-- ===================== 3 ===================== -->
+<section id="s3">
+  <h2><span class="no">3</span>DF64 的算法：四个“误差无损变换”</h2>
+  <p>两个 float 相加，硬件只给你一个舍入后的结果 <code>s = fl(a+b)</code>；真正的问题是：<b>能不能把被舍掉的那点误差 e 也算出来？</b>Thall 的方法是把每一处浮点运算都拆成“主结果 + 误差项”的严格变换（Error-Free Transformation），并且要求编译器<b>不许改写运算顺序</b>——所以每个表达式前都加了 HLSL 的 <code>precise</code> 关键字，阻止合并成 FMA、阻止交换律重排。</p>
+
+  <h3>① twoSum：六次浮点运算，精确拿回和与舍入误差</h3>
+  <div class="formula">
+    s = a ⊕ b，&nbsp; v = s ⊖ a，&nbsp; e = (a ⊖ (s ⊖ v)) ⊕ (b ⊖ v)
+    <span class="tag">Knuth 的 twoSum。对任意 a、b 精确满足：s + e = a + b（实数意义下）</span>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-twosum" style="aspect-ratio:900/315"></canvas>
+    <div class="ctl">
+      <label>b 的大小</label>
+      <input id="rg-b" type="range" min="-30" max="-2" step="1" value="-21">
+      <span class="val" id="rg-b-v">2⁻²¹</span>
+      <span class="tag cy">演示 a = 1.0</span>
+    </div>
+    <div class="cap">当 b 比 a 小很多时，<code>fl(a+b)</code> 会把 b 的低位全丢掉（<code>s</code> 看起来等于 a）。twoSum 通过 v、e 几步“把丢掉的尾巴捡回来”：<b>s + e 恢复到 48 位级别</b>。这就是 df64 里 <code>twoSum</code> 的作用。</div>
+  </div>
+
+  <h3>② 其它三个变换</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>函数</th><th>作用</th><th>关键技巧</th><th>对应代码</th></tr></thead>
+      <tbody>
+        <tr><td><code>quickTwoSum(a,b)</code></td><td>已知 |a| ≥ |b| 时的快速 twoSum</td><td>只要 3 次加法，省掉一半运算；dfAdd 的最后两步用它收尾</td><td><code>df64.hlsli:10</code></td></tr>
+        <tr><td><code>dfSplit(a)</code></td><td>把 float 的 24 位尾数劈成高 12 位 + 低 12 位</td><td>乘 <code>4097</code>（= 2¹²+1）做 Veltkamp 拆分，两次减法得到 hi / lo</td><td><code>df64.hlsli:15</code></td></tr>
+        <tr><td><code>twoProduct(a,b)</code></td><td>精确的乘积 p 与误差 e</td><td>先算 <code>p = a*b</code>，再用 dfSplit 把 a、b 各拆成 12 位片段，用 4 项交叉积把误差 e 复原</td><td><code>df64.hlsli:21</code></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>在这四个变换之上，<code>dfAdd / dfSub / dfMul / dfDiv / dfSqrt</code> 都是“主运算 + 一次修正”的结构：例如 <code>dfDiv(b,a)</code> 先取 <code>q = b.x/a.x</code>，再算余项 <code>r = b − a·q</code>，最后把 <code>r/a.x</code> 加回 q 的低位；<code>dfSqrt</code> 同理用 <code>(a − y²)/(2y)</code> 修正。三维向量有 <code>DF3</code>、<code>df3Add/df3Sub/df3Scale</code>、<code>dfDot</code>（三个 <code>dfMul</code> 再 <code>dfAdd</code>）。</p>
+
+  <pre><span class="c">// 逐行对照 src/shaders/df64.hlsli</span>
+<span class="k">float2</span> <span class="f">twoSum</span>(<span class="k">float</span> a, <span class="k">float</span> b) {
+    <span class="k">precise float</span> s = a + b;            <span class="c">// 主和</span>
+    <span class="k">precise float</span> v = s - a;            <span class="c">// 从 s 里“退回去”</span>
+    <span class="k">precise float</span> e = (a - (s - v)) + (b - v);  <span class="c">// 两次舍入漏掉的都补上</span>
+    <span class="k">return</span> float2(s, e);
+}
+<span class="k">float2</span> <span class="f">dfSplit</span>(<span class="k">float</span> a) {
+    <span class="k">precise float</span> t = 4097.0 * a;       <span class="c">// 2^12 + 1</span>
+    <span class="k">precise float</span> hi = t - (t - a);     <span class="c">// 只剩高 12 位</span>
+    <span class="k">precise float</span> lo = a - hi;
+    <span class="k">return</span> float2(hi, lo);
+}</pre>
+
+  <h3>③ 为什么要专门写 <code>dfRaySphere</code>：近地求交点不能直接套公式</h3>
+  <p>视线与球求交的二次方程 <code>t² + 2bt + c = 0</code>，标准解是 <code>(−b ± √(b²−c))</code>。在天上（射线几乎从球外擦过）时，<b>−b 与 √(b²−c) 几乎是同一个大数</b>，相减直接把有效位吃光。所以 <code>dfRaySphere</code> 用了数值稳定的 q 形式：</p>
+  <div class="formula">
+    q = −b − sign(b)·√(b²−c)，&nbsp;&nbsp; t₁ = q / a，&nbsp;&nbsp; t₂ = c / q
+    <span class="tag">a = |d|²，b = dot(o, d)，c = |o|² − R²，全部以 DF64 计算；两个根里没有“大数减小数”</span>
+  </div>
+  <p>并且 <code>dfRaySphere</code> 允许方向向量不严格归一化（a 也走 DF64 的点积），一次调用同时拿到进入/离开两个交点。它被三处共用：大气壳求交（<code>atmosphere.hlsl:154</code>）、云层外/内球求交（<code>cloud_density.hlsli:18</code>）、地表遮挡距离（<code>deferred.hlsl:133</code>）。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-rayerr" style="aspect-ratio:900/260"></canvas>
+    <div class="cap">同一高度用三种算术求“点到行星中心的距离减半径”。float32 直接算：误差在 ±0.25 m 之间来回跳（红色）；DF64 算：误差约 10⁻⁷ m，图中看不见（绿色贴地）。横轴为高度（对数），纵轴为误差绝对值（对数）。</div>
+  </div>
+</section>
+
+<!-- ===================== 4 ===================== -->
+<section id="s4">
+  <h2><span class="no">4</span>CPU 的 double 怎么传到 GPU：只在边界拆一次</h2>
+  <p>规则只有一句：<b>应用侧（C++）的几何、相机、行星中心全部保持 <code>double</code>；跨过 API 边界进入 DX12 的那一刻，拆成两个 float。</b> <code>render_coordinates.hpp</code> 的注释写得很直接：<i>“Split only at the GPU boundary. All application geometry remains double.”</i></p>
+
+  <pre><span class="c">// src/render_coordinates.hpp —— CPU 侧唯一的拆分函数</span>
+<span class="k">struct</span> FloatPair { <span class="k">float</span> hi, lo; };
+<span class="k">inline</span> FloatPair <span class="f">splitDouble</span>(<span class="k">double</span> value) {
+    <span class="k">const float</span> hi = <span class="k">static_cast&lt;float&gt;</span>(value);          <span class="c">// 舍入到最近的 float</span>
+    <span class="k">return</span> {hi, <span class="k">static_cast&lt;float&gt;</span>(value - <span class="k">static_cast&lt;double&gt;</span>(hi))}; <span class="c">// 差值本身仍是 double，再转 float 得到 lo</span>
+}
+<span class="c">// 顶点布局：位置不是 float3，而是 6 个 float</span>
+<span class="k">struct</span> GpuVertex { <span class="k">float</span> hi[3], lo[3], normal[3]; <span class="k">uint32_t</span> color; };</pre>
+
+  <p>这样拆分是<b>无损</b>的：hi 拿走 float32 能表示的 24 位，lo 拿走剩下误差的前 24 位，两者相加与原始 double 的相对误差在 2⁻⁴⁸ 以内。对 6,371,000.3 这种数，hi = 6371000.0，lo ≈ 0.31。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-boundary" style="aspect-ratio:900/330"></canvas>
+    <div class="cap">一次顶点位置从 C++ 到像素的全过程：double → splitDouble → 两个 float 通道 → 着色器里重新拼成 <code>DF3</code> → 与同样拆好的 <code>cameraEye</code> 在 DF64 里相减 → 只剩一个很小的 float3 “相对坐标”进入后续所有计算。</div>
+  </div>
+
+  <h3>进了 GPU 之后，这些 double 住在哪</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>数据</th><th>CPU 侧（double）</th><th>GPU 侧载体</th><th>着色器里的名字</th></tr></thead>
+      <tbody>
+        <tr><td>顶点位置</td><td><code>Vertex::position</code>（Vec = 3×double）</td><td>顶点缓冲：<code>POSITION0 = hi</code>，<code>POSITION1 = lo</code>（各 float3）</td><td><code>surfaceVS(hi, lo, …)</code> 里拼成 <code>df3(hi, lo)</code></td></tr>
+        <tr><td>摄像机位置</td><td><code>camera.eye</code></td><td>cbuffer Camera（b0）：<code>float4 cameraEyeHi, cameraEyeLo</code></td><td><code>df3(cameraEyeHi.xyz, cameraEyeLo.xyz)</code></td></tr>
+        <tr><td>行星局部相机</td><td><code>planetEye = camera.eye − camera.planetCenter</code>（double 相减）</td><td><code>float4 planetEyeHi, planetEyeLo</code>，注释：“split on CPU in double”</td><td><code>planetEye()</code></td></tr>
+        <tr><td>帧间相机位移</td><td><code>eyeDelta = planetEye − previousPlanetEye</code></td><td><code>float4 eyeDeltaHi, eyeDeltaLo</code></td><td>TAA / 云时域回溯</td></tr>
+        <tr><td>实例 / 蒙皮原点</td><td>对象原点保持 double</td><td><code>GpuSkinnedInstance.originHi / originLo</code>（StructuredBuffer）</td><td><code>df3Sub(origin, cameraEye)</code></td></tr>
+        <tr><td>法线、颜色、方向</td><td>—</td><td>普通 float3 / unorm，<b>不拆</b></td><td>相对坐标下 float 足够</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout warn">
+    <p><strong>为什么不用 HLSL 的 <code>double</code>：</strong>Shader Model 6 虽允许 double，但它在多数 GPU 上按 1/32~1/64 速率执行、双精度 SM 不支持时还会直接编译失败；且顶点输入本身就是 32 位 float，cbuffer 里的 double 对齐/支持也随驱动而异。hi/lo 对只用最普通的 float 指令，行为在任何 DX12 显卡上都一致，而且“精度给到哪里”完全由代码控制（想省就只对位置做 DF64）。</p>
+  </div>
+
+  <div class="callout ok">
+    <p><strong>顺带回答“double 怎么到 GPU”：</strong>不是把 8 字节原样拷过去，而是 CPU 端做一次 <code>splitDouble</code>：高 24 位进 hi 通道，低 24 位进 lo 通道；在着色器里用 <code>dfAdd/dfSub</code> 的严格变换把它们当作一个 48 位有效数字的数来运算。cbuffer 里的每对 Hi/Lo 同理（见 <code>dx12_renderer.cpp:1872-1888</code> 的常量数组）。</p>
+  </div>
+</section>
+
+<!-- ===================== 5 ===================== -->
+<section id="s5">
+  <h2><span class="no">5</span>相对摄像机渲染：所有着色都发生在镜头眼前</h2>
+  <p>有了 DF64 只是第一步。如果顶点着色器把 6,371,010.3 这种数直接转成 float 再去做矩阵乘法，精度还是会在中间掉光。VoxelWorld 走的是 UE 的 “translated world（平移世界）” 套路，注释就写在 <code>atmosphere.hlsl:209</code>：<b>“subtract split world positions, THEN use float.”</b></p>
+
+  <pre><span class="c">// src/shaders/atmosphere.hlsl:208 —— 顶点着色器入口</span>
+Surface <span class="f">surfaceVS</span>(float3 hi : POSITION0, float3 lo : POSITION1, float3 normal : NORMAL, float4 material : COLOR, uint id : SV_VertexID) {
+    <span class="c">// 1) DF64 里减去摄像机：两个 6.4e6 的大数相减，差值精确保留</span>
+    DF3 translated = <span class="f">df3Sub</span>(<span class="f">df3</span>(hi, lo), <span class="f">df3</span>(cameraEyeHi.xyz, cameraEyeLo.xyz));
+    <span class="c">// 2) 塌缩成 float3：此时数值只剩“离镜头有多远”，通常 0 ~ 100 km</span>
+    float3 relative = translated.hi + translated.lo;
+    <span class="c">// 3) 之后全是普通 float：投影、裁剪、抖动、深度</span>
+    float depth = <span class="f">dot</span>(relative, cameraForward.xyz);
+    result.clip = float4(<span class="f">dot</span>(relative, cameraRight.xyz) * projection.x,
+                         <span class="f">dot</span>(relative, cameraUp.xyz)    * projection.y,
+                         projection.z, depth);              <span class="c">// reverse-Z：z 存近平面，w 存视深</span>
+    result.clip.xy += temporalJitter.xy * depth;
+    <span class="c">// 4) TAA 需要上一帧的相对位置：translated + eyeDelta（再用 DF64 加一次）</span>
+    DF3 old = <span class="f">df3Add</span>(translated, <span class="f">df3</span>(eyeDeltaHi.xyz, eyeDeltaLo.xyz));
+    result.previous = <span class="f">previousClip</span>(old.hi + old.lo);
+    result.relative = relative;                             <span class="c">// 交给像素着色器，全程用它</span>
+    result.farClip  = projection.w - depth;                  <span class="c">// 超过远平面的部分直接裁剪</span>
+}</pre>
+
+  <div class="box">
+    <canvas class="cv" id="cv-relative" style="aspect-ratio:900/320"></canvas>
+    <div class="ctl">
+      <label>摄像机沿地表移动</label>
+      <input id="rg-cam" type="range" min="0" max="3" step="0.02" value="0.6">
+      <span class="val" id="rg-cam-v">+0.60 m</span>
+      <span class="tag am">上：float32 存世界坐标</span><span class="tag cy">下：DF64 减去摄像机后再转 float</span>
+    </div>
+    <div class="cap">同一组地形顶点（世界坐标 6,371,0xx.xx m）。上排：每个顶点先被舍入到 0.5 m 的 float32 格点，镜头一动，顶点就以 0.5 m 为步长“跳格”，屏幕上表现为抖动。下排：先在 DF64 里减去摄像机位置，差值落在 0~60 m，float32 的 ulp 变成约 4 μm，顶点连续平滑。</div>
+  </div>
+
+  <h3>这套坐标约定贯穿了哪些地方</h3>
+  <div class="grid2">
+    <div class="card"><span class="k">大气</span><h3>以行星中心为原点，但用 planetEye 表达</h3><p>CPU 上 <code>planetEye = eye − planetCenter</code>（double）再拆分。着色器里的球心永远在原点，摄像机位置是 <code>planetEye</code>，所以射线求交只碰“行星尺度”的坐标，用 DF64 撑住。</p></div>
+    <div class="card"><span class="k">阴影</span><h3>阴影矩阵作用在 relative 上</h3><p><code>shadowVS</code> 同样先 <code>df3Sub(hi/lo, cameraEye)</code>，再做 cascade 的 <code>dot(shadowRows, relative)</code>。矩阵元素是局部尺度的小数，float 即可。</p></div>
+    <div class="card"><span class="k">蒙皮对象</span><h3>实例原点减摄像机，局部偏移用 float</h3><p><code>skinnedSurfaceVS</code>：<code>originRel = df3Sub(inst.originHi/Lo, cameraEyeHi/Lo)</code>，加上 float 的骨骼局部偏移。上一帧位置用 <code>prevOrigin − cameraEye + eyeDelta</code> 复原。</p></div>
+    <div class="card"><span class="k">TAA / 云时域</span><h3>eyeDelta 是唯一把两帧连起来的东西</h3><p>当前帧的 <code>relative</code> 加上 <code>eyeDelta</code> 就是“同一物理点在上帧的相对位置”，reprojection 不需要任何绝对世界坐标。</p></div>
+  </div>
+
+  <h3>风与云：连“小位移”也不能先加到大坐标上</h3>
+  <p>云会随风转（绕一个固定轴做小角度旋转）。如果直接把旋转矩阵乘到 6,371,000 这个坐标上，float 又会掉精度。<code>cloudRotationOffset()</code> 用 Rodrigues 公式的<b>差分形式</b>算“位移量”：</p>
+  <div class="formula">
+    Δp = (k × p)·θ<sub>x</sub> + (k(k·p) − p)·θ<sub>y</sub>，&nbsp;&nbsp; p<sub>new</sub> = p + Δp
+    <span class="tag">k = (0, 0.6, 0.8) 为旋转轴；先算小位移 Δp，再把它加到相机相对采样点上，误差不被大坐标放大</span>
+  </div>
+  <p>同理，步进云层时并不重建绝对采样点，而是：<code>anchor = planetEye + ray·start</code>（DF64）→ 之后每个样本只沿射线加一个 float 的增量 <code>t</code>，位置写成 <code>anchor.hi + (anchor.lo + ray·t)</code>。</p>
+</section>
+
+<!-- ===================== 6 ===================== -->
+<section id="s6">
+  <h2><span class="no">6</span>天空大气：不用 LUT，逐像素解一次单次散射</h2>
+  <p>大气模型在 <code>src/shaders/atmosphere.hlsl</code>，参数来自 cbuffer：<code>atmosphere = (地面半径 R, 大气顶半径 R<sub>top</sub>, Rayleigh 标高 H<sub>R</sub>, Mie 标高 H<sub>M</sub>)</code>。默认 <code>R = 6,371,000 m</code>、厚度 <code>100 km</code>、<code>H<sub>R</sub> = 8 km</code>、<code>H<sub>M</sub> = 1.2 km</code>（<code>render_settings.hpp</code>）。整个项目<b>没有预计算透射率/散射 LUT</b>：每个像素在自己的视线上用 16 个采样点解析积分，太阳光深再走 6 步。</p>
+
+  <h3>6.1 物理量：两个系数、两个标高、两个相函数</h3>
+  <div class="grid2">
+    <div class="card"><span class="k">Rayleigh（空气分子）</span><h3>β<sub>R</sub> = 1e-6 × (5.802, 13.558, 33.100)</h3><p>蓝光散射是红光的 5.7 倍 → 天空为什么是蓝的、日落为什么发红。标高 8 km，密度 <code>exp(−h/H<sub>R</sub>)</code>。相函数 <code>3/16π·(1+μ²)</code>，前后对称。</p></div>
+    <div class="card"><span class="k">Mie（气溶胶）</span><h3>β<sub>M</sub> = 1e-6 × 3.996</h3><p>灰白、前向散射强。相函数用 Cornette–Shanks（<code>g = 0.76</code>），逆光时太阳周围那一圈亮晕来自它。消光里除以 0.9：假定 10% 被吸收。</p></div>
+  </div>
+  <p>其它星球只在光谱上换系数（<code>terrainParams.x</code> 为 1 时火星偏橙：Rayleigh (2.6, 1.8, 1.15)，为 2 时另一套）。密度函数写成 <code>exp(−h/H)</code> 时，高度 h 并不直接由 <code>|p| − R</code> 得到——那正是会抵消的算法——而是传一个 <b>径向增量</b> <code>Δ = |p|² − R²</code>，再算 <code>h = Δ / (r + R)</code>（等价于 <code>r − R</code> 但分子分母同乘 <code>r + R</code>，避开了两个大数相减）。</p>
+
+  <h3>6.2 一条视线上的完整计算</h3>
+  <ol>
+    <li><b>DF64 求交</b>：<code>dfRaySphere(planetEye(), ray, R<sub>top</sub>)</code> 拿到进/出大气顶的两个参数 t，截到 <code>[0, limit]</code>（limit 是地表距离或远平面）。</li>
+    <li><b>锚点</b>：起始点若在壳内，<code>anchor = planetEye + ray·start</code>（DF64）；否则锚点就是 <code>planetEye</code>，高度直接用 <code>dfAltitude</code> 算。之后的样本位置都写成 <code>anchor + ray·t</code>，<b>不再重建绝对坐标</b>。</li>
+    <li><b>把球面几何压成一维</b>：沿射线走 t 后的径向增量是 <code>Δ(t) = Δ₀ + t·(2·dot(anchor,ray) + t·|ray|²)</code>，带入 <code>density(Δ)</code> 即可，全程只有小数值。</li>
+    <li><b>16 点余弦采样</b>：采样边界是 <code>½(1 − cos(π i/16))</code>，中间最稀、两端最密——近地面密度高、变化快，从视线两端同时加密。每步用中点光深做衰减，累加 Rayleigh 与 Mie 的光学厚度，最后 <code>T = exp(−extinction(optical))</code>。</li>
+    <li><b>太阳方向 6 步光深</b>：从每个样本向太阳走 6 步，先解析判断是否被地面挡住（<code>sunlightDepth</code>），被挡就返回 <code>1e20</code>。</li>
+    <li><b>求和并乘 20</b>：<code>scatter = 20·(ΣR·β<sub>R</sub>·phase<sub>R</sub> + ΣM·β<sub>M</sub>·phase<sub>M</sub>)</code>。20 是艺术曝光系数，让天空亮度与太阳直射（<code>sunIrradiance = 5.65</code>）匹配。</li>
+  </ol>
+
+  <div class="box">
+    <canvas class="cv" id="cv-sky" style="aspect-ratio:900/330"></canvas>
+    <div class="ctl">
+      <label>太阳高度角</label>
+      <input id="rg-sun" type="range" min="-6" max="60" step="0.5" value="18">
+      <span class="val" id="rg-sun-v">18.0°</span>
+      <button class="btn on" id="bt-sun-auto">自动扫过</button>
+      <span class="tag cy">此图在浏览器里跑同一套 scatter() 公式（JS 版，150×75 采样）</span>
+    </div>
+    <div class="cap">按 <code>atmosphere.hlsl</code> 的 <code>scatter()</code> 逐像素移植：Rayleigh + Cornette–Shanks Mie、16 点余弦采样、6 步太阳光深。拖动太阳高度角观察：高太阳时天顶蓝、地平线发白；太阳贴地时整条视线被长光程染红，背光侧过渡到深蓝紫。真实引擎里同一公式在每个像素上每帧实时跑。</div>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-atmogeo" style="aspect-ratio:900/280"></canvas>
+    <div class="cap">一条视线上 16 个采样点在球壳里的位置（为看清，把 100 km 厚度按 0.5 px/km 画）。小点 = 采样点，越靠近地面与大气顶越密；白色光标 = 当前步进到第 i 个采样；右侧框 = 累计透射率 T = exp(−τ) 随样本数下降。太阳在右上方（仰角 28°），被行星挡住的样本会被 <code>sunlightDepth</code> 判为地面遮挡（光深 = 1e20）。</div>
+  </div>
+
+  <h3>6.3 天空、地表、空气透视如何合在一起</h3>
+  <pre><span class="c">// deferred.hlsl:131 —— 没有几何时画天空</span>
+float3 <span class="f">skyRadiance</span>(float3 ray) {
+    float2 ground;
+    bool hit = <span class="f">dfRaySphere</span>(<span class="f">planetEye</span>(), ray, float2(atmosphere.x + terrainParams.z, 0), ground) && ground.x > 0;
+    float3 T;
+    float3 inscatter = <span class="f">scatter</span>(<span class="f">planetEye</span>(), ray, hit ? ground.x : projection.w, T);
+    float3 background = hit ? 0 : float3(0.0008, 0.0012, 0.002);                 <span class="c">// 夜空底色</span>
+    if (!hit) background += 20 * <span class="f">smoothstep</span>(cos(0.0048), cos(0.0044), <span class="f">dot</span>(ray, sunlight.xyz)); <span class="c">// 太阳圆盘</span>
+    return background * T + inscatter;
+}
+<span class="c">// deferred.hlsl:219 —— 有几何时：地表辐射 × 透射率 + 空气内散射（= 空气透视）</span>
+float3 inscatter = <span class="f">scatter</span>(<span class="f">planetEye</span>(), viewDirection, airDistance, transmittance);
+inscatter = <span class="f">crepuscularInscatter</span>(inscatter, viewDirection, airDistance, pixel);   <span class="c">// 云影里的体积光束</span>
+radiance * transmittance + inscatter</pre>
+
+  <div class="grid2">
+    <div class="card"><span class="k">天空环境光 skyIrradiance</span><h3>低频近似，不查表</h3><p><code>sky_lighting.hlsli:33</code>：用相机相对坐标重建成行星局部坐标 → 由海拔与太阳高度算大气柱 <code>exp(−h/H)·H</code> → 分子/气溶胶两层吸收 → 半球因子混合天顶与地平线颜色 → 再按粗糙度与 Fresnel 加一层天空反射。开关是 <code>debugLighting.y</code>（<code>skyLightEnabled</code>）。</p></div>
+    <div class="card"><span class="k">地形弦下垂修正</span><h3>远处用参考球而不是网格深度</h3><p>行星网格是弦，会略低于参考球。像素着色器在远处取参考球与视线的交点作为 <code>airDistance</code>（<code>deferred.hlsl:170-176</code>），近处再淡回真实网格深度。</p></div>
+  </div>
+
+  <div class="callout">
+    <p><strong>代价与取舍：</strong>每像素 16 次（密度 + 6 步太阳光深）× 每步 3 通道 exp，在 1080p 下是不小的 ALU 开销；换来的是任意太阳角度、任意星球参数、任意大气厚度都无需重烘 LUT，也不会出现 LUT 的带状/分辨率问题。远处被云遮住的部分仍会先算一次 skyRadiance，云合成时再用云的透过率压掉。</p>
+  </div>
+</section>
+
+<!-- ===================== 7 ===================== -->
+<section id="s7">
+  <h2><span class="no">7</span>体积云：一个 RDR2 式实时云层的完整链路</h2>
+  <p>代码分三块：<code>cloud_density.hlsli</code>（密度场 + 光照模型）、<code>clouds.hlsl</code>（视线求交、步进、合成）、<code>clouds_composite.hlsl</code>（上采样、地面云影、曙暮光）。最新提交（<code>3bd6789</code>“Overhaul RDR2 volumetric clouds across altitudes…”）把它从“轨道上的一层薄膜”改造成了低空积云 ↔ 轨道云海无缝过渡的版本。参数：云底 <code>6 km</code>、厚度 <code>8 km</code>、覆盖率 <code>0.5</code>、密度 <code>1</code>（消光系数 = <code>0.00035 m⁻¹</code>）、天气尺度 <code>1400 km</code>、云形尺度 <code>45 km</code>、步数 <code>64</code>。</p>
+
+  <h3>7.1 几何：两个同心球之间的空心壳</h3>
+  <pre><span class="c">// cloud_density.hlsli:16 —— 外壳球区间减去内壳球区间，保留两段</span>
+float4 <span class="f">cloudIntervals</span>(DF3 eye, float3 ray, float limit) {
+    float2 outer, inner;
+    if (!<span class="f">dfRaySphere</span>(eye, ray, float2(cloudLayer.y, 0), outer)) return 0;   <span class="c">// 云顶球</span>
+    float a = max(0, outer.x), b = min(limit, outer.y);
+    if (b <= a) return 0;
+    if (!<span class="f">dfRaySphere</span>(eye, ray, float2(cloudLayer.x, 0), inner) || inner.y <= a || inner.x >= b)
+        return float4(a, b, 0, 0);                                            <span class="c">// 只穿过一层</span>
+    float2 first = float2(a, min(b, inner.x)), second = float2(max(a, inner.y), b);  <span class="c">// 进内球前 / 出内球后</span>
+    return float4(first, second.y > second.x ? second : float2(0, 0));
+}</pre>
+  <ul>
+    <li><b>为什么保留两段：</b>视线可能从天顶方向穿过云层 → 先穿过云顶以上（不含云）… 更常见的是斜穿：先进入云壳【第一段】，穿出内球（进入壳内的空腔，或者相机本身就在云层高度附近）后再穿出云壳【第二段】。相机在云层内部时同样成立。</li>
+    <li><b>limit 由谁定：</b>取 <code>min(不透明几何深度, 参考球与地面的交点)</code>（<code>clouds.hlsl:21-27</code>）。云 pass 不写场景深度，遮挡关系完全交给之后的光照合成。</li>
+    <li><b>风暴单体：</b><code>stormRaySpan / traceStorm</code> 额外叠加最多 3 个局地雷暴柱（先画云层再按前/后合并），复用同一套密度与光照，只是密度更高、消光更强。</li>
+  </ul>
+
+  <h3>7.2 密度场：天气 → 高度剖面 → 形状 → 细节，四级递进</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>层级</th><th>代码</th><th>做法</th><th>目的</th></tr></thead>
+      <tbody>
+        <tr><td>① 天气（1400 km）</td><td><code>cloudWeather</code></td><td>把云层采样点的方向 <code>normalize(position)</code> 乘 <code>R/(4·weatherKm)</code> 映到一张周期性 3D 噪声上，取三个尺度混合：<code>0.55a.r + 0.23b.r + 0.15c.a + 0.07·front</code>；<code>coverage = smoothstep(threshold±0.11, weather)</code>，<code>threshold = 1.035 − coverage</code>。另有 <code>seaWeatherCube</code> 提供大洋上的大尺度云海、<code>orographicCloud</code> 提供山地地形云。</td><td>决定“哪里有云、有多厚”，与分辨率无关；三个尺度分别按像素 footprint 选 mip（<code>cloudLod</code>），远处自动变平滑。</td></tr>
+        <tr><td>② 高度剖面</td><td><code>cloudSample</code> 开头</td><td><code>h = (height − 云底)/厚度</code>；顶部不是常数，而由中尺度对流场 <code>tower</code> 与天气值混合：<code>top = lerp(0.28, 1, saturate(lerp(weather.y, tower, 0.70)))</code>；<code>profile = smoothstep(0, 0.085, h) · (1 − smoothstep(top·0.72, top, h))</code>。</td><td>平底、圆顶，且不同云柱高度不同——否则整片云顶齐平像一块板。</td></tr>
+        <tr><td>③ 形状（45 km）</td><td><code>cloudSample</code> 中段</td><td>把采样点沿径向拉伸 <code>verticalStretch</code> 倍后再采 3D 噪声（薄层里让噪声各向同性）；<code>amount = saturate((shape − 0.60 + weather.x·0.22)·5)</code> 做阈值侵蚀。</td><td>把平滑的“天气球”雕成团块，清空处保持清空。</td></tr>
+        <tr><td>④ 细节（Worley）</td><td><code>cloudDetailBand</code></td><td>三个周期 <code>form·0.5 / 0.13 / 0.055</code> 的 Worley 带（约 1.4 km / 370 m / 155 m），<b>减去全局均值</b>变成零均值；只乘 <code>amount·(1−amount)</code> 作用在边界；每档按 footprint 超过特征尺度后淡出（Nyquist）。</td><td>只在云边缘“啃”出花椰菜状起伏，不会在晴空里凭空造云，也不会在远处闪烁。</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>近处（<code>localCloudWeight &lt; 220 km → 0 km</code> 的权重内）还会叠一层<b>多尺度 billow 细化</b>：meso（<code>form·2.4</code>）、对流瓣（<code>form</code> 与 <code>form·0.52</code>，用对流噪声 <code>bend</code> 做域扭曲）、细 billow（<code>form·0.22</code> + rim <code>form·0.11</code>）。每级浮雕高度按“高度/宽度”物理上限封顶（如 <code>convRelief = min(0.52, 2600/厚度)</code>），并共同抬升 <code>refinedTop</code>；最后用 <code>crownPuff</code> 把云冠切削成清晰边缘、<code>bodyDensity</code> 把内部压得更实。所有细化都<b>锚定在远场宏轮廓上</b>，所以镜头推近时云不会变形或“长出来”。</p>
+
+  <div class="box">
+    <canvas class="cv" id="cv-cloudprofile" style="aspect-ratio:900/300"></canvas>
+    <div class="cap">左：<code>cloudSample</code> 的二维剖面示意（横轴为水平方向，纵轴为高度 h∈[0,1]；由「天气阈值 → 高度剖面 → 零均值细节侵蚀」拼出）。右：当前对流强度下的 <code>profile(h)</code>：云底 <code>smoothstep(0, 0.085, h)</code> 很锐，云顶由 <code>top</code> 控制并被细节“啃”得参差不齐。动画让 <code>top</code> 在 0.45 ~ 0.95 间变化，对应不同高度的云塔。</div>
+  </div>
+
+  <h3>7.3 光照：一次自阴影 + 三阶多次散射 + 双瓣相函数</h3>
+  <p>云的厚重感几乎全在光照模型里（<code>cloudSun</code> / <code>traceCloudDeck</code>），核心是“太阳光穿过多少云、剩下多少、往哪个方向散”：</p>
+  <ul>
+    <li><b>太阳光深</b>：<code>cloudSolarIntervals</code> 先用解析式判断太阳光线在云壳里穿过的区间（含穿过内球空腔时的两段）；再步进 3~6 步，近段（约 1.2 km）加密、远段按 u² 展开；每步累加 <code>cloudSample·Δs·σ</code>，光学厚度 ≥ 10 提前退出。若采样点被行星本体挡住（<code>radial² &gt; groundDelta</code> 且背光）直接返回 0。</li>
+    <li><b>三阶多次散射</b>：<code>cloudSun</code> 返回 <code>float3(exp(−1.32τ), exp(−0.44τ), exp(−0.14τ))</code>——三个“衰减越来越慢”的 octave 近似多次散射；再按 <code>0.72 / 0.44 / 0.22</code> 加权（局部模式里是 <code>0.78·phase0 + 0.46·phase1 + 0.20·phase2</code>）。这一条把“厚云中心死黑”变成有体积的亮核。</li>
+    <li><b>太阳染色</b>：<code>sunTint = pow(exp(−extinction(sunlightDepth(海拔, 太阳投影…))), 0.45)</code>——复用大气模块，太阳在云高度处已经被空气染成暖色；天空环境光 <code>skyAmbient = 1 − exp(−extinction(density(海拔)·标高))</code>，同样来自大气。</li>
+    <li><b>相函数</b>：轨道视角 <code>0.80·HG(g=0.65) + 0.20·HG(g=−0.22)</code>，低空局部 <code>0.78·HG(0.80)+0.22·HG(−0.26)</code> 主瓣更尖（逆光银边）；后两阶用更宽的瓣（g=0.42 / 0.12）。</li>
+    <li><b>powder（粉末效应）</b>：<code>powder = lerp(1 − 0.72·exp(−ρσΔs·2.6), 1, smoothstep(0.15, 0.85, μ))</code>——逆光时云边缘更暗、轮廓更立体；<b>ambient occlusion</b> <code>exp(−ρ·1.25)</code> 让云顶比云底亮。</li>
+    <li><b>轨道 ↔ 低空平滑过渡</b>：<code>localWeight</code> 在 220 km → 35 km 从 0 升到 1，<code>lerp(lightOrbital, lightLocal, localWeight)</code>；乘 <code>day = smoothstep(−0.12, 0.08, 太阳仰角)</code>。</li>
+  </ul>
+
+  <div class="box">
+    <canvas class="cv" id="cv-multiscatter" style="aspect-ratio:900/250"></canvas>
+    <div class="cap">单次散射 <code>exp(−τ)</code>（橙色虚线）与三阶 octave 加权和（青色）随光学厚度 τ 的对比。黄色光标来回扫过：τ = 6 时单次散射几乎为 0（云核死黑），三阶近似仍有约 0.17 的能量——这就是厚云“透光”的来源。</div>
+  </div>
+
+  <h3>7.4 步进：半分辨率 + 抖动 + 能量守恒的 alpha 混合</h3>
+  <ul>
+    <li><b>分辨率</b>：<code>cloudRender.zw = ((W+1)/2, (H+1)/2)</code>，半分辨率像素着色器；每帧把 <code>cloudRotationOffset</code> 作用到采样点上模拟风。</li>
+    <li><b>起点抖动</b>：每像素每帧用整数哈希 <code>hash = px·1597334677 ^ py·3812015801 ^ frame·747796405</code> 取 16 位，得到 <code>sampleOffset ∈ [0.5−j/2, 0.5+j/2]</code>；时间重建关掉时退回屏幕空间固定相位（交错梯度噪声）。</li>
+    <li><b>步长分布</b>：64 步（厚云壳自动 +45%）；<code>s = lerp(a, a², curve)</code>，<code>curve = 1−smoothstep(30 km, 150 km, start)</code>：近处近线性、远处二次加密；靠近相机的一段另有 <code>localStrata</code> 压缩。每个样本用抖动偏移取整步内的位置，厚云长步长时拆成两个 0.2887Δs 的两点平均（高斯积分）。</li>
+    <li><b>近处细分</b>：距离 &lt; 8.9 km、步长 60~125 m 且样本密度处于“半满”（0.012~0.052）时，把该步拆成左右两半再采一次，用左右均值替代——避免贴近时云层被切成一层层的“切片”。另有 16 m 的近景薄雾斜坡防止穿云时硬切。</li>
+    <li><b>累积</b>：<code>alpha = 1 − exp(−ρ·σ·Δs)</code>；<code>radiance += T·alpha·light</code>；<code>T *= 1 − alpha</code>；<code>T &lt; 0.005</code> 提前结束。结束后用加权平均距离 <code>meanDistance</code> 做一次大气 <code>scatter()</code>，把空气内散射叠到云前：<code>radiance·airT + air·airMod·opacity</code>，近处暗云底下的空气会被压暗（<code>airMod</code> 0.42~0.94）。</li>
+  </ul>
+
+  <h3>7.5 时域重建：每像素每帧只采 1/2 或 1/4 的光线</h3>
+  <p>半分辨率、64 步的云仍然太贵，于是 <code>cloudTemporal.w</code> 控制采样率：<code>1</code> = 全采；<code>2</code> = 二相棋盘（按 <code>(x+y+phase)&amp;1</code> 隔帧轮换）；<code>4</code> = 四相 2×2（<code>(x&amp;1)|((y&amp;1)&lt;&lt;1) == phase&amp;3</code>）。没被采到的像素写入哨兵 <code>alpha = −1</code>，由 <code>temporal_resolve.hlsl:14</code> 的 <code>cloudResolvePS</code> 填上历史。</p>
+  <div class="tw">
+    <table>
+      <thead><tr><th>步骤</th><th>代码位置</th><th>关键逻辑</th></tr></thead>
+      <tbody>
+        <tr><td>① 重投影</td><td><code>cloudPreviousPosition</code></td><td>当前相对坐标 → <code>+planetEye</code> 还原到行星系 → 施加风旋转位移 <code>cloudRotationOffset(p, windDelta)</code> → <code>previousRelative()</code> 用 DF64 加上 <code>eyeDelta</code> → <code>previousClip</code>。迭代 2 次用历史深度修正距离。</td></tr>
+        <tr><td>② 校验</td><td><code>cloudResolvePS</code></td><td>深度误差 <code>|len(oldPos) − oldDepth| / oldDepth ≤ tolerance</code>（默认 0.2，近处收紧到 0.39 倍）；当前距离不能跑到前景后面；历史样本自身必须可见；footprint 变化 &lt; 0.32 等。</td></tr>
+        <tr><td>③ 邻域裁剪</td><td><code>cloudResolvePS</code></td><td>取当前帧 3×3 邻域中“真正被 trace 过的同深度带样本”，转到 YCoCg，求均值与标准差 σ，把历史颜色夹到 <code>mean ± 1.75σ</code> 且不超过邻域 min/max；历史 alpha 同样夹到 <code>[minT, maxT]</code>。防止拖影。</td></tr>
+        <tr><td>④ 反馈权重</td><td><code>feedback</code></td><td><code>min(historyWeight, age/(age+1)) / (1 + 运动像素·0.015 + footprint 变化·3)</code>，默认上限 0.92；age 最高 64 帧。刚出现或快速运动（<code>cloudFastMotion</code>）时权重自动下降。</td></tr>
+        <tr><td>⑤ 回退</td><td><code>fallback trace</code></td><td>历史被拒（cut、遮挡解除、初显）时，同一个 fallback 点重新完整 <code>traceCloud</code>，保证不出现永久空洞。</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="box">
+    <canvas class="cv" id="cv-cloudtemporal" style="aspect-ratio:900/300"></canvas>
+    <div class="cap">时域累积的直观效果（浏览器内实时模拟）：左 = 单帧只有极少穷举采样的噪声估计；右 = 按 <code>feedback = 0.92</code> 的指数滑动平均累积后的结果。约 40 帧后噪声基本消失，云体轮廓保持——这就是 1/2、1/4 采样率仍能看起来“已经 64 步”的原因。每 140 帧重置一轮。</div>
+  </div>
+
+  <h3>7.6 合成：深度感知上采样、地面云影、曙暮光</h3>
+  <div class="grid2">
+    <div class="card"><span class="k">上采样合成</span><h3><code>compositeClouds</code></h3><p>在低分辨率缓冲上做 2×2 双线性取样，每个 tap 的权重乘 <code>exp(−|tapOpaqueDepth − 当前深度| / σ)</code>；若 tap 的云平均距离落在不透明物之后（<code>dist.x &gt; opaque + slack</code>）直接剔除。最后 <code>云.rgb + 云.a · 背景</code>（预乘 alpha）。σ 近处收紧到 ~0.4% 深度，远处 1%。<code>clouds_composite.hlsl:4</code></p></div>
+    <div class="card"><span class="k">地面云影</span><h3><code>cloudGroundShadow</code></h3><p>从地表点沿太阳方向与云层中间球面求交，取该处天气覆盖率 <code>cover</code>，<code>optical = cover·厚度·σ·0.72</code>，阴影 = <code>0.22 + 0.78·exp(−optical)</code>。乘进地形的太阳阴影（<code>deferred.hlsl:193</code>），因为用全局天气遮罩，轨道视角不会出现闪烁的“阴影麻点”。</p></div>
+    <div class="card"><span class="k">曙暮光</span><h3><code>crepuscularInscatter</code></h3><p>沿视线前 22 km 取 6 个点（u² 分布），每个点调用 <code>cloudGroundShadow</code> 求“这里是否被云遮住”，平均得到 <code>airLit</code>；云影处的空气变暗（×0.58），云缝漏光处按 <code>pow(μ,4.5)·0.62 + pow(μ,16)·0.85</code> 加暖色光束（×1.15）。只在相机低于云底附近时生效。</p></div>
+    <div class="card"><span class="k">渲染顺序</span><h3>云在光照之前画</h3><p>云 pass 读 G-Buffer 的深度与不透明距离，写两张半分辨率 RT（光 + 距离/元数据）→ 时域重建 → 延迟光照 pass 在算天空与地表时读云、合成、叠云影和曙暮光 → TAA/TSR → 色调映射。</p></div>
+  </div>
+
+  <div class="pipe">
+    <div class="st"><span class="tag cy">① 几何</span><b>G-Buffer / 深度</b>顶点在 DF64 里减去相机，写相对坐标与 G-Buffer</div>
+    <div class="ar">→</div>
+    <div class="st"><span class="tag vi">② 云</span><b>半分辨率 traceCloud</b>DF64 球壳求交 · 64 步 · 2/4 相棋盘采样</div>
+    <div class="ar">→</div>
+    <div class="st"><span class="tag vi">③ 云时域</span><b>cloudResolvePS</b>DF64 重投影 + 邻域裁剪 + 反馈</div>
+    <div class="ar">→</div>
+    <div class="st"><span class="tag am">④ 光照</span><b>deferredPS</b>PBR + 大气 scatter() + 云上采样合成 + 云影 + 曙暮光</div>
+    <div class="ar">→</div>
+    <div class="st"><span class="tag gr">⑤ 抗锯齿</span><b>TAA / TSR</b>用 eyeDelta 回溯相对位置</div>
+    <div class="ar">→</div>
+    <div class="st"><span class="tag">⑥ 输出</span><b>ACES 色调映射</b>线性 HDR → sRGB</div>
+  </div>
+</section>
+
+<!-- ===================== 8 ===================== -->
+<section id="s8">
+  <h2><span class="no">8</span>总览：三个问题如何咬合成一套系统</h2>
+  <div class="tw">
+    <table>
+      <thead><tr><th>要解决的问题</th><th>机制</th><th>关键代码</th><th>数值效果</th></tr></thead>
+      <tbody>
+        <tr><td>行星尺度坐标</td><td>CPU 全程 double；GPU 边界拆成 (hi, lo)；DF64 做所有位置相减、射线-球求交</td><td><code>render_coordinates.hpp</code> · <code>df64.hlsli</code></td><td>6,371 km 处精度从 0.5 m 提到 ≈ 3×10⁻⁸ m</td></tr>
+        <tr><td>变换与着色精度</td><td>相对摄像机渲染：先 DF64 减 <code>cameraEye</code>，再塌缩 float3；planetEye 以行星中心为原点；eyeDelta 连接两帧</td><td><code>atmosphere.hlsl:208</code> · <code>sky_lighting.hlsli:226</code> · <code>dx12_renderer.cpp:1872</code></td><td>相对坐标 0~100 km，float 的 ulp ≤ 7.8 mm</td></tr>
+        <tr><td>天空与空气透视</td><td>逐像素解析单次散射：16 点余弦积分 + 6 步太阳光深 + 双相函数；解析天空环境光</td><td><code>atmosphere.hlsl:150</code> · <code>sky_lighting.hlsli:33</code></td><td>任意太阳角度/星球参数实时可变，无 LUT</td></tr>
+        <tr><td>体积云</td><td>空心球壳区间 + 四级密度场 + 三阶多次散射 + 半分辨率抖动步进 + 时域重建 + 深度感知合成</td><td><code>cloud_density.hlsli</code> · <code>clouds.hlsl</code> · <code>clouds_composite.hlsl</code> · <code>temporal_resolve.hlsl:14</code></td><td>1/2~1/4 采样率等效全分辨率，64 步成本可控</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout ok">
+    <p><strong>一句话串起来：</strong>CPU 把 <code>double</code> 的世界坐标和相机位置拆成 (hi, lo) 送进 GPU → 顶点着色器在 DF64 里减去相机，得到 float 的<b>相对坐标</b> → 大气和云在这个“相对坐标 + 行星局部坐标（planetEye）”的双坐标系里，用 DF64 求交、用 float 积分 → 表面辐射、天空内散射与云在同一个线性 HDR 目标里合成 → TAA 用 <code>eyeDelta</code> 回溯 → 色调映射输出。</p>
+  </div>
+
+  <h3>源码索引（按阅读顺序）</h3>
+  <div class="tw">
+    <table>
+      <thead><tr><th>文件</th><th>先看什么</th></tr></thead>
+      <tbody>
+        <tr><td><code>src/render_coordinates.hpp</code></td><td><code>splitDouble</code>、<code>GpuVertex</code>（hi[3], lo[3]）——理解整条精度链的起点</td></tr>
+        <tr><td><code>src/shaders/df64.hlsli</code></td><td>90 行：四个误差变换 → dfAdd/Mul/Div/Sqrt → DF3 → <code>dfRaySphere</code></td></tr>
+        <tr><td><code>src/dx12_renderer.cpp:1871-1888, 2054-2074</code></td><td>cbuffer 里每一对 Hi/Lo 的拆分；planetEye 与 eyeDelta 的 CPU double 计算</td></tr>
+        <tr><td><code>src/shaders/atmosphere.hlsl:1-57, 109-197, 208-230</code></td><td>cbuffer 布局 → <code>scatter</code> → <code>surfaceVS</code> 的 translated-world 写法</td></tr>
+        <tr><td><code>src/shaders/deferred.hlsl:131-223</code></td><td><code>skyRadiance</code>、有几何时的空气透视、云影与曙暮光接入点</td></tr>
+        <tr><td><code>src/shaders/cloud_density.hlsli</code></td><td><code>cloudIntervals → cloudWeather → cloudSample → cloudSun</code> 四段</td></tr>
+        <tr><td><code>src/shaders/clouds.hlsl</code>、<code>clouds_composite.hlsl</code></td><td>步进主循环与合成；地面云影 / 曙暮光</td></tr>
+        <tr><td><code>src/shaders/temporal_resolve.hlsl:1-111</code></td><td>云重投影、邻域裁剪、反馈权重</td></tr>
+        <tr><td><code>tests/gpu_precision.hlsl</code></td><td>GPU 端精度回归：DF64 运算、射线求交、scatter、云区间、风旋转往返</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>改动时的自查清单</h3>
+  <ul>
+    <li><b>新增一个“位置类”的 cbuffer 字段？</b>确认它是否可能达到 10⁶ 量级：是则必须 Hi/Lo 成对，并在 CPU 用 <code>splitDouble</code> 拆。</li>
+    <li><b>在着色器里写了大坐标相减？</b>先问能不能改写成 DF64 的 <code>df3Sub</code> 或直接的径向增量（<code>(r²−R²)/(r+R)</code>）。</li>
+    <li><b>改了 DF64 的表达式？</b>每个中间量保留 <code>precise</code>，不要把 <code>twoSum</code> 简化成 <code>a + b</code>；<code>quickTwoSum</code> 只用在已知 |a| ≥ |b| 处。</li>
+    <li><b>改了云采样？</b>检查 <code>tests/gpu_precision.hlsl</code> 里同一物理点从两个不同相机高度算出的 <code>cloudSample</code> 是否一致，以及时域重投影是否仍走 <code>cloudPreviousPosition</code>。</li>
+    <li><b>改了大气参数或光谱？</b>同步 <code>skyIrradiance</code> 与 <code>cloudSun</code> 的染色，它们共用 <code>betaR()/betaM()/density()/sunlightDepth()</code>。</li>
+  </ul>
+
+  <h3>参考</h3>
+  <ul>
+    <li>A. Thall, <i>Extended-Precision Floating-Point Numbers for GPU Computation</i>, 2007（df64.hlsli 实现的算法 1–4 与 §III.A）。</li>
+    <li>E. Bruneton, F. Neyret, <i>Precomputed Atmospheric Scattering</i>（本项目改为逐像素解析积分，未用 LUT）。</li>
+    <li>A. Schneider, <i>Real-Time Volumetric Cloudscapes</i>（SIGGRAPH 2015 / Horizon Zero Dawn）；RDR2 式的高度场、powder、多散射 octave 与低空/轨道混合。</li>
+    <li>S. Hillaire, <i>Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite</i>（2016）。</li>
+    <li>仓库内对照文档：<code>docs/pbr-from-zero.html</code>、<code>docs/pbr-cook-torrance-ggx.html</code>、<code>docs/pbr-pipeline-implementation.html</code>、<code>CLOUD-UPGRADE.md</code>。</li>
+  </ul>
+</section>
+
+<footer>
+  VoxelWorld · 渲染实现解剖系列 · 源码基线：<code>main @ 3bd6789</code>（“Overhaul RDR2 volumetric clouds across altitudes…”）。本文所有公式与行号均对照 <code>src/</code> 当前实现；动图为浏览器内实时计算或示意，用于建立直觉，数值以着色器为准。
+</footer>
+
+<script>
+(function(){
+'use strict';
+var C={bg:'#0b1016',grid:'#1b2633',txt:'#dfe9f2',dim:'#8296a8',cy:'#4fc3f7',am:'#ffb74d',gr:'#7ddc9a',pk:'#ff7b7b',vi:'#b78cff',line:'#2e3d4c'};
+var $=function(id){return document.getElementById(id);};
+var f32=Math.fround;
+function sstep(a,b,x){var t=Math.min(1,Math.max(0,(x-a)/(b-a)));return t*t*(3-2*t);}
+function lerp(a,b,t){return a+(b-a)*t;}
+function run(id,draw){
+  var cv=$(id); if(!cv) return;
+  var g=cv.getContext('2d'),W=0,H=0,dpr=1,vis=true,raf=0;
+  function resize(){ dpr=Math.min(2,window.devicePixelRatio||1); W=cv.clientWidth; H=cv.clientHeight; if(!W||!H) return; cv.width=Math.round(W*dpr); cv.height=Math.round(H*dpr); g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0); }
+  new ResizeObserver(resize).observe(cv); resize();
+  new IntersectionObserver(function(es){ vis=es[0].isIntersecting; if(vis){ cancelAnimationFrame(raf); raf=requestAnimationFrame(loop); } },{threshold:0.02}).observe(cv);
+  function loop(now){ if(!vis) return; try{ g.setTransform(dpr,0,0,dpr,0,0); draw(g,W,H,now/1000); }catch(e){} raf=requestAnimationFrame(loop); }
+  raf=requestAnimationFrame(loop);
+}
+function F(g,size,w){ g.font=(w||500)+' '+size+'px "Microsoft YaHei","PingFang SC",system-ui,sans-serif'; }
+function txt(g,s,x,y,col,size,w,align){ F(g,size||12,w||500); g.fillStyle=col||C.dim; g.textAlign=align||'left'; g.textBaseline='alphabetic'; g.fillText(s,x,y); }
+function line(g,x1,y1,x2,y2,col,w,dash){ g.strokeStyle=col||C.grid; g.lineWidth=w||1; g.setLineDash(dash||[]); g.beginPath(); g.moveTo(x1,y1); g.lineTo(x2,y2); g.stroke(); g.setLineDash([]); }
+function dot(g,x,y,r,col){ g.fillStyle=col; g.beginPath(); g.arc(x,y,r,0,6.2832); g.fill(); }
+function box(g,x,y,w,h,r,fill,stroke){ g.beginPath(); g.roundRect(x,y,w,h,r); if(fill){g.fillStyle=fill;g.fill();} if(stroke){g.strokeStyle=stroke;g.lineWidth=1;g.stroke();} }
+
+/* ========== 1. float32 台阶 ========== */
+run('cv-float',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var base=parseFloat($('rg-alt').value);
+  $('rg-alt-v').textContent=base.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1})+' m';
+  var expF=base>0?Math.floor(Math.log2(base)):0;
+  var ulpF=base>0?Math.pow(2,expF-23):Math.pow(2,-149);
+  function sup(n){ return String(n).replace('-','⁻').replace(/[0-9]/g,function(d){return '⁰¹²³⁴⁵⁶⁷⁸⁹'[+d];}); }
+  function sci(v){ var a=Math.abs(v), e=Math.floor(Math.log10(a)), m=v/Math.pow(10,e); return m.toFixed(1)+'×10'+sup(e); }
+  function fmtCm(cm){ var a=Math.abs(cm); if(a===0) return '0.0'; if(a>=1000) return Math.round(cm).toString(); if(a>=10) return cm.toFixed(1); if(a>=0.1) return cm.toFixed(2); if(a>=0.001) return cm.toFixed(a>=0.01?3:4); return sci(cm); }
+  var X0=84,X1=600,Y0=48,Y1=H-64, span=8;
+  var px=function(x){return X0+x/span*(X1-X0);};
+  var py=function(v){return Y1-v/span*(Y1-Y0);};
+  // 0.5 m 台阶网格
+  for(var k=0;k<=16;k++){
+    var v=k*0.5; line(g,X0,py(v),X1,py(v),k%2?'#131c26':'#1b2633',1);
+    if(k%2===0) txt(g,v.toFixed(0)+' m',X0-8,py(v)+4,C.dim,11,500,'right');
+  }
+  txt(g,'离镜头的地形偏移（0 ~ 8 m）',X1,Y1+26,C.dim,12,500,'right');
+  // 精确值
+  line(g,px(0),py(0),px(span),py(span),C.cy,3.4);
+  // float32 阶梯
+  g.strokeStyle=C.am; g.lineWidth=2.5; g.beginPath();
+  var first=true;
+  for(var i=0;i<=800;i++){
+    var x=i/800*span; var fv=f32(base+x)-base; var sx=px(x), sy=py(fv);
+    if(first){g.moveTo(sx,sy);first=false;} else g.lineTo(sx,sy);
+  }
+  g.stroke();
+  // 游标
+  var xm=(t*0.9)%span; var fm=f32(base+xm)-base; var err=fm-xm;
+  line(g,px(xm),py(xm),px(xm),py(fm),C.pk,1.5);
+  dot(g,px(xm),py(xm),5,C.cy); dot(g,px(xm),py(fm),5,C.am);
+  // 右侧读数（误差统一用 cm）
+  var RX=640;
+  txt(g,'世界坐标（镜头离行星中心）',RX,46,C.dim,11.5);
+  txt(g,base.toLocaleString('en-US',{minimumFractionDigits:1,maximumFractionDigits:1})+' m',RX,70,C.txt,18,700);
+  var errCm=err*100, sg=errCm>=0?'+':'−';
+  txt(g,'单点量化误差 = '+sg+fmtCm(Math.abs(errCm))+' cm',RX,102,C.am,15,700);
+  txt(g,'float32 ulp（相邻可表示数的间距）',RX,138,C.dim,11.5);
+  txt(g,'= '+fmtCm(ulpF*100)+' cm'+(base>0?'（2'+sup(expF)+' 区间）':'（次正规数）'),RX,160,C.am,14.5,700);
+  txt(g,'DF64 ulp = float32 ulp × 2⁻²⁴ ≈ '+fmtCm(ulpF*100*Math.pow(2,-24))+' cm',RX,194,C.dim,11.5);
+  txt(g,'→ 肉眼等同连续，永远不抖',RX,214,C.gr,12.5,700);
+  // 右下小图：float32 ulp（cm）随世界坐标量级变化
+  var MX0=RX+34, MX1=W-42, MY0=256, MY1=H-48;
+  txt(g,'float32 ulp 随世界坐标量级变化（cm，双对数）',RX,MY0-10,C.dim,11.5);
+  var ylo=-7, yhi=2;
+  var lyc=function(cm){ return MY1-((Math.log10(cm)-ylo)/(yhi-ylo))*(MY1-MY0); };
+  var lxb=function(v){ return MX0+(Math.log10(Math.max(v,1))/7)*(MX1-MX0); };
+  for(var e=yhi;e>=ylo;e--){
+    var gy=lyc(Math.pow(10,e));
+    if((yhi-e)%3===0){ line(g,MX0,gy,MX1,gy,'#1b2633',1); txt(g,'10'+sup(e),MX0-6,gy+4,C.dim,10,500,'right'); }
+    else line(g,MX0,gy,MX1,gy,'#101821',1);
+  }
+  for(var p=0;p<=7;p++){
+    var gx=lxb(Math.pow(10,p)); line(g,gx,MY0,gx,MY1,'#101821',1);
+    if(p%2===0) txt(g,(p===0?'1':'10'+sup(p))+' m',gx,MY1+15,C.dim,10,500,'center');
+  }
+  // ulp 阶梯（每换一个 2 的幂就翻倍）
+  g.strokeStyle=C.am; g.lineWidth=2; g.beginPath();
+  for(var e2=0;e2<=22;e2++){
+    var ucm=Math.pow(2,e2-23)*100;
+    var xa=Math.max(1,Math.pow(2,e2)), xb=Math.min(1e7,Math.pow(2,e2+1));
+    if(xb<=xa) continue;
+    var ya=lyc(ucm);
+    if(e2===0) g.moveTo(lxb(xa),ya); else g.lineTo(lxb(xa),ya);
+    g.lineTo(lxb(xb),ya);
+  }
+  g.stroke();
+  // 当前位置标记
+  if(base>=1){
+    var curCm=ulpF*100, mx=lxb(base), my=lyc(curCm);
+    line(g,mx,MY0,mx,MY1,'#3c4d5e',1,[2,4]);
+    dot(g,mx,my,5,C.am);
+    if(mx>MX0+110) txt(g,fmtCm(curCm)+' cm',mx-8,Math.max(MY0+12,my-8),C.am,11.5,700,'right');
+    else txt(g,fmtCm(curCm)+' cm',mx+8,Math.max(MY0+12,my-8),C.am,11.5,700);
+  } else {
+    txt(g,'世界坐标 < 1 m：ulp < 10⁻⁵ cm，图上画不出',MX0+4,MY0+14,C.dim,11.5);
+  }
+});
+
+/* ========== 2. 位布局 + 误差曲线 ========== */
+run('cv-df64bits',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var bx0=150, noteW=256, bw=W-bx0-noteW;
+  var layouts=[
+    {name:'float32',y:26,cells:32,parts:[[1,'#ff7b7b'],[8,'#b78cff'],[23,'#4fc3f7']],note:'1 符号 + 8 指数 + 23 尾数'},
+    {name:'double', y:62,cells:64,parts:[[1,'#ff7b7b'],[11,'#b78cff'],[52,'#7ddc9a']],note:'53 bit 尾数（CPU 侧全程用它）'},
+    {name:'DF64',   y:98,cells:55,parts:[[8,'#b78cff'],[23,'#4fc3f7'],[24,'#ffb74d']],note:'hi 24 + lo 24 = 48 bit · 指数 8 bit'}
+  ];
+  layouts.forEach(function(L,li){
+    txt(g,L.name,bx0-10,L.y+15,L.name==='DF64'?C.am:C.txt,13,700,'right');
+    var cw=bw/L.cells, x=bx0;
+    L.parts.forEach(function(p){
+      g.fillStyle=p[1]; g.globalAlpha=1;
+      for(var j=0;j<p[0];j++){ g.fillRect(x+0.5,L.y,cw-1,16); x+=cw; }
+    });
+    txt(g,L.note,bx0+bw+10,L.y+12,li===2?C.am:C.dim,11.5,li===2?700:500,'left');
+  });
+  // 色块图例
+  var lgx=150, lgy=126;
+  [[{c:'#ff7b7b',s:'符号'},{c:'#b78cff',s:'指数'},{c:'#4fc3f7',s:'hi 尾数'},{c:'#ffb74d',s:'lo 尾数（DF64 多出的 24 位）'}]][0].forEach(function(it){
+    g.fillStyle=it.c; g.fillRect(lgx,lgy,11,11);
+    txt(g,it.s,lgx+16,lgy+10,C.dim,11.5);
+    F(g,11.5,500); lgx+=16+g.measureText(it.s).width+18;
+  });
+  txt(g,'每格 = 1 bit',W-40,lgy+10,C.dim,11,500,'right');
+  // 误差曲线
+  var X0=96,X1=640,Y0=162,Y1=H-30;
+  var lx=function(v){return X0+(Math.log10(v)/7)*(X1-X0);};
+  var ly=function(v){return Y1-((Math.log10(v)+9)/9)*(Y1-Y0);};
+  for(var e=-9;e<=0;e++){
+    line(g,X0,ly(Math.pow(10,e)),X1,ly(Math.pow(10,e)),e%3===0?'#1b2633':'#121a23',1);
+    if(e%3===0) txt(g,'10'+(['⁻⁹','⁻⁶','⁻³','⁰'][(e+9)/3]),X0-6,ly(Math.pow(10,e))+4,C.dim,10.5,500,'right');
+  }
+  for(var p=0;p<=7;p++){ line(g,lx(Math.pow(10,p)),Y0,lx(Math.pow(10,p)),Y1,'#121a23',1); txt(g,'10'+['⁰','¹','²','³','⁴','⁵','⁶','⁷'][p]+' m',lx(Math.pow(10,p)),Y1+16,C.dim,10.5,500,'center'); }
+  function curve(k,col,w){ g.strokeStyle=col; g.lineWidth=w; g.beginPath(); for(var i=0;i<=200;i++){ var v=Math.pow(10,i/200*7); var y=ly(v*k); if(i===0)g.moveTo(lx(v),y); else g.lineTo(lx(v),y);} g.stroke(); }
+  curve(Math.pow(2,-24),C.am,2.2); curve(Math.pow(2,-48),C.cy,2.2); curve(Math.pow(2,-53),C.gr,1.5);
+  // 1 mm 参考线
+  line(g,X0,ly(1e-3),X1,ly(1e-3),'#3c4d5e',1,[5,4]);
+  txt(g,'1 mm',X1-4,ly(1e-3)-5,C.dim,10.5,500,'right');
+  function tag(text,x,y,col,align){
+    F(g,11.5,700); var w=g.measureText(text).width;
+    var rx=align==='right'?x-w-4:x-4;
+    g.fillStyle=C.bg; g.fillRect(rx,y-12,w+8,16);
+    txt(g,text,x,y,col,11.5,700,align);
+  }
+  tag('float32  ×2⁻²⁴',X1-8,ly(1e5*Math.pow(2,-24))-8,C.am,'right');
+  tag('DF64  ×2⁻⁴⁸',lx(1.5e5),Y1-26,C.cy);
+  tag('double ×2⁻⁵³',X1-8,Y1-8,C.gr,'right');
+  var sx=Math.pow(10,((t*0.45)%1)*7);
+  [Math.pow(2,-24),Math.pow(2,-48)].forEach(function(k,idx){ dot(g,lx(sx),ly(sx*k),4.5,idx?C.cy:C.am); });
+  line(g,lx(sx),Y0,lx(sx),Y1,'#3c4d5e',1,[2,4]);
+  var RX=680;
+  txt(g,'坐标量级 6.37×10⁶ m 时',RX,182,C.dim,11.5);
+  txt(g,'float32 误差 ≈ 0.38 m',RX,206,C.am,14.5,700);
+  txt(g,'DF64 误差 ≈ 2.3×10⁻⁸ m',RX,230,C.cy,14.5,700);
+  txt(g,'double 误差 ≈ 9.3×10⁻¹⁰ m',RX,254,C.gr,13.5,700);
+});
+
+/* ========== 3. twoSum 分步动画 ========== */
+run('cv-twosum',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var e=parseInt($('rg-b').value,10); $('rg-b-v').textContent='2'+({'-2':'⁻²','-3':'⁻³','-4':'⁻⁴','-5':'⁻⁵','-6':'⁻⁶','-7':'⁻⁷','-8':'⁻⁸','-9':'⁻⁹','-10':'⁻¹⁰','-11':'⁻¹¹','-12':'⁻¹²','-13':'⁻¹³','-14':'⁻¹⁴','-15':'⁻¹⁵','-16':'⁻¹⁶','-17':'⁻¹⁷','-18':'⁻¹⁸','-19':'⁻¹⁹','-20':'⁻²⁰','-21':'⁻²¹','-22':'⁻²²','-23':'⁻²³','-24':'⁻²⁴','-25':'⁻²⁵','-26':'⁻²⁶','-27':'⁻²⁷','-28':'⁻²⁸','-29':'⁻²⁹','-30':'⁻³⁰'}[e]||e);
+  var a=1.0, b=Math.pow(2,e);
+  var s=f32(a+b), v=f32(s-a), sv=f32(s-v), t1=f32(a-sv), t2=f32(b-v), err=f32(t1+t2);
+  var steps=[
+    ['a',a,'输入 a = 1.0'],
+    ['b',b,'输入 b = 2'+({'-21':'⁻²¹'}[e]||('^'+e))],
+    ['s = fl(a+b)',s,'① 普通 float 相加：低位被舍掉'],
+    ['v = fl(s−a)',v,'② 从 s 退回 a，拿到被移到高位的“台阶”'],
+    ['sᵥ = fl(s−v)',sv,'③ 还原 s 的高位部分'],
+    ['t₁ = fl(a−sᵥ)',t1,'④ a 里被这次舍入丢掉的部分'],
+    ['t₂ = fl(b−v)',t2,'⑤ b 里保住的部分'],
+    ['e = fl(t₁+t₂)',err,'⑥ 误差项 e 被精确找回 → (s, e) 就是一个 DF64']
+  ];
+  var k=Math.floor(t*1.6)%steps.length, ph=(t*1.6)%1;
+  var bx=36, bw=(W-72-7*6)/8, by=30, bh=66;
+  for(var i=0;i<steps.length;i++){
+    var x=bx+i*(bw+6), on=(i===k);
+    box(g,x,by,bw,bh,9,on?'rgba(79,195,247,.16)':'#121a24',on?C.cy:C.line);
+    txt(g,steps[i][0],x+8,by+19,on?C.cy:C.dim,11,700);
+    txt(g,steps[i][1].toExponential(5),x+8,by+42,on?C.txt:C.dim,12.5,on?700:500);
+    if(on) box(g,x,by,bh*(1-ph),bw,bh*(1-ph),null,'rgba(79,195,247,.25)');
+  }
+  txt(g,steps[k][2],36,by+bh+24,C.txt,13.5,700);
+  // 数值条对比：a+b 的精确尾巴
+  var AX=60,AY=168,AW=W-260;
+  txt(g,'精确和  a + b 的二进制尾巴（示意，放大到 2⁻²⁴ 以下）',AX,AY-10,C.dim,12);
+  box(g,AX,AY,AW,26,6,'#121a24',C.line);
+  var head=1.0, tail=b; // after adding, 1+b
+  g.fillStyle=C.cy; g.fillRect(AX+2,AY+2,26,22); // 1.0 的主体
+  txt(g,'1.0',AX+15,AY+17,'#05131c',11,700,'center');
+  var tx=AX+30, tw=AW-34;
+  var pos=Math.min(1, Math.max(0, (Math.log2(b)+24)/24)); // 2^-24 → 0, 1 → 1
+  var mw=Math.max(2, b*1e8*tw); // exaggerated
+  g.fillStyle=C.am; g.fillRect(tx,AY+2,Math.min(tw, Math.max(2, tw*Math.pow(2,e+3))),22);
+  txt(g,'b = '+b.toExponential(5)+' 落在第 24 位之后',AX+AW,AY+42,C.am,12,700,'right');
+  // 结果校验
+  var RY=216;
+  txt(g,'s         = '+s.toPrecision(12),AX,RY,C.txt,14,700);
+  txt(g,'s + e     = '+(s+err).toPrecision(12),AX,RY+26,C.txt,14,700);
+  txt(g,'a + b(实数)= '+(a+b).toPrecision(12),AX,RY+52,C.dim,14);
+  txt(g,'✓ 完全一致',AX+330,RY+26,C.gr,16,700);
+  txt(g,'普通 float 的 a+b 会把它抹成 1.0',W-36,RY+52,C.dim,12,500,'right');
+});
+
+/* ========== 4. 高度误差对比 ========== */
+run('cv-rayerr',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var R=6371000, X0=86,X1=W-250,Y0=34,Y1=H-40;
+  var lx=function(h){return X0+(Math.log10(h)/5.2)*(X1-X0);};
+  var ly=function(v){return Y1-((Math.log10(v)+9.5)/9.5)*(Y1-Y0);};
+  for(var p=0;p<=5;p++){ line(g,lx(Math.pow(10,p)),Y0,lx(Math.pow(10,p)),Y1,'#121a23',1); txt(g,(p===0?'1 m':(p>=3?'10'+(['','','','³','⁴','⁵'][p])+' m':'10'+('⁰¹²'[p])+' m')),lx(Math.pow(10,p)),Y1+17,C.dim,10.5,500,'center'); }
+  for(var e=-10;e<=0;e++){ line(g,X0,ly(Math.pow(10,e)),X1,ly(Math.pow(10,e)),'#121a23',1); if(e%3===1||e===0) txt(g,'10'+({'-10':'⁻¹⁰','-7':'⁻⁷','-4':'⁻⁴','-1':'⁻¹','0':'⁰'}[e]||('^'+e)),X0-6,ly(Math.pow(10,e))+4,C.dim,10.5,500,'right'); }
+  txt(g,'地形高度 |p| − R 的误差（米，对数）',X0,Y0-12,C.dim,12);
+  var n=16;
+  for(var i=0;i<n;i++){
+    var h=Math.pow(10,(i+0.4)/n*5);
+    var xf=f32(R+h); var altF=f32(f32(Math.sqrt(f32(xf*xf)))-R);
+    var ef=Math.abs(altF-h);
+    var ed=Math.max(2e-9,(R+h)*Math.pow(2,-48)*1.6);
+    line(g,lx(h),Y1,lx(h),ly(Math.max(ef,1e-10)),'rgba(255,183,77,.35)',1);
+    dot(g,lx(h),ly(Math.max(ef,1e-10)),4.5,C.am);
+    dot(g,lx(h),ly(ed),4,C.gr);
+  }
+  g.strokeStyle=C.am; g.lineWidth=1.5; g.setLineDash([4,4]); g.beginPath(); g.moveTo(X0,ly(0.25)); g.lineTo(X1,ly(0.25)); g.stroke(); g.setLineDash([]);
+  txt(g,'float32：±0.25 m 的随机台阶',X1,ly(0.25)-7,C.am,12,700,'right');
+  g.strokeStyle=C.gr; g.lineWidth=1.5; g.setLineDash([4,4]); g.beginPath(); g.moveTo(X0,ly(2e-8)); g.lineTo(X1,ly(2e-8)); g.stroke(); g.setLineDash([]);
+  txt(g,'DF64：约 2×10⁻⁸ m',X1,ly(2e-8)-7,C.gr,12,700,'right');
+  var hx=Math.pow(10,((t*0.22)%1)*5.1);
+  line(g,lx(hx),Y0,lx(hx),Y1,'#3c4d5e',1,[2,4]);
+  txt(g,'h = '+(hx<1000?hx.toFixed(1)+' m':(hx/1000).toFixed(1)+' km'),lx(hx),Y0-12,C.cy,11.5,700,'center');
+  var xf2=f32(R+hx), altF2=f32(f32(Math.sqrt(f32(xf2*xf2)))-R), ef2=Math.abs(altF2-hx);
+  txt(g,'float32 误差',W-210,110,C.dim,12);
+  txt(g,(ef2*100).toFixed(1)+' cm',W-210,136,C.am,22,700);
+  txt(g,'DF64 误差',W-210,180,C.dim,12);
+  txt(g,'0.0000001 m 量级',W-210,205,C.gr,16,700);
+});
+
+/* ========== 5. CPU double → GPU 数据流 ========== */
+run('cv-boundary',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var ph=t*0.55;
+  function arrow(pts,col){
+    g.strokeStyle=col||C.line; g.lineWidth=2; g.setLineDash([]); g.beginPath(); g.moveTo(pts[0][0],pts[0][1]);
+    for(var i=1;i<pts.length;i++) g.lineTo(pts[i][0],pts[i][1]); g.stroke();
+    var a=pts[pts.length-1], b=pts[pts.length-2]; var ang=Math.atan2(a[1]-b[1],a[0]-b[0]);
+    g.fillStyle=col||C.line; g.beginPath(); g.moveTo(a[0],a[1]); g.lineTo(a[0]-9*Math.cos(ang-0.4),a[1]-9*Math.sin(ang-0.4)); g.lineTo(a[0]-9*Math.cos(ang+0.4),a[1]-9*Math.sin(ang+0.4)); g.closePath(); g.fill();
+  }
+  function packet(pts,col){
+    var segs=[], total=0; for(var i=1;i<pts.length;i++){ var d=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]); segs.push(d); total+=d; }
+    var u=((ph%1)+1)%1*total;
+    for(var i=0;i<segs.length;i++){ if(u<=segs[i]){ var k=u/segs[i]; dot(g,pts[i][0]+(pts[i+1][0]-pts[i][0])*k,pts[i][1]+(pts[i+1][1]-pts[i][1])*k,4,col); break;} u-=segs[i]; }
+  }
+  // 第一行
+  box(g,20,28,182,66,10,'#121a24',C.line);
+  txt(g,'CPU · double',32,48,C.dim,11.5,700); txt(g,'eye = 6371010.375',32,72,C.txt,14,700);
+  arrow([[202,61],[228,61]],C.dim); packet([[202,61],[228,61]],C.cy);
+  box(g,232,28,168,66,10,'#121a24',C.cy);
+  txt(g,'splitDouble(v)',244,48,C.cy,12,700); txt(g,'hi = float(v)',244,68,C.dim,11.5); txt(g,'lo = float(v − hi)',244,84,C.dim,11.5);
+  arrow([[400,52],[438,42],],C.dim); arrow([[400,72],[438,88]],C.dim); packet([[400,52],[438,42]],C.am); packet([[400,72],[438,88]],C.cy);
+  box(g,442,22,150,34,8,'rgba(79,195,247,.10)',C.cy); txt(g,'hi = 6371010.0',452,43,C.cy,13,700);
+  box(g,442,68,150,34,8,'rgba(255,183,77,.10)',C.am); txt(g,'lo = 0.375',452,89,C.am,13,700);
+  arrow([[592,40],[636,40]],C.dim); arrow([[592,86],[636,86]],C.dim); packet([[592,40],[636,40]],C.cy); packet([[592,86],[636,86]],C.am);
+  box(g,640,22,W-660,82,10,'#121a24',C.line);
+  txt(g,'顶点缓冲 / cbuffer',652,42,C.dim,11.5,700);
+  txt(g,'POSITION0 = hi   POSITION1 = lo',652,62,C.txt,12.5,700);
+  txt(g,'cameraEyeHi / cameraEyeLo · planetEyeHi / Lo · eyeDeltaHi / Lo',652,82,C.dim,11.5);
+  // 第二行
+  var y2=144;
+  txt(g,'↓  进入着色器（仍是 DF64）',W/2,y2+6,C.dim,12,500,'center');
+  box(g,20,y2+22,190,62,10,'#121a24',C.cy); txt(g,'DF3 { hi, lo }',32,y2+44,C.cy,14,700); txt(g,'= 顶点位置 / planetEye',32,y2+66,C.dim,11.5);
+  arrow([[210,y2+53],[258,y2+53]],C.dim); packet([[210,y2+53],[258,y2+53]],C.cy);
+  box(g,262,y2+22,200,62,10,'rgba(183,140,255,.10)',C.vi); txt(g,'df3Sub(world, cameraEye)',274,y2+44,C.vi,13.5,700); txt(g,'两个 6.4e6 的数精确相减',274,y2+66,C.dim,11.5);
+  arrow([[462,y2+53],[510,y2+53]],C.dim); packet([[462,y2+53],[510,y2+53]],C.vi);
+  box(g,514,y2+16,186,74,10,'rgba(125,220,154,.10)',C.gr); txt(g,'relative = hi + lo',526,y2+40,C.gr,14,700); txt(g,'float3（−12.25, 0.38, 4.00）m',526,y2+62,C.txt,12,700); txt(g,'精度 ~ 2⁻⁴⁸',526,y2+80,C.dim,11.5);
+  arrow([[700,y2+53],[748,y2+53]],C.dim); packet([[700,y2+53],[748,y2+53]],C.gr);
+  box(g,752,y2+22,W-772,62,10,'#121a24',C.line); txt(g,'clip → 光栅化 → PS',764,y2+44,C.txt,13,700); txt(g,'depth / normal / relative',764,y2+66,C.dim,11.5);
+  // 底部提示条
+  box(g,20,H-46,W-40,30,8,'#0e151d','#1b2633');
+  txt(g,'之后：投影、法线、颜色、光照、阴影、TAA、云步进里的小坐标 —— 全部普通 float。每帧只需拆 ~9 个标量（相机 3 + planetEye 3 + eyeDelta 3）+ 顶点各 3 个。',W/2,H-26,'#7f95a8',12,500,'center');
+});
+
+/* ========== 6. 相对摄像机渲染对比 ========== */
+run('cv-relative',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var camOff=parseFloat($('rg-cam').value); $('rg-cam-v').textContent='+'+camOff.toFixed(2)+' m';
+  var R=6371000, X0=140, span=58, px=function(off){return X0+off*(W-X0-24)/span;};
+  var topY=12, gap=10;
+  function panel(Y,PH,top){
+    box(g,14,Y,W-28,PH,10,'#0d141c',top?C.am:'#1d4d5e');
+    txt(g,top?'① float32 直接存世界坐标':'② DF64 减去相机 → 再转 float',26,Y+20,top?C.am:C.cy,12.5,700);
+    var groundY=Y+PH-26, tickY=Y+PH-9, camY=groundY-22;
+    line(g,X0,groundY,W-24,groundY,'#223140',2);
+    for(var m=0;m<=span;m+=5){ var x=px(m); line(g,x,groundY,x,groundY+5,'#2e4254',1); if(m%10===0) txt(g,m+' m',x,tickY,C.dim,10.5,500,'center'); }
+    dot(g,X0,camY,7,C.txt); line(g,X0,camY+7,X0,groundY,C.txt,1.5);
+    txt(g,'摄像机',X0,camY-9,C.txt,11,700,'center');
+    var camW=R+camOff, camF=f32(camW), camFhi=f32(camW), camFlo=f32(camW-camFhi);
+    for(var i=0;i<20;i++){
+      var vi=3.2+i*2.83+0.31*Math.sin(i*12.9898);
+      var vw=R+vi; var vf=f32(vw);
+      var relTrue=vi-camOff;
+      var rel;
+      if(top){ rel=f32(vf-camF); } else { var hi=f32(vf), lo=f32(vw-hi); rel=(hi-camFhi)+(lo-camFlo); }
+      var sx=px(rel), sy=Y+PH-56+((i*7)%9)-4;
+      if(top) line(g,px(relTrue),groundY,px(relTrue),groundY-12,'rgba(79,195,247,.5)',1,[2,3]);
+      line(g,sx,groundY,sx,sy+5,top?'rgba(255,183,77,.6)':'rgba(79,195,247,.6)',1);
+      dot(g,sx,sy,4.5,top?C.am:C.cy);
+      if(top && i<4){ var e=(rel-relTrue); if(Math.abs(e)>0.01) txt(g,(e>0?'+':'')+e.toFixed(2),sx,sy-9,C.pk,10.5,700,'center'); }
+    }
+    if(top){ txt(g,'0.5 m 的量化步长 → 屏幕上 6.2 px 的整格跳动',W-30,Y+20,C.pk,11.5,700,'right'); }
+    else txt(g,'相对值落在 0 ~ 58 m：ulp ≈ 4 μm，完全连续',W-30,Y+20,C.gr,11.5,700,'right');
+  }
+  var PH=Math.max(96,Math.floor((H-topY-gap-24)/2));
+  panel(topY,PH,true);
+  panel(topY+PH+gap,PH,false);
+  txt(g,'摄像机世界坐标 = 6,371,000 + '+camOff.toFixed(2)+' m',W/2,H-5,'#6f8496',11.5,500,'center');
+});
+
+/* ========== 6. 大气：逐像素单次散射（JS 移植） ========== */
+var R0=6371000, RT0=6471000, HR=8000, HM=1200;
+var BR=[5.802e-6,13.558e-6,33.1e-6], BM=[3.996e-6,3.996e-6,3.996e-6], GM=0.76;
+var EDGES=[0,0.009607360,0.038060234,0.084265194,0.146446609,0.222214883,0.308658284,0.402454839,0.5,0.597545161,0.691341716,0.777785117,0.853553391,0.915734806,0.961939766,0.990392640,1];
+function densAt(rd){ var r=Math.sqrt(Math.max(0,R0*R0+rd)); var h=Math.max(0,rd/(r+R0)); return [Math.exp(-h/HR),Math.exp(-h/HM)]; }
+function sunDepth(rd,sp,sl,topDelta){
+  var gd=sp*sp-sl*rd;
+  if(rd>0 && sp<0 && gd>=0 && rd>0.01*(Math.sqrt(Math.max(0,gd))-sp)) return [1e20,1e20];
+  var toTop=rd-topDelta, td=sp*sp-sl*toTop;
+  if(td<0) return [0,0];
+  var root=Math.sqrt(td), dist=sp<0?(root-sp)/sl:-toTop/Math.max(root+sp,1e-6), step=Math.max(0,dist)/6, oR=0,oM=0;
+  for(var i=0;i<6;i++){ var tt=(i+0.5)*step, d=densAt(rd+tt*(2*sp+sl*tt)); oR+=d[0]; oM+=d[1]; }
+  return [oR*step,oM*step];
+}
+function scatterJS(ex,ey,ez,rx,ry,rz,sun,limit){
+  var b=ex*rx+ey*ry+ez*rz, c=ex*ex+ey*ey+ez*ez-RT0*RT0, disc=b*b-c;
+  if(disc<0) return null;
+  var sq=Math.sqrt(disc), start=Math.max(0,-b-sq), end=Math.min(limit,-b+sq);
+  if(end<=start) return null;
+  var ax=ex,ay=ey,az=ez,altitude;
+  if(start>0){ ax=ex+rx*start; ay=ey+ry*start; az=ez+rz*start; altitude=RT0-R0; }
+  else altitude=Math.sqrt(ex*ex+ey*ey+ez*ez)-R0;
+  var delta=altitude*(2*R0+altitude), topDelta=(RT0-R0)*(RT0+R0);
+  var vp=ax*rx+ay*ry+az*rz, sp=ax*sun[0]+ay*sun[1]+az*sun[2], mu=rx*sun[0]+ry*sun[1]+rz*sun[2];
+  var phR=3/(16*Math.PI)*(1+mu*mu), g=GM;
+  var phM=3/(8*Math.PI)*(1-g*g)*(1+mu*mu)/((2+g*g)*Math.pow(Math.max(1e-3,1+g*g-2*g*mu),1.5));
+  var oR=0,oM=0, sR=[0,0,0], sM=[0,0,0], span=end-start;
+  for(var i=0;i<16;i++){
+    var s0=EDGES[i], s1=EDGES[i+1], dt=span*(s1-s0), tt=span*0.5*(s0+s1);
+    var radial=delta+tt*(2*vp+tt), d=densAt(radial), lR=d[0]*dt, lM=d[1]*dt;
+    var sd=sunDepth(radial,sp+mu*tt,1,topDelta);
+    for(var ch=0;ch<3;ch++){
+      var att=Math.exp(-(BR[ch]*(oR+lR*0.5+sd[0]) + (BM[ch]/0.9)*(oM+lM*0.5+sd[1])));
+      sR[ch]+=att*lR; sM[ch]+=att*lM;
+    }
+    oR+=lR; oM+=lM;
+  }
+  var rgb=[20*(sR[0]*BR[0]*phR+sM[0]*BM[0]*phM), 20*(sR[1]*BR[1]*phR+sM[1]*BM[1]*phM), 20*(sR[2]*BR[2]*phR+sM[2]*BM[2]*phM)];
+  var T=[Math.exp(-(BR[0]*oR+BM[0]/0.9*oM)), Math.exp(-(BR[1]*oR+BM[1]/0.9*oM)), Math.exp(-(BR[2]*oR+BM[2]/0.9*oM))];
+  return {rgb:rgb,T:T};
+}
+var skyW=150, skyH=75, skyOff=document.createElement('canvas'); skyOff.width=skyW; skyOff.height=skyH;
+var skyOC=skyOff.getContext('2d'), skyImg=skyOC.createImageData(skyW,skyH);
+var sunAuto=true, lastSun=-999, lastSkyEl=18, skyAlt=250;
+function renderSky(elDeg,altM){
+  var el=elDeg*Math.PI/180, eyeY=R0+altM, sun=[0,Math.sin(el),Math.cos(el)];
+  var data=skyImg.data, A0=-1.18, A1=1.18, E0=-0.035, E1=1.54;
+  for(var py=0;py<skyH;py++){
+    var e=E0+(1-(py+0.5)/skyH)*(E1-E0), ce=Math.cos(e), se=Math.sin(e);
+    for(var px=0;px<skyW;px++){
+      var a=A0+((px+0.5)/skyW)*(A1-A0), rx=ce*Math.sin(a), ry=se, rz=ce*Math.cos(a);
+      var b=eyeY*ry, c=eyeY*eyeY-R0*R0, disc=b*b-c, hit=false, limit=1e8, bg=[0.0008,0.0012,0.002];
+      if(disc>0){ var th=-b-Math.sqrt(disc); if(th>0){ hit=true; limit=th; bg=[0,0,0]; } }
+      if(!hit){
+        var sd=rx*sun[0]+ry*sun[1]+rz*sun[2];
+        var ds=sstep(Math.cos(0.0048),Math.cos(0.0044),sd);
+        bg=[bg[0]+20*ds,bg[1]+20*ds,bg[2]+20*ds];
+      }
+      var sc=scatterJS(0,eyeY,0,rx,ry,rz,sun,limit);
+      var r=bg[0],g2=bg[1],b2=bg[2];
+      if(sc){ r=bg[0]*sc.T[0]+sc.rgb[0]; g2=bg[1]*sc.T[1]+sc.rgb[1]; b2=bg[2]*sc.T[2]+sc.rgb[2]; }
+      var expo=0.72;
+      r=1-Math.exp(-r*expo); g2=1-Math.exp(-g2*expo); b2=1-Math.exp(-b2*expo);
+      var o=(py*skyW+px)*4;
+      data[o]=Math.pow(Math.max(0,Math.min(1,r)),1/2.2)*255;
+      data[o+1]=Math.pow(Math.max(0,Math.min(1,g2)),1/2.2)*255;
+      data[o+2]=Math.pow(Math.max(0,Math.min(1,b2)),1/2.2)*255;
+      data[o+3]=255;
+    }
+  }
+  skyOC.putImageData(skyImg,0,0);
+  lastSkyEl=elDeg;
+}
+run('cv-sky',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(sunAuto){
+    var el=-7+42*(0.5+0.5*Math.sin(t*0.30));
+    $('rg-sun').value=el.toFixed(1); $('rg-sun-v').textContent=el.toFixed(1)+'°';
+  }
+  var elDeg=parseFloat($('rg-sun').value);
+  if(Math.abs(elDeg-lastSkyEl)>0.35) renderSky(elDeg,skyAlt);
+  var DX=34,DY=18,DW=W-68,DH=H-52;
+  g.imageSmoothingEnabled=true;
+  g.drawImage(skyOff,0,0,skyW,skyH,DX,DY,DW,DH);
+  g.strokeStyle='rgba(255,255,255,.12)'; g.lineWidth=1; g.strokeRect(DX+.5,DY+.5,DW-1,DH-1);
+  // 太阳标记
+  var sx=DX+DW*0.5;
+  var sy=DY+DH*(1-((elDeg*Math.PI/180)-(-0.035))/1.575);
+  if(sy>DY&&sy<DY+DH){ g.strokeStyle='#fff'; g.lineWidth=1.5; g.beginPath(); g.arc(sx,sy,11,0,6.2832); g.stroke(); txt(g,'太阳',sx+16,sy+4,'#fff',11.5,700); }
+  txt(g,'太阳高度角 '+elDeg.toFixed(1)+'°',DX+10,DY+20,'rgba(255,255,255,.85)',12,700);
+  txt(g,'天顶',DX+10,DY+DH*0.5,'rgba(255,255,255,.45)',11);
+  txt(g,'地平线',DX+10,DY+DH-10,'rgba(255,255,255,.55)',11);
+  txt(g,'← 视线方位角相对太阳：左 −68°　右 +68° →',DX+DW-10,DY+DH-10,'rgba(255,255,255,.55)',11,500,'right');
+});
+$('bt-sun-auto').addEventListener('click',function(){ sunAuto=!sunAuto; this.classList.toggle('on',sunAuto); });
+$('rg-sun').addEventListener('input',function(){ sunAuto=false; $('bt-sun-auto').classList.remove('on'); });
+
+/* ========== 7. 大气几何与余弦采样 ========== */
+run('cv-atmogeo',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var oy=Math.max(0,(H-280)/2);
+  var s=0.5, Rk=6371, RTk=6471, cx=420, surfY=216+oy, cy=surfY+Rk*s, altE=2, theta=22*Math.PI/180;
+  // 同心圆
+  g.save(); g.beginPath(); g.arc(cx,cy,RTk*s,0,Math.PI*2); g.strokeStyle='rgba(79,195,247,.35)'; g.lineWidth=1.5; g.stroke(); g.restore();
+  g.save(); g.beginPath(); g.arc(cx,cy,RTk*s,0,Math.PI*2); g.fillStyle='rgba(79,195,247,.07)'; g.fill(); g.restore();
+  g.save(); g.beginPath(); g.arc(cx,cy,Rk*s,0,Math.PI*2); g.fillStyle='#0c141d'; g.fill(); g.strokeStyle='#31465a'; g.lineWidth=1.5; g.stroke(); g.restore();
+  function proj(px,py){ return [cx+px*s, cy-py*s]; }
+  var eyeR=Rk+altE, dirx=Math.cos(theta), diry=Math.sin(theta);
+  var b=eyeR*diry, c=eyeR*eyeR-RTk*RTk, tEx=-b+Math.sqrt(b*b-c);
+  var ex=0, ey=eyeR;
+  var e1=proj(0,ey);
+  // 射线
+  var e2=proj(dirx*tEx, ey+diry*tEx);
+  line(g,e1[0],e1[1],e2[0],e2[1],'#8fd6ff',1.5);
+  // 16 个采样
+  var pts=[], opR=0, opM=0, Ts=[1], hs=[];
+  for(var i=0;i<16;i++){
+    var tm=tEx*0.5*(EDGES[i]+EDGES[i+1]);
+    var wx=dirx*tm, wy=ey+diry*tm, r=Math.hypot(wx,wy), alt=r-Rk;
+    var p=proj(wx,wy); pts.push({x:p[0],y:p[1],alt:alt,wx:wx,wy:wy});
+    var rdM=(r*1000)*(r*1000)-R0*R0;
+    var d=densAt(rdM), dt=tEx*1000*(EDGES[i+1]-EDGES[i]);
+    opR+=d[0]*dt; opM+=d[1]*dt; hs.push(alt);
+    Ts.push(Math.exp(-((BR[0]+BR[1]+BR[2])/3*opR + (BM[0]/0.9)*opM)));
+  }
+  var k=Math.floor(t*2.4)%16;
+  for(var i=0;i<16;i++){
+    var p=pts[i], on=(i===k);
+    var bright=Math.pow(Math.max(0,Math.min(1,Math.exp(-hs[i]/9)+0.12)),0.6);
+    g.globalAlpha=0.35+0.65*bright; dot(g,p.x,p.y,on?5.5:3.2,on?'#ffffff':C.cy); g.globalAlpha=1;
+  }
+  // 当前样本的太阳连线
+  var pa=pts[k];
+  var sunx=Math.cos(28*Math.PI/180), suny=Math.sin(28*Math.PI/180);
+  var wxKm=pa.wx, wyKm=pa.wy, dotps=wxKm*sunx+wyKm*suny, cross=Math.abs(wxKm*suny-wyKm*sunx);
+  var blocked=(dotps<0 && cross<Rk);
+  var ps=proj(wxKm+sunx*2600, wyKm+suny*2600);
+  line(g,pa.x,pa.y,ps[0],ps[1],blocked?C.pk:C.am,1.5,[5,4]);
+  var lab=blocked?'被行星遮挡 → 光深 = 1e20':'太阳光深：6 步';
+  txt(g,lab,Math.min(ps[0],W-190),Math.min(Math.max(20,ps[1]-8),H-14),blocked?C.pk:C.am,11,700);
+  // 标注
+  txt(g,'大气顶  100 km（R = 6471 km）',cx+150,surfY-52,C.cy,12,700);
+  txt(g,'地面 R = 6371 km',cx+150,surfY+16,C.txt,12,700);
+  txt(g,'eye 高度 2 km · 视线仰角 22°',cx+150,surfY+34,C.dim,11.5);
+  txt(g,'锚点 anchor = planetEye + ray·start（DF64）',e1[0]-40,e1[1]-12,C.cy,11.5,700,'right'); dot(g,e1[0],e1[1],4,'#fff');
+  // 右侧透射率曲线
+  var PX=W-190,PY=34+oy,PW=140,PH=190;
+  box(g,PX-10,PY-22,PW+22,PH+66,10,'#0d141c',C.line);
+  txt(g,'累计透射率 T',PX,PY-6,C.dim,11.5,700);
+  line(g,PX,PY+PH,PX+PW,PY+PH,'#2e3d4c',1); line(g,PX,PY,PX,PY+PH,'#2e3d4c',1);
+  g.strokeStyle=C.gr; g.lineWidth=2; g.beginPath();
+  for(var i=1;i<=16;i++){ var x=PX+(i/16)*PW, y=PY+PH-Ts[i]*PH; if(i===1)g.moveTo(x,y); else g.lineTo(x,y); }
+  g.stroke();
+  var tx=PX+((k+1)/16)*PW, ty=PY+PH-Ts[k+1]*PH; dot(g,tx,ty,4.5,'#fff');
+  txt(g,'第 '+(k+1)+' / 16 点',PX,PY+PH+20,C.txt,11.5,700);
+  txt(g,'海拔 '+(hs[k]*1000).toFixed(0)+' m',PX,PY+PH+36,C.dim,11);
+  txt(g,'T = '+Ts[k+1].toFixed(3),PX+PW,PY+PH+36,C.gr,11.5,700,'right');
+});
+
+/* ========== 8. 云密度剖面 ========== */
+function h2(x,y){ var n=Math.sin(x*127.1+y*311.7)*43758.5453; return n-Math.floor(n); }
+function vn(x,y){ var ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy,u=fx*fx*(3-2*fx),v=fy*fy*(3-2*fy); var a=h2(ix,iy),b=h2(ix+1,iy),c=h2(ix,iy+1),d=h2(ix+1,iy+1); return a+(b-a)*u+(c-a)*v+(a-b-c+d)*u*v; }
+function fbm(x,y){ return 0.55*vn(x,y)+0.27*vn(x*2.03+3.1,y*2.03+1.7)+0.18*vn(x*4.1+7.3,y*4.1+5.2); }
+var profW=168, profH=66, profOff=document.createElement('canvas'); profOff.width=profW; profOff.height=profH;
+var profOC=profOff.getContext('2d'), profImg=profOC.createImageData(profW,profH);
+function renderProfile(t){
+  var cov=0.5+0.07*Math.sin(t*0.27), d=profImg.data, topNow=0;
+  for(var py=0;py<profH;py++){
+    var h=1-(py+0.5)/profH;
+    for(var px=0;px<profW;px++){
+      var u=(px+0.5)/profW;
+      var tower=0.5+0.5*Math.sin(u*9.2+1.25*Math.sin(u*4.1+t*0.5)+t*0.35);
+      tower=0.72*tower+0.28*vn(u*7.3+3.1, t*0.18+0.4);
+      var top=lerp(0.28,1.0, Math.min(1,Math.max(0,lerp(0.55,tower,0.70))));
+      var shape=fbm(u*6.3+1.7, h*2.6+t*0.04);
+      var amount=Math.min(1,Math.max(0,(shape-0.60+cov*0.22)*5));
+      var prof=sstep(0,0.085,h)*(1-sstep(top*0.72,top,h));
+      var dens=amount*prof;
+      // 细节侵蚀
+      var det=vn(u*36+9.1,h*30+t*0.1)-0.5;
+      dens=Math.min(1,Math.max(0,dens+dens*(1-dens)*0.7*det));
+      var r=Math.round(22+dens*185), gg=Math.round(34+dens*190), b=Math.round(50+dens*185), a=Math.round(255*dens);
+      var o=(py*profW+px)*4; d[o]=r; d[o+1]=gg; d[o+2]=b; d[o+3]=a;
+    }
+  }
+  profOC.putImageData(profImg,0,0);
+  return cov;
+}
+run('cv-cloudprofile',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var cov=renderProfile(t);
+  var HX=34,HY=22,HW=540,HH=H-46;
+  box(g,HX-4,HY-4,HW+8,HH+8,6,'#0a1118',C.line);
+  g.imageSmoothingEnabled=true; g.drawImage(profOff,0,0,profW,profH,HX,HY,HW,HH);
+  txt(g,'h = 1  （云顶，由对流 top 决定）',HX+6,HY+15,'rgba(255,255,255,.7)',11);
+  txt(g,'h = 0  平底：smoothstep(0, 0.085, h)',HX+6,HY+HH-8,'rgba(255,255,255,.7)',11);
+  txt(g,'覆盖率 '+cov.toFixed(2)+'  →  threshold = 1.035 − coverage',HX+6,HY+HH+22,C.dim,11.5);
+  // profile 曲线
+  var PX=628,PY=28,PW=228,PH=H-64;
+  box(g,PX-10,PY-14,PW+20,PH+44,10,'#0d141c',C.line);
+  txt(g,'profile(h)',PX,PY+4,C.cy,13,700);
+  txt(g,'h ↓   0 → top',PX+PW,PY+4,C.dim,11,500,'right');
+  var hx=function(v){return PX+PH*0.0+v*PH*0.78;};
+  var hy=function(h){return PY+22+(1-h)*(PH-8);};
+  line(g,PX,PY+22,PX,PY+PH+16,'#2e3d4c',1); line(g,PX,hy(0),PX+PW,hy(0),'#2e3d4c',1);
+  var towerT=0.5+0.5*Math.sin(0.0+t*0.35); var topVal=lerp(0.28,1.0, 0.72*(0.66+0.34*towerT));
+  g.strokeStyle=C.cy; g.lineWidth=2.4; g.beginPath();
+  for(var i=0;i<=80;i++){
+    var h=i/80, p=sstep(0,0.085,h)*(1-sstep(topVal*0.72,topVal,h));
+    var x=hx(p), y=hy(h); if(i===0)g.moveTo(x,y); else g.lineTo(x,y);
+  }
+  g.stroke();
+  line(g,PX,hy(topVal*0.72),PX+PH*0.78,hy(topVal*0.72),C.am,1,[4,4]); txt(g,'top·0.72',PX+PH*0.78+4,hy(topVal*0.72)+4,C.am,10.5,700);
+  line(g,PX,hy(topVal),PX+PH*0.78,hy(topVal),C.am,1,[4,4]); txt(g,'top = '+topVal.toFixed(2),PX+PH*0.78+4,hy(topVal)+4,C.am,10.5,700);
+  txt(g,'底部 0 → 0.085 快速升满，',PX,PY+PH+30,C.dim,11);
+  txt(g,'顶部 0.72·top → top 收拢',PX,PY+PH+46,C.dim,11);
+});
+
+/* ========== 9. 多次散射 octave ========== */
+run('cv-multiscatter',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  var X0=66,X1=610,Y0=30,Y1=H-42;
+  var px=function(tau){return X0+tau/12*(X1-X0);}, py=function(v){return Y1-v*(Y1-Y0);};
+  for(var k=0;k<=12;k+=2){ line(g,px(k),Y0,px(k),Y1,'#121a23',1); txt(g,k+'',px(k),Y1+17,C.dim,11,500,'center'); }
+  for(var k2=0;k2<=4;k2++){ var v=k2/4; line(g,X0,py(v),X1,py(v),'#121a23',1); txt(g,v.toFixed(2),X0-8,py(v)+4,C.dim,10.5,500,'right'); }
+  txt(g,'光学厚度 τ（太阳方向穿过云的光深）',(X0+X1)/2,Y1+35,C.dim,11.5,500,'center');
+  txt(g,'相对亮度',X0,Y0-10,C.dim,11.5);
+  // octave 细线
+  var octs=[[1.32,0.72,C.am],[0.44,0.44,C.gr],[0.14,0.22,C.vi]];
+  octs.forEach(function(o){ g.strokeStyle=o[2]; g.globalAlpha=0.35; g.lineWidth=1.3; g.beginPath(); for(var i=0;i<=180;i++){ var tau=i/180*12, v=o[1]*Math.exp(-o[0]*tau); var x=px(tau),y=py(v); if(i===0)g.moveTo(x,y); else g.lineTo(x,y);} g.stroke(); g.globalAlpha=1; });
+  // 单次
+  g.strokeStyle=C.am; g.lineWidth=2; g.setLineDash([6,5]); g.beginPath();
+  for(var i=0;i<=180;i++){ var tau2=i/180*12, x2=px(tau2), y2=py(Math.exp(-tau2)); if(i===0)g.moveTo(x2,y2); else g.lineTo(x2,y2);} g.stroke(); g.setLineDash([]);
+  // 三阶和
+  function multi(tau){ return (0.72*Math.exp(-1.32*tau)+0.44*Math.exp(-0.44*tau)+0.22*Math.exp(-0.14*tau))/1.38; }
+  g.strokeStyle=C.cy; g.lineWidth=2.6; g.beginPath();
+  for(var i=0;i<=180;i++){ var tau3=i/180*12, x3=px(tau3), y3=py(multi(tau3)); if(i===0)g.moveTo(x3,y3); else g.lineTo(x3,y3);} g.stroke();
+  var tau=6+5.2*Math.sin(t*0.55);
+  line(g,px(tau),Y0,px(tau),Y1,'#3c4d5e',1,[2,4]);
+  dot(g,px(tau),py(Math.exp(-tau)),5,C.am); dot(g,px(tau),py(multi(tau)),5.5,C.cy);
+  txt(g,'单次 exp(−τ)',px(1.1),py(Math.exp(-1.1))-12,C.am,12,700);
+  txt(g,'三阶 octave 加权和',px(1.6),py(multi(1.6))+20,C.cy,12,700);
+  // 图例
+  txt(g,'0.72·e⁻¹·³²ᵗ',X1-4,py(0.72)-14,C.am,10.5,500,'right');
+  txt(g,'+ 0.44·e⁻⁰·⁴⁴ᵗ',X1-4,py(0.44)-12,C.gr,10.5,500,'right');
+  txt(g,'+ 0.22·e⁻⁰·¹⁴ᵗ',X1-4,py(0.22)-10,C.vi,10.5,500,'right');
+  // 读数
+  var RX=660;
+  box(g,RX-12,Y0-4,W-RX-14,Y1-Y0+42,10,'#0d141c',C.line);
+  txt(g,'τ = '+tau.toFixed(2),RX+4,Y0+24,C.txt,18,700);
+  txt(g,'单次散射',RX+4,Y0+56,C.dim,11.5);
+  txt(g,Math.exp(-tau).toFixed(4),RX+4,Y0+80,C.am,20,700);
+  txt(g,'三阶近似',RX+4,Y0+118,C.dim,11.5);
+  txt(g,multi(tau).toFixed(4),RX+4,Y0+142,C.cy,20,700);
+  txt(g,'（曲线已按 τ=0 归一）',RX+4,Y0+172,C.dim,10.5);
+  txt(g,'厚云内部不再死黑',RX+4,Y0+200,C.gr,12.5,700);
+});
+
+/* ========== 10. 云时域累积 ========== */
+var tcW=220,tcH=104;
+var tcBase=document.createElement('canvas'); tcBase.width=tcW; tcBase.height=tcH;
+(function(){
+  var c=tcBase.getContext('2d'), img=c.createImageData(tcW,tcH), d=img.data;
+  for(var y=0;y<tcH;y++) for(var x=0;x<tcW;x++){
+    var u=x/tcW, v=y/tcH;
+    var n=fbm(u*4.2+2.3, v*3.1+1.1);
+    var dome=1-Math.abs(v-0.58)*2.6;
+    var blob=0.55*vn(u*3.1+5.2,v*2.3+8.4)+0.45*n;
+    var dens=sstep(0.50,0.74, blob*0.72+dome*0.28);
+    var lit=sstep(0.04,0.62, 1-v)*0.75+0.25*sstep(0.4,0.8,fbm(u*7+1.1,v*6+3.3));
+    var r=lerp(24,244,Math.pow(dens*lit,0.85)), gg=lerp(36,246,Math.pow(dens*lit,0.82)), b=lerp(52,250,Math.pow(dens*lit,0.8));
+    var o=(y*tcW+x)*4; d[o]=r; d[o+1]=gg; d[o+2]=b; d[o+3]=255;
+  }
+  c.putImageData(img,0,0);
+})();
+var tcNoise=document.createElement('canvas'); tcNoise.width=tcW; tcNoise.height=tcH;
+var tcAcc=document.createElement('canvas'); tcAcc.width=tcW; tcAcc.height=tcH;
+var tcNoiseC=tcNoise.getContext('2d'), tcAccC=tcAcc.getContext('2d');
+var tcBaseData=tcBase.getContext('2d').getImageData(0,0,tcW,tcH).data;
+var tcNImg=tcNoiseC.createImageData(tcW,tcH), tcAImg=tcAccC.createImageData(tcW,tcH);
+var tcFrame=0, tcAccData=new Float32Array(tcW*tcH*3), tcLast=0;
+function tcStep(){
+  var nd=tcNImg.data, ad=tcAImg.data, w=0.92;
+  for(var i=0,j=0;i<tcW*tcH;i++,j+=4){
+    var k=1+(Math.random()-0.5)*1.15;
+    var r=Math.min(255,Math.max(0,tcBaseData[j]*k)), g2=Math.min(255,Math.max(0,tcBaseData[j+1]*k)), b=Math.min(255,Math.max(0,tcBaseData[j+2]*k));
+    nd[j]=r; nd[j+1]=g2; nd[j+2]=b; nd[j+3]=255;
+    var p=i*3;
+    if(tcFrame===0){ tcAccData[p]=r; tcAccData[p+1]=g2; tcAccData[p+2]=b; }
+    else { tcAccData[p]=tcAccData[p]*w+r*(1-w); tcAccData[p+1]=tcAccData[p+1]*w+g2*(1-w); tcAccData[p+2]=tcAccData[p+2]*w+b*(1-w); }
+    ad[j]=tcAccData[p]; ad[j+1]=tcAccData[p+1]; ad[j+2]=tcAccData[p+2]; ad[j+3]=255;
+  }
+  tcNoiseC.putImageData(tcNImg,0,0); tcAccC.putImageData(tcAImg,0,0);
+  tcFrame++; if(tcFrame>=140) tcFrame=0;
+}
+run('cv-cloudtemporal',function(g,W,H,t){
+  g.fillStyle=C.bg; g.fillRect(0,0,W,H);
+  if(t-tcLast>0.05){ tcStep(); tcLast=t; }
+  var PW=Math.min(390,(W-70)/2), PH=Math.round(PW*tcH/tcW), PY=48;
+  var LX=34, RX=W-34-PW;
+  box(g,LX-4,PY-4,PW+8,PH+8,6,'#0a1118',C.line);
+  box(g,RX-4,PY-4,PW+8,PH+8,6,'#0a1118',C.line);
+  g.imageSmoothingEnabled=true;
+  g.drawImage(tcNoise,0,0,tcW,tcH,LX,PY,PW,PH);
+  g.drawImage(tcAcc,0,0,tcW,tcH,RX,PY,PW,PH);
+  txt(g,'① 单帧：每像素只采 1/2 或 1/4 光线',LX,32,C.am,13,700);
+  txt(g,'② 时域累积：feedback = 0.92',RX,32,C.cy,13,700);
+  txt(g,'第 '+tcFrame+' 帧',RX+PW,32+0,C.txt,12.5,700,'right');
+  // 进度条
+  var bw=W-68, bx=34, by=H-20;
+  box(g,bx,by,bw,7,4,'#131c26',null);
+  box(g,bx,by,bw*(tcFrame/140),7,4,C.cy,null);
+  txt(g,'收敛曲线：噪声 σ ∝ √((1−w)/(1+w))，约 30~50 帧后肉眼稳定（引擎里 age 上限 64 帧，并用邻域方差裁剪兜底）',bx,by-8,C.dim,11.5);
+});
+
+})();
+</script>
+</main>
+</body>
+</html>

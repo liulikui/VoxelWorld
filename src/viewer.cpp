@@ -778,7 +778,7 @@ public:
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_QUIT) return int(message.wParam);
                 if ((message.message == WM_KEYDOWN || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10)) &&
-                    !comboOwnsKeyboard(message.hwnd) &&
+                    (message.wParam == VK_F11 || !comboOwnsKeyboard(message.hwnd)) &&
                     key(message.wParam, (message.lParam & (1L << 30)) == 0)) continue;
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -4989,6 +4989,10 @@ private:
             requestTerrainUpdate(view.eye);
             return true;
         }
+        if (first && code == VK_F11 && !(GetKeyState(VK_CONTROL) & 0x8000)) {
+            toggleFullscreen();
+            return true;
+        }
         if (first && ((code >= VK_F5 && code <= VK_F12) || code == VK_DELETE ||
                       (code == 'S' && (GetKeyState(VK_CONTROL) & 0x8000)))) {
             modelCommand(code);
@@ -5111,10 +5115,63 @@ private:
         return true;
     }
 
+    void setUiControlsVisible(bool visible) {
+        const int cmd = visible ? SW_SHOW : SW_HIDE;
+        for (HWND button : buttons_) if (button) ShowWindow(button, cmd);
+        for (const auto& control : combos_) {
+            if (control.label) ShowWindow(control.label, cmd);
+            if (control.field) ShowWindow(control.field, cmd);
+        }
+        for (HWND button : footerButtons_) if (button) ShowWindow(button, cmd);
+        if (footerText_) ShowWindow(footerText_, cmd);
+    }
+
+    void toggleFullscreen() {
+        if (!window_ || !viewport_) return;
+        if (!fullscreen_) {
+            windowedStyle_ = GetWindowLongPtrW(window_, GWL_STYLE);
+            windowedExStyle_ = GetWindowLongPtrW(window_, GWL_EXSTYLE);
+            windowedPlacement_.length = sizeof(WINDOWPLACEMENT);
+            GetWindowPlacement(window_, &windowedPlacement_);
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            GetMonitorInfoW(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST), &monitor);
+            fullscreen_ = true;
+            setUiControlsVisible(false);
+            SetWindowLongPtrW(window_, GWL_STYLE,
+                              windowedStyle_ & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU));
+            SetWindowLongPtrW(window_, GWL_EXSTYLE,
+                              windowedExStyle_ & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+            SetWindowPos(window_, HWND_TOP,
+                         monitor.rcMonitor.left, monitor.rcMonitor.top,
+                         monitor.rcMonitor.right - monitor.rcMonitor.left,
+                         monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+                         SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            arrange();
+            SetFocus(viewport_);
+        } else {
+            fullscreen_ = false;
+            SetWindowLongPtrW(window_, GWL_STYLE, windowedStyle_);
+            SetWindowLongPtrW(window_, GWL_EXSTYLE, windowedExStyle_);
+            SetWindowPlacement(window_, &windowedPlacement_);
+            SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            setUiControlsVisible(true);
+            arrange();
+            repaintButtons();
+            updateFooter();
+            SetFocus(viewport_);
+        }
+    }
+
     void arrange() {
         if (!viewport_) return;
         RECT client{};
         GetClientRect(window_, &client);
+        if (fullscreen_) {
+            MoveWindow(viewport_, 0, 0, client.right, client.bottom, TRUE);
+            return;
+        }
         int x = 12, y = 9;
         for (int i = 0; i < int(buttons_.size()); ++i) {
             const int width = toolbarButtons[i].width;
@@ -5179,7 +5236,7 @@ private:
     }
 
     void refreshFooterText(bool resetScroll = false) {
-        if (!footerText_) return;
+        if (!footerText_ || fullscreen_) return;
         // A live update must not destroy a selected range while it is copied.
         DWORD selectionStart = 0, selectionEnd = 0;
         SendMessageW(footerText_, EM_GETSEL, reinterpret_cast<WPARAM>(&selectionStart), reinterpret_cast<LPARAM>(&selectionEnd));
@@ -5488,15 +5545,16 @@ private:
         if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
             << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits | Ctrl+0: Orbit -> Ctrl+6 (60s descent)";
         controls << L"\r\nTrajectories: Ctrl+T manager UI | Ctrl+R start/stop & save recording | Space pause | Esc stop";
-        controls << L"\r\nF2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure"
+        controls << L"\r\nF11: fullscreen (hide UI & taskbar) | F2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure"
                  << L"\r\nCtrl+Y: Sky Light | Ctrl+G: render debug | Ctrl+O: overdraw"
                  << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
-                 << L"\r\nF11 pick path endpoints | F12 clear path | Ctrl+Shift+C: CPU chart | Ctrl+Shift+G: GPU chart"
+                 << L"\r\nCtrl+F11 pick path endpoints | F12 clear path | Ctrl+Shift+C: CPU chart | Ctrl+Shift+G: GPU chart"
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
+        if (fullscreen_) return;
         RECT footer{};
         GetClientRect(window_, &footer);
         footer.top = std::max(0L, footer.bottom - footerHeight);
@@ -5560,6 +5618,7 @@ private:
         if (cameraTitle_ == title && cameraValues_ == text) return;
         cameraTitle_ = title;
         cameraValues_ = std::move(text);
+        if (fullscreen_) return;
         const auto panel = cameraPanelRect();
         InvalidateRect(window_, &panel, FALSE);
     }
@@ -5570,6 +5629,10 @@ private:
         RECT client{};
         GetClientRect(window_, &client);
         FillRect(dc, &paintInfo.rcPaint, background_);
+        if (fullscreen_) {
+            EndPaint(window_, &paintInfo);
+            return;
+        }
         SelectObject(dc, font_);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(220, 231, 243));
@@ -5767,6 +5830,10 @@ private:
     Planet planet_;
     int method_, pending_{}, rangeDebugLod_{};
     HWND window_{}, viewport_{};
+    bool fullscreen_{};
+    WINDOWPLACEMENT windowedPlacement_{sizeof(WINDOWPLACEMENT)};
+    LONG_PTR windowedStyle_{};
+    LONG_PTR windowedExStyle_{};
     std::array<HWND, toolbarButtons.size()> buttons_{};
     std::array<ToolbarCombo, TerrainStyle - Density + 1> combos_{};
     std::array<HWND, FooterPageCount> footerButtons_{};
