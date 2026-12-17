@@ -770,7 +770,9 @@ AnimationSystem::AnimationSystem(int maxThreads) : maxThreads_(maxThreads) {
 }
 
 AnimationStats AnimationSystem::updatePalettes(std::vector<AnimatedInstance>& instances, double dt) const {
+#if VOXEL_PROFILING
     const auto start = Clock::now();
+#endif
     AnimationStats stats{};
     stats.activeInstances = instances.size();
     stats.workerThreads = maxThreads_;
@@ -790,13 +792,17 @@ AnimationStats AnimationSystem::updatePalettes(std::vector<AnimatedInstance>& in
         });
     });
 
+#if VOXEL_PROFILING
     stats.updateMs = milliseconds(start);
+#endif
     return stats;
 }
 
 AnimationStats AnimationSystem::update(std::vector<AnimatedInstance>& instances, double dt,
                                        std::vector<Vertex>& outVertices) const {
+#if VOXEL_PROFILING
     const auto start = Clock::now();
+#endif
     AnimationStats stats{};
     stats.activeInstances = instances.size();
     stats.workerThreads = maxThreads_;
@@ -826,7 +832,9 @@ AnimationStats AnimationSystem::update(std::vector<AnimatedInstance>& instances,
         });
     });
 
+#if VOXEL_PROFILING
     stats.updateMs = milliseconds(start);
+#endif
     return stats;
 }
 

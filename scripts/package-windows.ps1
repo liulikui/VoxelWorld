@@ -9,7 +9,8 @@
 param(
     [string]$BuildDir,
     [string]$OutDir,
-    [ValidateSet('Release', 'Debug')]
+    [string]$DependencyDirectory,
+    [ValidateSet('Release', 'Debug', 'Publish')]
     [string]$Configuration = 'Release',
     [switch]$Build,
     [switch]$Zip,
@@ -23,9 +24,10 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $repo 'build-windows-native' }
 $BuildDir = [IO.Path]::GetFullPath($BuildDir)
+if (!$DependencyDirectory) { $DependencyDirectory = Join-Path $BuildDir 'dependencies' }
 
 if (-not $OutDir) {
-    $suffix = if ($Configuration -eq 'Debug') { 'VoxelWorld-Debug' } else { 'VoxelWorld' }
+    $suffix = if ($Configuration -eq 'Debug') { 'VoxelWorld-Debug' } elseif ($Configuration -eq 'Publish') { 'VoxelWorld-Publish' } else { 'VoxelWorld' }
     $OutDir = Join-Path (Join-Path $repo 'dist') $suffix
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
@@ -33,10 +35,13 @@ $OutDir = [IO.Path]::GetFullPath($OutDir)
 $binDir = Join-Path $BuildDir $Configuration
 $viewerExe = Join-Path $binDir 'VoxelWorldViewer.exe'
 $modelViewerExe = Join-Path $binDir 'VoxelModelViewer.exe'
+$perfExe = Join-Path $binDir 'VoxelPerfViewer.exe'
+$withPerf = $Configuration -ne 'Publish' -and !(Select-String -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt') -Pattern '^VOXEL_ENABLE_PROFILING:BOOL=(OFF|FALSE|0|NO)$' -Quiet)
 $cliExe = Join-Path $binDir 'voxel_world.exe'
 
-if ($Build -or -not (Test-Path -LiteralPath $viewerExe)) {
+if ($Build -or ($withPerf -and !(Test-Path -LiteralPath $perfExe)) -or -not (Test-Path -LiteralPath $viewerExe)) {
     $targets = @('VoxelWorldViewer', 'VoxelModelViewer')
+    if ($withPerf) { $targets += 'VoxelPerfViewer' }
     if ($IncludeCli) { $targets += 'voxel_world' }
     Write-Host "Building $($targets -join ', ') ($Configuration)..."
     & cmake --build $BuildDir --config $Configuration --target @targets
@@ -47,6 +52,9 @@ if (-not (Test-Path -LiteralPath $viewerExe)) {
     throw "Cannot find built executable: $viewerExe"
 }
 
+if ($NoClean -and !$withPerf -and (Test-Path -LiteralPath (Join-Path $OutDir 'VoxelPerfViewer.exe'))) {
+    throw 'Choose a new Publish directory or remove -NoClean to avoid bundling a stale profiler.'
+}
 if (-not $NoClean -and (Test-Path -LiteralPath $OutDir)) {
     Remove-Item -LiteralPath $OutDir -Recurse -Force
 }
@@ -54,6 +62,11 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 # 1. Executables (statically linked against CRT, OpenVDB, oneTBB, Imath, Bullet + embedded DXBC shaders)
 Copy-Item -LiteralPath $viewerExe -Destination $OutDir -Force
+if ($withPerf) {
+    Copy-Item -LiteralPath $perfExe -Destination $OutDir -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'capture-nvidia.ps1') -Destination $OutDir -Force
+    Copy-Item -LiteralPath (Join-Path $repo 'docs/performance.md') -Destination $OutDir -Force
+}
 if (Test-Path -LiteralPath $modelViewerExe) {
     Copy-Item -LiteralPath $modelViewerExe -Destination $OutDir -Force
 }
@@ -61,7 +74,7 @@ if ($IncludeCli -and (Test-Path -LiteralPath $cliExe)) {
     Copy-Item -LiteralPath $cliExe -Destination $OutDir -Force
 }
 if ($IncludePdb) {
-    foreach ($exePath in @($viewerExe, $modelViewerExe, $cliExe)) {
+    foreach ($exePath in @($viewerExe, $modelViewerExe, $perfExe, $cliExe)) {
         $pdbPath = [IO.Path]::ChangeExtension($exePath, '.pdb')
         if ((Test-Path -LiteralPath $pdbPath) -and (Test-Path -LiteralPath (Join-Path $OutDir (Split-Path -Leaf $exePath)))) {
             Copy-Item -LiteralPath $pdbPath -Destination $OutDir -Force
@@ -99,9 +112,9 @@ $licenseCandidates = @(
     @{ Src = (Join-Path $repo 'third_party\MANN-NOTICE.txt');                                       Dst = 'MANN-NOTICE.txt' },
     @{ Src = (Join-Path $repo 'third_party\VTK-Copyright.txt');                                     Dst = 'VTK-Copyright.txt' },
     @{ Src = (Join-Path $BuildDir '_deps\bullet-src\LICENSE.txt');                                  Dst = 'Bullet-LICENSE.txt' },
-    @{ Src = (Join-Path $BuildDir 'dependencies\sources\openvdb-13.0.0\LICENSE');                   Dst = 'OpenVDB-LICENSE.txt' },
-    @{ Src = (Join-Path $BuildDir 'dependencies\sources\oneTBB-2022.3.0\LICENSE.txt');              Dst = 'oneTBB-LICENSE.txt' },
-    @{ Src = (Join-Path $BuildDir 'dependencies\sources\Imath-3.2.1\LICENSE.md');                   Dst = 'Imath-LICENSE.md' }
+    @{ Src = (Join-Path $DependencyDirectory 'sources\openvdb-13.0.0\LICENSE');                   Dst = 'OpenVDB-LICENSE.txt' },
+    @{ Src = (Join-Path $DependencyDirectory 'sources\oneTBB-2022.3.0\LICENSE.txt');              Dst = 'oneTBB-LICENSE.txt' },
+    @{ Src = (Join-Path $DependencyDirectory 'sources\Imath-3.2.1\LICENSE.md');                   Dst = 'Imath-LICENSE.md' }
 )
 foreach ($item in $licenseCandidates) {
     if (Test-Path -LiteralPath $item.Src) {

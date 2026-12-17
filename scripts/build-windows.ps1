@@ -5,7 +5,7 @@ param(
     [string]$SourceDirectory,
     [string]$BulletArchive,
     [switch]$Test,
-    [ValidateSet('Debug', 'Release')]
+    [ValidateSet('Debug', 'Release', 'Publish')]
     [string]$Configuration = 'Release'
 )
 
@@ -14,7 +14,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 if (!$BuildDir) { $BuildDir = Join-Path $repo 'build-windows-native' }
 $BuildDir = [IO.Path]::GetFullPath($BuildDir)
 if (!$OutDir) {
-    $distribution = if ($Configuration -eq 'Debug') { 'dist-debug' } else { 'dist' }
+    $distribution = if ($Configuration -eq 'Debug') { 'dist-debug' } elseif ($Configuration -eq 'Publish') { 'dist-publish' } else { 'dist' }
     $OutDir = Join-Path $BuildDir $distribution
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
@@ -104,7 +104,7 @@ Build-Dependency 'openvdb' 'openvdb-13.0.0' `
                        '-DUSE_BLOSC=OFF','-DUSE_ZLIB=OFF','-DUSE_IMATH_HALF=ON','-DUSE_EXPLICIT_INSTANTIATION=OFF')
 
 if ($BulletArchive) { $BulletArchive = [IO.Path]::GetFullPath($BulletArchive) }
-& $cmake -S $repo -B $BuildDir @visualStudio '-DCMAKE_CONFIGURATION_TYPES=Debug;Release' `
+& $cmake -S $repo -B $BuildDir @visualStudio '-DCMAKE_CONFIGURATION_TYPES=Debug;Release;Publish' `
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' `
     "-DCMAKE_PREFIX_PATH=$vdb;$tbb;$imath" '-DOPENVDB_USE_STATIC_LIBS=ON' `
     "-DTBB_DIR=$(Join-Path $tbb 'lib/cmake/TBB')" "-DImath_DIR=$(Join-Path $imath 'lib/cmake/Imath')" `
@@ -113,7 +113,15 @@ if ($BulletArchive) { $BulletArchive = [IO.Path]::GetFullPath($BulletArchive) }
     "-DOpenVDB_openvdb_LIBRARY=$(Join-Path $vdb 'lib/libopenvdb.lib')" `
     "-DVOXEL_OPENVDB_DEBUG_LIBRARY=$(Join-Path $vdb 'lib/libopenvdb_d.lib')" "-DVOXEL_BULLET_ARCHIVE=$BulletArchive"
 Assert-NativeSuccess 'Configure VoxelWorld'
-& $cmake --build $BuildDir --config $Configuration --parallel $jobs
+$targets = @()
+if ($Configuration -eq 'Publish') {
+    $targets = @('--target', 'VoxelWorldViewer', 'VoxelModelViewer', 'voxel_world')
+    if ($Test) {
+        $targets += @('voxel_terrain_sampling', 'voxel_terrain_mesh_reuse', 'voxel_ecology',
+                      'voxel_animation_test', 'voxel_model_navigation', 'voxel_gpu_precision', 'voxel_material_atlas')
+    }
+}
+& $cmake --build $BuildDir --config $Configuration --parallel $jobs @targets
 Assert-NativeSuccess "Build VoxelWorld ($Configuration)"
 & $cmake --install $BuildDir --config $Configuration --prefix $OutDir
 Assert-NativeSuccess "Install VoxelWorld ($Configuration)"

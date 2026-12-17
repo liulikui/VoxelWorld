@@ -1,4 +1,6 @@
 #include "dx12_renderer.hpp"
+#include "perf_capture.hpp"
+#include <cstdio>
 #include "precompiled_shaders.hpp"
 #include "shaders.hpp"
 #include "shadow_cascades.hpp"
@@ -32,7 +34,9 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT buffers = 2;
+#if VOXEL_PROFILING
 constexpr UINT gpuTimingQueryCount = 11;
+#endif
 constexpr DXGI_FORMAT pixelFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT depthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr DXGI_FORMAT hdrFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -289,9 +293,11 @@ struct Dx12Renderer::Impl {
             require(factory->EnumWarpAdapter(IID_PPV_ARGS(adapter.GetAddressOf())), "Find Direct3D 12 WARP adapter");
             require(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())), "Create Direct3D 12 WARP device");
         }
+#if VOXEL_PROFILING
         ComPtr<IDXGIAdapter1> actualAdapter;
         if (SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&actualAdapter))))
             actualAdapter.As(&memoryAdapter);
+#endif
         ComPtr<IDXGIFactory5> factory5;
         BOOL tearing = FALSE;
         if (SUCCEEDED(factory.As(&factory5)) && SUCCEEDED(factory5->CheckFeatureSupport(
@@ -359,10 +365,11 @@ struct Dx12Renderer::Impl {
         createCloudTextureView(nullptr,1,true,cloudWeatherSrv);
         if (!studio) uploadCloudTexture(cloudNoiseJob.get(),false,6,cloudNoise);
         createTerrainMaterials(planeMaterialJob.get(), solidMaterialJob.get(), surfaceLibraryJob.get());
+#if VOXEL_PROFILING
         D3D12_QUERY_HEAP_DESC materialQueries{};
-        materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=gpuTimingQueryCount;
+        materialQueries.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;materialQueries.Count=maxTimingQueries;
         require(device->CreateQueryHeap(&materialQueries,IID_PPV_ARGS(&materialTimestamps)),"Create material timing queries");
-        const auto readHeap=heap(D3D12_HEAP_TYPE_READBACK);const auto queryBytes=buffer(gpuTimingQueryCount*sizeof(UINT64));
+        const auto readHeap=heap(D3D12_HEAP_TYPE_READBACK);const auto queryBytes=buffer(maxTimingQueries*sizeof(UINT64));
         require(device->CreateCommittedResource(&readHeap,D3D12_HEAP_FLAG_NONE,&queryBytes,D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr,IID_PPV_ARGS(&materialTimestampReadback)),"Create material timing readback");
         require(queue->GetTimestampFrequency(&timestampFrequency),"Get GPU timestamp frequency");
@@ -392,6 +399,7 @@ struct Dx12Renderer::Impl {
                 }
             }
         }
+#endif
     }
 
     ~Impl() {
@@ -1235,12 +1243,17 @@ struct Dx12Renderer::Impl {
         ecologyUploadPending = true;
     }
 
+#if VOXEL_PROFILING
+    #include "renderer_perf.inl"
+#endif
     bool submitCopyQueue(bool copyTerrain, bool drawPlants, bool copySkinned) {
         const bool copyEcoInput = drawPlants && ecologyUploadPending;
         if (!copyTerrain && !drawPlants && !copySkinned) return false;
         require(copyAllocator->Reset(), "Reset copy allocator");
         require(copyList->Reset(copyAllocator.Get(), nullptr), "Reset copy command list");
+#if VOXEL_PROFILING
         if (copyTimestamps) copyList->EndQuery(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+#endif
         if (copyTerrain) {
             copyTerrainPages(terrainPages);
             copyTerrainPages(stagedTerrainPages);
@@ -1264,37 +1277,65 @@ struct Dx12Renderer::Impl {
         if (drawPlants) {
             copyList->CopyBufferRegion(ecologyArgs.Get(), 0, ecologyTemplate.Get(), 0, ecologyArgsBytes);
         }
+#if VOXEL_PROFILING
         if (copyTimestamps) {
             copyList->EndQuery(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
             copyList->ResolveQueryData(copyTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, copyTimestampReadback.Get(), 0);
         }
+#endif
         require(copyList->Close(), "Close copy command list");
         ID3D12CommandList* cmds[]{copyList.Get()};
+#if VOXEL_PROFILING
+        perfSubmit(perf::Copy,copyQueue.Get(),copyQueueTimingSupported ? copyTimestampFrequency : 0);
+#endif
         copyQueue->ExecuteCommandLists(1, cmds);
         ++copyFenceValue;
+#if VOXEL_PROFILING
+        perfSignal(trace,perf::Copy,copyFenceValue);
+#endif
         require(copyQueue->Signal(copyFence.Get(), copyFenceValue), "Signal copy queue fence");
         return true;
     }
 
     bool submitComputeQueue(bool drawPlants, bool waitForCopy) {
         if (!drawPlants) return false;
+#if VOXEL_PROFILING
+        if (waitForCopy) perfWait(perf::Compute,perf::Copy,copyFenceValue);
+#endif
         if (waitForCopy) require(computeQueue->Wait(copyFence.Get(), copyFenceValue), "Compute queue wait on copy queue");
         require(computeAllocator->Reset(), "Reset compute allocator");
         require(computeList->Reset(computeAllocator.Get(), nullptr), "Reset compute command list");
+#if VOXEL_PROFILING
         computeList->EndQuery(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+#endif
         computeList->SetComputeRootSignature(root.Get());
         computeList->SetComputeRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
         computeList->SetComputeRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         computeList->SetComputeRootUnorderedAccessView(7, ecologyArgs->GetGPUVirtualAddress());
         computeList->SetComputeRootUnorderedAccessView(8, ecologyVisible->GetGPUVirtualAddress());
         computeList->SetPipelineState(ecologyCull.Get());
+#if VOXEL_PROFILING
+        if (trace) {
+            trace->cullThreads=UINT64((ecologyCount+127)/128)*128;
+            if (trace->flags & 1) perfEvent(computeList.Get(),perf::PassCount);
+        }
+#endif
         computeList->Dispatch((ecologyCount + 127) / 128, 1, 1);
+#if VOXEL_PROFILING
+        if (trace && (trace->flags & 1)) computeList->EndEvent();
         computeList->EndQuery(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
         computeList->ResolveQueryData(computeTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, computeTimestampReadback.Get(), 0);
+#endif
         require(computeList->Close(), "Close compute command list");
         ID3D12CommandList* cmds[]{computeList.Get()};
+#if VOXEL_PROFILING
+        perfSubmit(perf::Compute,computeQueue.Get(),computeTimestampFrequency);
+#endif
         computeQueue->ExecuteCommandLists(1, cmds);
         ++computeFenceValue;
+#if VOXEL_PROFILING
+        perfSignal(trace,perf::Compute,computeFenceValue);
+#endif
         require(computeQueue->Signal(computeFence.Get(), computeFenceValue), "Signal compute queue fence");
         return true;
     }
@@ -1342,19 +1383,39 @@ struct Dx12Renderer::Impl {
         } else {
             constexpr UINT bucketCommands = ecologyMeshTiers * plantKinds;
             constexpr UINT64 ditherOffset = UINT64(bucketCommands) * sizeof(EcologyDrawCommand);
+#if VOXEL_PROFILING
+            if (!countFragments) perfBoundary(perf::Opaque,true);
+#endif
             list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
                                    wireframe ? ecologyWireframeOpaque.Get() : ecologyDrawOpaque.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), 0, nullptr, 0);
+#if VOXEL_PROFILING
+            if (!countFragments) {
+                perfBoundary(perf::Opaque,false);
+                perfBoundary(perf::Dither,true);
+            }
+#endif
             list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
                                    wireframe ? ecologyWireframe.Get() : ecologyDraw.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), ditherOffset, nullptr, 0);
+#if VOXEL_PROFILING
+            if (!countFragments) perfBoundary(perf::Dither,false);
+#endif
         }
     }
 
     void waitFence(ID3D12Fence* targetFence, UINT64 value, const char* label) {
         if (!targetFence || targetFence->GetCompletedValue() >= value) return;
+#if VOXEL_PROFILING
+        if (trace) {
+            trace->cpuFence=value;
+            trace->cpuProducer=targetFence==fence.Get() ? perf::Direct : targetFence==computeFence.Get() ? perf::Compute : perf::Copy;
+            trace->cpuWait.start=perf::now();
+        }
+#endif
         require(targetFence->SetEventOnCompletion(value, completed), label);
         if (WaitForSingleObject(completed, 15000) != WAIT_OBJECT_0) throw std::runtime_error("Direct3D 12 frame timed out");
+        PERF_STAMP(cpuWait.end);
     }
 
     void wait() {
@@ -1364,6 +1425,9 @@ struct Dx12Renderer::Impl {
         if (!hadWork) return;
         if (submitted) {
             ++lastFence;
+#if VOXEL_PROFILING
+            if (pendingFrame) perfSignal(pendingFrame->capture,perf::Direct,lastFence);
+#endif
             require(queue->Signal(fence.Get(), lastFence), "Signal frame fence");
             waitFence(fence.Get(), lastFence, "Wait for frame fence");
             submitted = false;
@@ -1612,6 +1676,7 @@ struct Dx12Renderer::Impl {
         report << "gbuffer_geometry_pixels=" << lastDiagnostics.geometryPixels
                << "\nrender_width=" << renderWidth << "\nrender_height=" << renderHeight
                << "\ndisplay_width=" << width << "\ndisplay_height=" << height
+#if VOXEL_PROFILING
                << "\ngpu_frame_ms=" << lastMaterialTiming.totalMs
                << "\ngpu_upload_ms=" << lastMaterialTiming.uploadMs
                << "\ngpu_csm_ms=" << lastMaterialTiming.shadowMs
@@ -1629,6 +1694,7 @@ struct Dx12Renderer::Impl {
                << "\ngpu_lighting_ms=" << lastMaterialTiming.lightingMs
                << "\nvsync_enabled=" << lastMaterialTiming.vsyncEnabled
                << "\ntearing_enabled=" << lastMaterialTiming.tearingEnabled
+#endif
                << "\ngpu_memory_available=" << memory.available
                << "\ngpu_memory_usage_bytes=" << memory.usage
                << "\ngpu_memory_budget_bytes=" << memory.budget
@@ -1654,6 +1720,7 @@ struct Dx12Renderer::Impl {
         if (lastDiagnostics.invalidValues) throw std::runtime_error("Pipeline validation found invalid GPU values");
     }
 
+#if VOXEL_PROFILING
     void enableCloudGpuTiming() {
         D3D12_QUERY_HEAP_DESC queries{};
         queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; queries.Count = 4;
@@ -1664,24 +1731,34 @@ struct Dx12Renderer::Impl {
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&cloudTimestampReadback)), "Create cloud timestamp readback");
         require(queue->GetTimestampFrequency(&timestampFrequency), "Get direct-queue timestamp frequency");
     }
+#endif
 
     struct PendingFrame {
+#if VOXEL_PROFILING
+        perf::Frame* capture;
         double presentMs;
         bool copiedTerrain, copiedSkinned, vsyncEnabled, tearingEnabled, atlasEnabled, cloudTiming, cloudAccumulation;
         bool copyQueueUsed, computeQueueUsed;
         unsigned stormCacheUpdates;
+#else
+        bool copiedTerrain, copiedSkinned;
+#endif
     };
 
     void completeFrame() {
         if (!pendingFrame) return;
+#if VOXEL_PROFILING
         const auto waitStart = Clock::now();
+#endif
         wait();
         const PendingFrame frame = *pendingFrame;
         pendingFrame.reset();
+#if VOXEL_PROFILING
         lastMaterialTiming.presentMs = frame.presentMs;
         lastMaterialTiming.fenceWaitMs = milliseconds(waitStart);
         lastMaterialTiming.vsyncEnabled=frame.vsyncEnabled;
         lastMaterialTiming.tearingEnabled=frame.tearingEnabled;
+#endif
         if (frame.copiedTerrain) {
             // The fence has completed every copy. Keep the draw buffer, release
             // the upload heap instead of retaining a second copy of all terrain.
@@ -1704,6 +1781,7 @@ struct Dx12Renderer::Impl {
                 }
             }
         }
+#if VOXEL_PROFILING
         lastCloudTiming = {};
         if (frame.atlasEnabled) {
             void* data=nullptr;const D3D12_RANGE read{0,256},noWrites{0,0};
@@ -1715,9 +1793,10 @@ struct Dx12Renderer::Impl {
         lastMaterialTiming.atlasBytes=atlasCapacity+UINT64(atlasResolution)*atlasResolution*20;
         lastMaterialTiming.materialBytes=terrainMaterialBytes+surfaceEditCapacity;
         {
-            void* data=nullptr;const D3D12_RANGE read{0,gpuTimingQueryCount*sizeof(UINT64)},noWrites{0,0};
+            void* data=nullptr;const D3D12_RANGE read{0,maxTimingQueries*sizeof(UINT64)},noWrites{0,0};
             require(materialTimestampReadback->Map(0,&read,&data),"Read material timestamps");
             const auto* ticks=static_cast<const UINT64*>(data);const double ms=1000.0/double(timestampFrequency);
+            if (frame.capture) readPerf(*frame.capture,ticks);
             lastMaterialTiming.geometryMs=(ticks[1]-ticks[0])*ms;lastMaterialTiming.atlasMs=(ticks[2]-ticks[1])*ms;
             lastMaterialTiming.materialMs=(ticks[3]-ticks[2])*ms;lastMaterialTiming.lightingMs=(ticks[4]-ticks[3])*ms;
             lastMaterialTiming.frameMs=(ticks[5]-ticks[0])*ms;
@@ -1729,6 +1808,7 @@ struct Dx12Renderer::Impl {
                 void* cData=nullptr;const D3D12_RANGE cRead{0,2*sizeof(UINT64)};
                 require(computeTimestampReadback->Map(0,&cRead,&cData),"Read compute timestamps");
                 const auto* cTicks=static_cast<const UINT64*>(cData);
+                if (frame.capture) frame.capture->queue[perf::Compute].ticks={cTicks[0],cTicks[1]};
                 if (cTicks[1]>=cTicks[0]) lastMaterialTiming.computeQueueMs=(cTicks[1]-cTicks[0])*(1000.0/double(computeTimestampFrequency));
                 computeTimestampReadback->Unmap(0,&noWrites);
             }
@@ -1736,6 +1816,7 @@ struct Dx12Renderer::Impl {
                 void* kData=nullptr;const D3D12_RANGE kRead{0,2*sizeof(UINT64)};
                 require(copyTimestampReadback->Map(0,&kRead,&kData),"Read copy timestamps");
                 const auto* kTicks=static_cast<const UINT64*>(kData);
+                if (frame.capture) frame.capture->queue[perf::Copy].ticks={kTicks[0],kTicks[1]};
                 if (kTicks[1]>=kTicks[0]) lastMaterialTiming.copyQueueMs=(kTicks[1]-kTicks[0])*(1000.0/double(copyTimestampFrequency));
                 copyTimestampReadback->Unmap(0,&noWrites);
             }
@@ -1761,15 +1842,21 @@ struct Dx12Renderer::Impl {
             if (frame.stormCacheUpdates) lastCloudTiming.stormCacheMs=double(ticks[3]-ticks[0])*toMilliseconds;
             cloudTimestampReadback->Unmap(0, &noWrites);
         }
+#endif
     }
 
     void draw(const Camera& camera, const std::vector<Vertex>& vertices, const std::filesystem::path& capture, bool inspectPipeline) {
         // One submitted frame may overlap the next CPU simulation. Finish it
         // before reusing the allocator, upload buffers, descriptors or queries.
+#if VOXEL_PROFILING
         const auto completeStart = Clock::now();
+#endif
         completeFrame();
+#if VOXEL_PROFILING
         const double completeMs = milliseconds(completeStart);
         const auto afterCompleteStart = Clock::now();
+#endif
+        PERF_STAMP(cpu[perf::Record].start);
         const double fadeProgress=retiringTerrain.empty()?1:milliseconds(terrainFadeStart)/terrainTransitionMs;
         if (fadeProgress>=1) retiringTerrain.clear();
         const unsigned weight=retiringTerrain.empty()?0:unsigned(std::clamp(fadeProgress*65535,1.0,65534.0));
@@ -1815,11 +1902,17 @@ struct Dx12Renderer::Impl {
         const bool cloudAccumulation = settings.taaEnabled && settings.cloudsEnabled && settings.cloudTemporalEnabled;
         const UINT historyWrite = temporalFrame & 1u, historyRead = 1 - historyWrite;
         historyViews(historyRead, historyWrite, settings.taaEnabled, cloudAccumulation);
+#if VOXEL_PROFILING
         const auto uploadObjStart = Clock::now();
+#endif
+        PERF_STAMP(cpu[perf::Upload].start);
         uploadPreviousObjects(vertices, camera);
         upload(objects, vertices);
         flushSkinnedInstances();
+#if VOXEL_PROFILING
+        PERF_STAMP(cpu[perf::Upload].end);
         const double uploadObjMs = milliseconds(uploadObjStart);
+#endif
         prepareSurfaceEdits(camera);
         FrameConstants frame{};
         frame.debugLighting[0]=float(settings.renderDebug);
@@ -2078,13 +2171,25 @@ struct Dx12Renderer::Impl {
         frameUpload->Unmap(0, nullptr);
         const bool copiedTerrain = terrainCopiesPending;
         const bool copiedSkinned = skinnedCopiesPending;
+#if VOXEL_PROFILING
+        if (trace) {
+            preparePerf();
+            trace->width=renderWidth;
+            trace->height=renderHeight;
+            trace->csmResolution=frame.shadow[0]>0 ? shadowResolution : 0;
+            trace->candidates=drawPlants ? ecologyCount : 0;
+        }
+#endif
         const bool copyQueueUsed = submitCopyQueue(copiedTerrain, drawPlants, copiedSkinned);
         const bool computeQueueUsed = submitComputeQueue(drawPlants, copyQueueUsed);
         require(allocator->Reset(), "Reset command allocator");
         require(list->Reset(allocator.Get(), nullptr), "Reset command list");
         // Queries 6/7 bracket the full Direct queue frame; 8 separates setup from CSM.
         // Keep queries 0..5 unchanged for existing material benchmark comparisons.
+#if VOXEL_PROFILING
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,6);
+        perfBoundary(perf::Setup,true);
+#endif
         list->SetGraphicsRootSignature(root.Get());
         ID3D12DescriptorHeap* heaps[]{srv.Get()}; list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootConstantBufferView(0, frameUpload->GetGPUVirtualAddress());
@@ -2135,7 +2240,11 @@ struct Dx12Renderer::Impl {
             }
         };
         // Four conventional-depth CSM layers; scene depth remains reverse Z.
+#if VOXEL_PROFILING
+        perfBoundary(perf::Setup,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,8);
+        perfBoundary(perf::Shadows,true);
+#endif
         if (frame.shadow[0] > 0 || inspectPipeline) {
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             const D3D12_VIEWPORT shadowViewport{0,0,float(shadowResolution),float(shadowResolution),0,1};
@@ -2146,13 +2255,25 @@ struct Dx12Renderer::Impl {
                 const auto dsvHandle = depthTarget(i + 1);
                 list->OMSetRenderTargets(0, nullptr, FALSE, &dsvHandle);
                 list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+#if VOXEL_PROFILING
+                perfBoundary(perf::Cascade0+i,true);
+#endif
                 list->SetGraphicsRoot32BitConstant(1, i, 0);
                 if (frame.shadow[0] > 0) {
                     list->SetPipelineState(weight?shadowTransitionPipeline.Get():shadowPipeline.Get());
                     geometry(casters[i], i < 2 || !capture.empty() || inspectPipeline);
                     if (i < 3) drawSkinned(true, false);
+#if VOXEL_PROFILING
+                    if (drawPlants && i<2) perfBoundary(perf::PlantShadow0+i,true);
+#endif
                     if (drawPlants && i < 2) drawEcology(true, false, i);
+#if VOXEL_PROFILING
+                    if (drawPlants && i<2) perfBoundary(perf::PlantShadow0+i,false);
+#endif
                 }
+#if VOXEL_PROFILING
+                perfBoundary(perf::Cascade0+i,false);
+#endif
             }
             transition(*list.Get(), shadows.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
@@ -2161,7 +2282,11 @@ struct Dx12Renderer::Impl {
         const D3D12_VIEWPORT displayViewport{0,0,float(width),float(height),0,1};
         const D3D12_RECT displayScissor{0,0,LONG(width),LONG(height)};
         list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
+#if VOXEL_PROFILING
+        perfBoundary(perf::Shadows,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
+        perfBoundary(perf::Ground,true);
+#endif
         // Geometry/material pass.
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2183,7 +2308,11 @@ struct Dx12Renderer::Impl {
         list->SetPipelineState(camera.wireframe ? wireframePipeline.Get() :
                               weight?surfaceTransitionPipeline.Get():surfacePipeline.Get()); geometry(visible);
         drawSkinned(false, camera.wireframe);
+#if VOXEL_PROFILING
+        perfBoundary(perf::Ground,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,9);
+        perfBoundary(perf::Plants,true);
+#endif
         if (drawPlants) drawEcology(false, false, 0, camera.wireframe);
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2200,7 +2329,11 @@ struct Dx12Renderer::Impl {
             if (drawPlants) drawEcology(false,true);
             transition(*list.Get(),fragmentCounts.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+#if VOXEL_PROFILING
+        perfBoundary(perf::Plants,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,1);
+        perfBoundary(perf::Atlas,true);
+#endif
         std::vector<AtlasBatch> atlasBatches;
         if(settings.materialAtlas!=MaterialAtlas::Off) {
             UINT base=0;
@@ -2213,7 +2346,11 @@ struct Dx12Renderer::Impl {
             append(objects.view,objects.count,objects.resource.Get(),false);
             prepareMaterialAtlas(atlasBatches,settings);
         }
+#if VOXEL_PROFILING
+        perfBoundary(perf::Atlas,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,2);
+        perfBoundary(perf::Shade,true);
+#endif
         if(settings.materialAtlas!=MaterialAtlas::Off)shadeMaterialAtlas(atlasBatches);
         list->RSSetViewports(1,&viewport);list->RSSetScissorRects(1,&scissor);
         transition(*list.Get(),materialColor.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2223,11 +2360,19 @@ struct Dx12Renderer::Impl {
         list->SetPipelineState(settings.materialAtlas==MaterialAtlas::Off?materialPipeline.Get():atlasResolvePipeline.Get());list->DrawInstanced(3,1,0,0);
         transition(*list.Get(),materialColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(),materialNormal.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+#if VOXEL_PROFILING
+        perfBoundary(perf::Shade,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
+        perfBoundary(perf::Clouds,true);
+#endif
         if (settings.cloudsEnabled) {
+#if VOXEL_PROFILING
             if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+#endif
             if (stormCacheDirty) updateStormOpticalCache(stormCacheDirty);
+#if VOXEL_PROFILING
             if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,3);
+#endif
             transition(*list.Get(), cloudLight.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             transition(*list.Get(), cloudDepth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const D3D12_VIEWPORT cloudViewport{0, 0, frame.cloudRender[2], frame.cloudRender[3], 0, 1};
@@ -2238,7 +2383,9 @@ struct Dx12Renderer::Impl {
             list->SetPipelineState(cloudPipeline.Get()); list->DrawInstanced(3, 1, 0, 0);
             transition(*list.Get(), cloudLight.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             transition(*list.Get(), cloudDepth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+#if VOXEL_PROFILING
             if (cloudTimestamps) list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+#endif
             if (cloudAccumulation) {
                 transition(*list.Get(), cloudColor[historyWrite].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 transition(*list.Get(), cloudMetadata[historyWrite].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2248,19 +2395,29 @@ struct Dx12Renderer::Impl {
                 transition(*list.Get(), cloudColor[historyWrite].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 transition(*list.Get(), cloudMetadata[historyWrite].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             }
+#if VOXEL_PROFILING
             if (cloudTimestamps) {
                 list->EndQuery(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
                 list->ResolveQueryData(cloudTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, cloudTimestampReadback.Get(), 0);
             }
+#endif
             list->RSSetViewports(1, &viewport); list->RSSetScissorRects(1, &scissor);
         }
+#if VOXEL_PROFILING
+        perfBoundary(perf::Clouds,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,10);
+        perfBoundary(perf::Deferred,true);
+#endif
         // Linear HDR lighting, sky and aerial perspective share one HDR target.
         transition(*list.Get(), hdr.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const auto hdrTarget = target(buffers + 2);
         list->OMSetRenderTargets(1, &hdrTarget, FALSE, nullptr);
         list->SetPipelineState(lightingPipeline.Get()); list->DrawInstanced(3, 1, 0, 0);
+#if VOXEL_PROFILING
+        perfBoundary(perf::Deferred,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,4);
+        perfBoundary(perf::Post,true);
+#endif
         if (clipmapLines.count) {
             list->SetGraphicsRoot32BitConstant(1, 0, 1);
             list->SetPipelineState(linePipeline.Get());
@@ -2285,7 +2442,10 @@ struct Dx12Renderer::Impl {
         list->OMSetRenderTargets(1, &backTarget, FALSE, nullptr);
         list->SetPipelineState(settings.renderDebug==RenderDebug::Off?tonePipeline.Get():renderDebugPipeline.Get());
         list->DrawInstanced(3, 1, 0, 0);
+#if VOXEL_PROFILING
+        perfBoundary(perf::Post,false);
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,7);
+#endif
         Readback screenshot, hdrRead, depthRead, normalRead, cloudRead, temporalRead, rawCloudMetadataRead, resolvedCloudMetadataRead, motionRead;
         std::array<Readback, 4> shadowRead;
         ComPtr<ID3D12Resource> ecologyReadback;
@@ -2311,18 +2471,36 @@ struct Dx12Renderer::Impl {
             for (UINT i = 0; i < shadowCascadeCount; ++i)
                 shadowRead[i] = copyReadback(shadows.Get(), i, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+#if VOXEL_PROFILING
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,5);
-        list->ResolveQueryData(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,gpuTimingQueryCount,materialTimestampReadback.Get(),0);
+        list->ResolveQueryData(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0,gpuTimingQueryCount+(trace ? detailUsed : 0),materialTimestampReadback.Get(),0);
+        if (trace) resolvePerf();
+#endif
         transition(*list.Get(), back[index].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         const auto closeResult=list->Close();checkValidation();
         require(closeResult, "Close draw command list");
+#if VOXEL_PROFILING
+        if (computeQueueUsed) perfWait(perf::Direct,perf::Compute,computeFenceValue);
+        else if (copyQueueUsed) perfWait(perf::Direct,perf::Copy,copyFenceValue);
+#endif
         if (computeQueueUsed) require(queue->Wait(computeFence.Get(), computeFenceValue), "Direct queue wait on compute queue");
         else if (copyQueueUsed) require(queue->Wait(copyFence.Get(), copyFenceValue), "Direct queue wait on copy queue");
+#if VOXEL_PROFILING
+        perfSubmit(perf::Direct,queue.Get(),timestampFrequency);
+#endif
         ID3D12CommandList* commands[]{list.Get()}; queue->ExecuteCommandLists(1, commands); submitted = true;
+#if VOXEL_PROFILING
+        PERF_STAMP(cpu[perf::Record].end);
         const double recordTotalMs = milliseconds(afterCompleteStart);
+#endif
         const UINT presentFlags=!settings.vsyncEnabled && swapFlags?DXGI_PRESENT_ALLOW_TEARING:0;
+#if VOXEL_PROFILING
         const auto presentStart = Clock::now();
+#endif
+        PERF_STAMP(cpu[perf::Present].start);
         const HRESULT presented = swap->Present(settings.vsyncEnabled ? 1 : 0, presentFlags);
+#if VOXEL_PROFILING
+        PERF_STAMP(cpu[perf::Present].end);
         const double presentMs = milliseconds(presentStart);
         lastCpuTiming = RendererCpuTiming{
             completeMs,
@@ -2331,10 +2509,13 @@ struct Dx12Renderer::Impl {
             presentMs,
             visible.size()
         };
-        pendingFrame = PendingFrame{presentMs, copiedTerrain, copiedSkinned, settings.vsyncEnabled, presentFlags != 0,
+        pendingFrame = PendingFrame{trace, presentMs, copiedTerrain, copiedSkinned, settings.vsyncEnabled, presentFlags != 0,
                                     settings.materialAtlas != MaterialAtlas::Off,
                                     cloudTimestamps && settings.cloudsEnabled, cloudAccumulation,
                                     copyQueueUsed, computeQueueUsed, stormCacheUpdates};
+#else
+        pendingFrame=PendingFrame{copiedTerrain,copiedSkinned};
+#endif
         require(presented, "Present frame");
         ecologyPickReady = drawPlants;
         if (!pipelineFrames || !capture.empty() || inspectPipeline) completeFrame();
@@ -2378,12 +2559,14 @@ struct Dx12Renderer::Impl {
 
     GpuMemoryInfo ownerMemoryInfo() const {
         GpuMemoryInfo result;
+#if VOXEL_PROFILING
         if (!memoryAdapter) return result;
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
         if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)) && info.Budget)
             result={info.CurrentUsage,info.Budget,true,false};
         else if (SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,&info)) && info.Budget)
             result={info.CurrentUsage,info.Budget,true,true};
+#endif
         return result;
     }
 
@@ -2391,12 +2574,17 @@ struct Dx12Renderer::Impl {
     bool warp{}, submitted{}, debugLayer{}, pipelineFrames{};
     std::optional<PendingFrame> pendingFrame;
     UINT swapFlags{};
+#if VOXEL_PROFILING
     ComPtr<IDXGIAdapter3> memoryAdapter;
+#endif
     RenderDiagnostics lastDiagnostics;
+#if VOXEL_PROFILING
     CloudGpuTiming lastCloudTiming;
     MaterialGpuTiming lastMaterialTiming;
+    ComPtr<ID3D12Resource> materialTimestampReadback,atlasReadback;
     ComPtr<ID3D12QueryHeap> materialTimestamps;
-    ComPtr<ID3D12Resource> materialTimestampReadback,materialColor,materialNormal;
+#endif
+    ComPtr<ID3D12Resource> materialColor,materialNormal;
     std::array<ComPtr<ID3D12Resource>,4> terrainMaterials;
     ComPtr<ID3D12Resource> surfaceGaussian,surfaceInverse,surfaceEditBuffer;
     UINT64 surfaceEditCapacity{};
@@ -2408,10 +2596,12 @@ struct Dx12Renderer::Impl {
     UINT64 terrainMaterialBytes{};
     UINT64 atlasCapacity{};UINT atlasResolution{};
     D3D12_RESOURCE_STATES atlasScratchState{D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-    ComPtr<ID3D12Resource> atlasScratch,atlasConstants,atlasReadback,atlasColor,atlasNormal,atlasDepth,triangleIds;
+    ComPtr<ID3D12Resource> atlasScratch,atlasConstants,atlasColor,atlasNormal,atlasDepth,triangleIds;
+#if VOXEL_PROFILING
     UINT64 timestampFrequency{};
     ComPtr<ID3D12QueryHeap> cloudTimestamps;
     ComPtr<ID3D12Resource> cloudTimestampReadback;
+#endif
     UINT width{}, height{}, renderWidth{}, renderHeight{}, rtvSize{}, dsvSize{}, srvSize{}, shadowResolution{};
     std::optional<std::array<UINT,2>> captureResolution;
     UINT64 lastFence{};
@@ -2422,10 +2612,12 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12GraphicsCommandList> computeList, copyList;
     ComPtr<ID3D12Fence> computeFence, copyFence;
     UINT64 computeFenceValue{}, copyFenceValue{};
+#if VOXEL_PROFILING
     ComPtr<ID3D12QueryHeap> computeTimestamps, copyTimestamps;
     ComPtr<ID3D12Resource> computeTimestampReadback, copyTimestampReadback;
     UINT64 computeTimestampFrequency{}, copyTimestampFrequency{};
     bool copyQueueTimingSupported{};
+#endif
     ComPtr<IDXGISwapChain3> swap;
     ComPtr<ID3D12DescriptorHeap> rtv, dsv, srv;
     ComPtr<ID3D12InfoQueue> infoQueue;
@@ -2675,7 +2867,9 @@ struct Dx12Renderer::Impl {
     std::unordered_map<std::uint64_t, std::pair<std::size_t, std::size_t>> prevMotionRanges, nextMotionRanges;
     std::vector<Vec> prevMotionPositions, nextMotionPositions;
     std::vector<std::array<float, 4>> scratchMotionOut;
+#if VOXEL_PROFILING
     RendererCpuTiming lastCpuTiming{};
+#endif
 };
 
 Dx12Renderer::Dx12Renderer(HWND target, bool forceWarp, bool debug, Mode mode)
@@ -2799,9 +2993,24 @@ void Dx12Renderer::setClipmapLines(const std::vector<Vertex>& lines) {
 }
 void Dx12Renderer::setShadowResolution(int resolution) { impl_->setShadowResolution(resolution); }
 void Dx12Renderer::resetTemporalHistory() { impl_->resetHistory(); }
+#if VOXEL_PROFILING
+void Dx12Renderer::describePerfDevice(perf::Header& h) const {
+    DXGI_ADAPTER_DESC1 desc{};
+    if (impl_->memoryAdapter && SUCCEEDED(impl_->memoryAdapter->GetDesc1(&desc))) {
+        WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,h.adapter,sizeof(h.adapter),nullptr,nullptr);
+        h.dedicatedBytes=desc.DedicatedVideoMemory;
+        h.vendor=desc.VendorId;
+        h.device=desc.DeviceId;
+    }
+}
+void Dx12Renderer::setPerfFrame(perf::Frame* frame) { impl_->trace=frame; }
+void Dx12Renderer::drainPerfFrame() { impl_->completeFrame(); }
+#endif
 void Dx12Renderer::enableCloudGpuTiming() {
+#if VOXEL_PROFILING
     impl_->completeFrame();
     impl_->enableCloudGpuTiming();
+#endif
 }
 void Dx12Renderer::setMaterialEdits(const std::vector<SurfaceMaterialEdit>& edits) {
     for(const auto& edit:edits)if(!std::isfinite(edit.center.x) || !std::isfinite(edit.center.y) || !std::isfinite(edit.center.z) ||
@@ -2817,7 +3026,11 @@ void Dx12Renderer::draw(const Camera& camera, const std::vector<Vertex>& objects
     impl_->draw(camera, objects, capture, inspectPipeline);
 }
 RenderDiagnostics Dx12Renderer::diagnostics() const { return impl_->lastDiagnostics; }
+#if VOXEL_PROFILING
 CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return impl_->lastCloudTiming; }
+#else
+CloudGpuTiming Dx12Renderer::cloudGpuTiming() const { return {}; }
+#endif
 void Dx12Renderer::prepareCloudWeather(TerrainPreset terrain,std::uint64_t seed) {
     impl_->prepareCloudWeather({terrain,seed});
 }
@@ -2827,8 +3040,16 @@ std::optional<CloudWeatherInfo> Dx12Renderer::cloudWeatherInfo(TerrainPreset ter
     info.visibility=impl_->cloudWeatherVisibility();
     return info;
 }
+#if VOXEL_PROFILING
 MaterialGpuTiming Dx12Renderer::materialGpuTiming() const { return impl_->lastMaterialTiming; }
+#else
+MaterialGpuTiming Dx12Renderer::materialGpuTiming() const { return {}; }
+#endif
+#if VOXEL_PROFILING
 RendererCpuTiming Dx12Renderer::cpuTiming() const { return impl_->lastCpuTiming; }
+#else
+RendererCpuTiming Dx12Renderer::cpuTiming() const { return {}; }
+#endif
 GpuMemoryInfo Dx12Renderer::gpuMemoryInfo() const {
     return impl_->ownerMemoryInfo();
 }

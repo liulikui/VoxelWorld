@@ -11,6 +11,9 @@
 
 namespace voxel {
 
+#if VOXEL_PROFILING
+namespace perf { struct Frame; struct Header; }
+#endif
 struct AlpineAtmosphereRegion {
     Vec up, across, along;
     double phase, span, floor, bend;
@@ -128,6 +131,11 @@ public:
     void setClipmapLines(const std::vector<Vertex>& lines);
     void setShadowResolution(int resolution);
     void resetTemporalHistory();
+#if VOXEL_PROFILING
+    void describePerfDevice(perf::Header& header) const;
+    void setPerfFrame(perf::Frame* frame);
+    void drainPerfFrame();
+#endif
     void enableCloudGpuTiming();
     void prepareCloudWeather(TerrainPreset terrain, std::uint64_t seed);
     std::optional<CloudWeatherInfo> cloudWeatherInfo(TerrainPreset terrain, std::uint64_t seed) const;

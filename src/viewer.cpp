@@ -1,6 +1,9 @@
 #include "dx12_renderer.hpp"
+#include "perf_capture.hpp"
+#if VOXEL_PROFILING
 #include "cpu_profiler_window.hpp"
 #include "gpu_profiler_window.hpp"
+#endif
 #include "voxel_wildlife.hpp"
 #include "voxel_birds.hpp"
 #include "cloud_noise.hpp"
@@ -43,11 +46,18 @@ constexpr wchar_t viewportClass[] = L"VoxelWorldViewport";
 constexpr int footerHeight = 152;
 constexpr int cameraPanelWidth = 340;
 constexpr int cameraPanelHeight = 108;
+#if VOXEL_PROFILING
 enum FooterPage { FooterOverview, FooterLod, FooterMemory, FooterRendering, FooterControls, FooterPageCount };
 constexpr int footerCommandFirst = 400;
 constexpr std::array<const wchar_t*, FooterPageCount> footerPageLabels{
     L"Overview", L"LOD", L"Memory", L"Rendering", L"Controls"};
 constexpr std::array<int, FooterPageCount> footerPageWidths{88, 52, 82, 100, 88};
+#else
+enum FooterPage { FooterOverview, FooterLod, FooterRendering, FooterControls, FooterPageCount };
+constexpr int footerCommandFirst = 400;
+constexpr std::array<const wchar_t*, FooterPageCount> footerPageLabels{L"Overview", L"LOD", L"Rendering", L"Controls"};
+constexpr std::array<int, FooterPageCount> footerPageWidths{88,52,100,88};
+#endif
 constexpr double pi = 3.14159265358979323846;
 constexpr double dt = 1.0 / 60.0;
 constexpr double defaultSurfaceDistance = 12.0;
@@ -66,7 +76,11 @@ Key terrainPage(Key chunk) {
 }
 
 enum Command { Mesh = 1, Grid, Dag, Vdb, View, Tint, Pause, Drop, Reset, Ranges, Wireframe, Atmosphere, FreeView, SurfaceFree, Shadows, Clouds,
-               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap, CpuStats, GpuStats, Trajectories, Density = 100, CameraTarget, TerrainStyle };
+               RangeSettings, GraphicsSettings, InvokerOptions, UseClipmap,
+#if VOXEL_PROFILING
+               CpuStats, GpuStats, PerfCapture,
+#endif
+               Trajectories, Density = 100, CameraTarget, TerrainStyle };
 
 struct ToolbarButton { const wchar_t* label; int width; };
 constexpr std::array<ToolbarButton, Trajectories> toolbarButtons{{
@@ -75,7 +89,10 @@ constexpr std::array<ToolbarButton, Trajectories> toolbarButtons{{
     {L"Ranges [K]", 84}, {L"Wireframe [F2]", 116}, {L"Atmosphere [H]", 128}, {L"Free [C]", 92}, {L"Planet Free [U]", 124}, {L"Shadows [J]", 108},
     {L"Clouds [V]", 100},
     {L"LOD ranges...", 112}, {L"Render settings...", 136}, {L"Invoker settings...", 144}, {L"3D Clipmap", 108},
-    {L"CPU stats", 82}, {L"GPU stats", 82}, {L"Trajectories...", 112}
+#if VOXEL_PROFILING
+    {L"CPU stats", 82}, {L"GPU stats", 82}, {L"Perf capture", 112},
+#endif
+    {L"Trajectories...", 112}
 }};
 
 enum class FlightRoute { Forest, Alpine, Cloud };
@@ -109,8 +126,13 @@ struct Options {
     RenderSettings render;
     std::filesystem::path captures;
     FlightExport flightExport;
+#if VOXEL_PROFILING
+    std::filesystem::path perfPath;
+    std::uint64_t perfFrames{}, perfInvoker{};
+    bool perfMarkers{};
     std::filesystem::path streamProfile;
     std::filesystem::path gorgeProfile;
+#endif
     std::filesystem::path birdCloseupCapture;
     std::filesystem::path saveOrbitToCtrl6;
     std::filesystem::path replayTrajectory;
@@ -374,8 +396,20 @@ Options readOptions() {
             else if (mode != L"svdag") throw std::invalid_argument("--dag-encoding requires svdag, ssvdag or scomdag");
         }
         else if (option == L"--show-ranges") result.showRanges = true;
+#if VOXEL_PROFILING
+        else if (option == L"--perf-capture") result.perfPath = next();
+        else if (option == L"--perf-frames") {
+            result.perfFrames=integer();
+            if (!result.perfFrames) throw std::invalid_argument("Expected a positive frame count");
+        }
+        else if (option == L"--perf-invoker") {
+            result.perfInvoker=integer();
+            if (!result.perfInvoker) throw std::invalid_argument("Invoker numbers start at 1");
+        }
+        else if (option == L"--perf-markers") result.perfMarkers=true;
         else if (option == L"--profile-stream") result.streamProfile = next();
         else if (option == L"--profile-gorge") result.gorgeProfile = next();
+#endif
         else if (option == L"--capture-bird-closeup") result.birdCloseupCapture = next();
         else if (option == L"--model-scene") result.modelScene = next();
         else if (option == L"--model-spacing") result.modelSpacing = parseVoxelDensity(next());
@@ -435,6 +469,15 @@ Options readOptions() {
                    !renderOption(cloudTemporalParameters) && !renderOption(hdrParameters))
             throw std::invalid_argument("Unknown viewer option");
     }
+#if VOXEL_PROFILING
+    if (result.perfInvoker>std::uint64_t(result.invoker.count))
+        throw std::invalid_argument("--perf-invoker exceeds the invoker count");
+    if (result.perfPath.empty() && (result.perfFrames || result.perfMarkers || result.perfInvoker))
+        throw std::invalid_argument("Performance options require --perf-capture FILE");
+    if (!result.perfPath.empty() && (!result.captures.empty() || result.flightExport.enabled ||
+        !result.birdCloseupCapture.empty() || !result.saveOrbitToCtrl6.empty() || result.cloudFlight))
+        throw std::invalid_argument("Use performance capture in interactive mode");
+#endif
     // Resolve terrain defaults after parsing so explicit flags win regardless
     // of whether they appear before or after --terrain.
     if (result.ecologyCaptures || result.meadowCaptures) {
@@ -568,8 +611,10 @@ public:
         }
     }
     ~App() {
+#if VOXEL_PROFILING
         gpuProfiler_.reset();
         cpuProfiler_.reset();
+#endif
         birds_.reset();
         wildlife_.reset();
         ecology_.reset();
@@ -611,6 +656,9 @@ public:
         };
         const std::wstring title = L"VoxelWorld v" + wideAscii(VOXEL_APP_VERSION) + L" (" + wideAscii(VOXEL_GIT_SHA) +
                                    L")  |  Planet collision viewer";
+#if VOXEL_PROFILING
+        normalTitle=title;
+#endif
         window_ = CreateWindowExW(0, windowClass, title.c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                    screen.left + (screen.right - screen.left - width) / 2,
                                    screen.top + (screen.bottom - screen.top - height) / 2,
@@ -644,8 +692,10 @@ public:
         ShowWindow(window_, show);
         UpdateWindow(window_);
         renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, opts_.d3dDebug || !opts_.captures.empty());
+#if VOXEL_PROFILING
         gpuProfiler_ = std::make_unique<GpuProfilerWindow>(window_);
         cpuProfiler_ = std::make_unique<CpuProfilerWindow>(window_);
+#endif
         if (opts_.render.cloudsEnabled && opts_.render.cloudSeaStrength>0)
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
@@ -654,6 +704,48 @@ public:
     }
 
     int run() {
+        const int code=runLoop();
+#if VOXEL_PROFILING
+        stopPerf();
+#endif
+        return code;
+    }
+
+private:
+#if VOXEL_PROFILING
+    void startPerf(const std::filesystem::path& path) {
+        recording=std::make_unique<perf::Recorder>(path,*renderer_,opts_.seed,opts_.perfMarkers);
+        SetWindowTextW(buttons_[PerfCapture-1],L"Stop capture");
+        SetWindowTextW(window_,(L"REC  |  "+path.wstring()+L"  |  Ctrl+Shift+P to stop").c_str());
+        repaintButtons();
+    }
+    void stopPerf() {
+        if (!recording) return;
+        trace=nullptr;
+        recording->finish(*renderer_);
+        recording.reset();
+        SetWindowTextW(buttons_[PerfCapture-1],L"Perf capture");
+        SetWindowTextW(window_,normalTitle.c_str());
+        repaintButtons();
+    }
+    void togglePerf() {
+        if (recording) { stopPerf(); return; }
+        wchar_t path[MAX_PATH]=L"VoxelWorld.vperf";
+        OPENFILENAMEW dialog{};
+        dialog.lStructSize=sizeof(dialog);
+        dialog.hwndOwner=window_;
+        dialog.lpstrFilter=L"Voxel performance (*.vperf)\0*.vperf\0";
+        dialog.lpstrFile=path;
+        dialog.nMaxFile=MAX_PATH;
+        dialog.lpstrDefExt=L"vperf";
+        dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;
+        if (GetSaveFileNameW(&dialog)) {
+            try { startPerf(path); }
+            catch (const std::exception& e) { MessageBoxA(window_,e.what(),"Cannot start capture",MB_ICONERROR); }
+        }
+    }
+#endif
+    int runLoop() {
         if (opts_.flightExport.enabled) return exportFlight();
         if (opts_.alpineFlightCaptures) return captureAlpineFlight();
         if (opts_.alpineCliffCapture) return captureAlpineCliff();
@@ -699,6 +791,7 @@ public:
         if (opts_.stormCaptures || opts_.stormFormCaptures) return captureCloudStorm();
         if (!opts_.captures.empty()) return captureAll();
         renderer_->setFramePipelining(true);
+#if VOXEL_PROFILING
         std::ofstream profile, gorgeProfile;
         int profileFrame = 0;
         double profileSeconds = 0;
@@ -709,6 +802,7 @@ public:
                        "lod0_covered,lod_update_ms,plan_ms,sample_cpu_ms,lod0_headroom_m,rolled_invoker,rolled_lod\n";
             selectCameraTarget(1);
         }
+#endif
         if (!opts_.birdCloseupCapture.empty() && opts_.terrain == TerrainPreset::Ecology && birds_) {
             renderer_->setFramePipelining(false);
             const Vec site = planet_.surface(planet_.ecologySite(Biome::Grassland));
@@ -752,6 +846,7 @@ public:
             drawTerrain(view, {}, opts_.birdCloseupCapture);
             return 0;
         }
+#if VOXEL_PROFILING
         if (!opts_.gorgeProfile.empty() && opts_.terrain == TerrainPreset::Ecology) {
             const auto [view, ground] = alpineView(0);
             moveEcologyView(view, ground);
@@ -762,19 +857,27 @@ public:
                             "terrain_stream_ms,ecology_stream_ms,wildlife_ms,birds_ms,obj_upload_ms,"
                             "dx12_record_ms,ui_status_ms,other_cpu_ms,wolves,birds,dyn_verts,vis_pages\n";
         }
+#endif
         if (!opts_.replayTrajectory.empty()) {
             const auto poses = readFlightPoses(opts_.replayTrajectory);
             const Vec anchor = planet_.surface(unit(poses.back().eye));
             startTrajectory(poses, anchor, opts_.replayTrajectory.filename().wstring());
         }
+#if VOXEL_PROFILING
+        if (opts_.perfInvoker) selectCameraTarget(std::size_t(opts_.perfInvoker));
+        if (!opts_.perfPath.empty()) startPerf(opts_.perfPath);
         std::vector<ClipmapWindow> profiledWindows;
+#endif
         MSG message{};
         auto previous = Clock::now();
         auto lastFooterRefresh = previous;
         double accumulator = 0, streamElapsed = 0;
         while (!closed_) {
+#if VOXEL_PROFILING
+            const auto captureStart=recording ? perf::now() : 0;
             const auto frameStart = Clock::now();
             const auto msgStart = frameStart;
+#endif
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
                 if (message.message == WM_QUIT) return int(message.wParam);
                 if ((message.message == WM_KEYDOWN || (message.message == WM_SYSKEYDOWN && message.wParam == VK_F10)) &&
@@ -783,7 +886,9 @@ public:
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+#if VOXEL_PROFILING
             const double msgMs = milliseconds(msgStart);
+#endif
             if (closed_) break;
             if (pending_) {
                 const int value = std::exchange(pending_, 0);
@@ -797,9 +902,19 @@ public:
             const auto now = Clock::now();
             const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
             previous = now;
+#if VOXEL_PROFILING
+            if (recording) {
+                trace=recording->begin(captureStart ? captureStart : perf::now());
+                renderer_->setPerfFrame(trace);
+                trace->cpu[perf::Messages]={trace->wall.start,perf::now()};
+            }
+            PERF_STAMP(cpu[perf::Physics].start);
             const auto physicsStart = Clock::now();
+#endif
             if (trajectory_.active) advanceTrajectory(elapsed);
+#if VOXEL_PROFILING
             else if (profile.is_open()) moveInvoker(1, 0.25, elapsed, true);
+#endif
             else moveControlled(elapsed);
             if (!paused_) {
                 accumulator += elapsed;
@@ -809,41 +924,72 @@ public:
                 }
             }
             // The camera keeps moving while simulation is paused.
+#if VOXEL_PROFILING
+            PERF_STAMP(cpu[perf::Physics].end);
+            PERF_STAMP(cpu[perf::Terrain].start);
             const double physicsMs = milliseconds(physicsStart);
             const auto publishStart = Clock::now();
             double uploadMs = 0;
+#endif
             const auto published = world_->pollUpdate([&] {
+#if VOXEL_PROFILING
                 const auto start = Clock::now();
+#endif
                 const bool ready = stagePreparedTerrain(false);
+#if VOXEL_PROFILING
                 uploadMs = milliseconds(start);
+#endif
                 return ready;
             });
+#if VOXEL_PROFILING
             const double publicationMs = milliseconds(publishStart) - uploadMs;
             const auto terrainStart = Clock::now();
+#endif
             if (published) applyTerrain(*published, false);
             const Camera frameCamera = camera();
             if (recorder_.active) recordTrajectorySample(frameCamera, elapsed);
             trackClipmapMotion(frameCamera.eye, elapsed);
             streamElapsed += elapsed;
+#if VOXEL_PROFILING
             if ((streamElapsed >= dt || profile.is_open()) &&
+#else
+            if (streamElapsed >= dt &&
+#endif
                 requestTerrainUpdate(frameCamera.eye)) {
                 streamElapsed = 0;
             }
+#if VOXEL_PROFILING
+            PERF_STAMP(cpu[perf::Terrain].end);
+            PERF_STAMP(cpu[perf::Status].start);
             const double terrainMs = milliseconds(terrainStart) + uploadMs;
+#endif
             const auto statusStart = Clock::now();
+#if VOXEL_PROFILING
             fps_ = fps_ * 0.94 + 0.06 / std::max(0.001, elapsed);
+#endif
             if (statusStart - lastFooterRefresh >= std::chrono::milliseconds(250)) {
                 updateFooter();
                 lastFooterRefresh = statusStart;
             }
             updateCameraInfo(frameCamera);
+#if VOXEL_PROFILING
+            PERF_STAMP(cpu[perf::Status].end);
+            PERF_STAMP(cpu[perf::Objects].start);
             const double statusMs = milliseconds(statusStart);
             const auto buildObjStart = Clock::now();
+#endif
             buildObjects(elapsed);
+#if VOXEL_PROFILING
+            PERF_STAMP(cpu[perf::Objects].end);
             const double buildObjMs = milliseconds(buildObjStart);
+#endif
             const Camera drawCamera = controllingWolf_ ? camera() : frameCamera;
+#if VOXEL_PROFILING
             const auto drawStart = Clock::now();
+#endif
             drawTerrain(drawCamera, objects_);
+#if VOXEL_PROFILING
+            PERF_STAMP(wall.end);
             const double drawMs = milliseconds(drawStart);
             const double wallFrameMs = milliseconds(frameStart);
             const auto rCpu = renderer_->cpuTiming();
@@ -875,6 +1021,19 @@ public:
             cpuFrame.dynamicVertices = objects_.size();
             cpuFrame.visiblePages = rCpu.visiblePages;
             cpuFrame.vsyncEnabled = opts_.render.vsyncEnabled;
+            if (trace) {
+                trace->terrain=std::uint64_t(opts_.terrain);
+                trace->invokers=invokers_.size();
+                trace->selected=controlling_ ? selected_+1 : 0;
+                trace->wolves=cpuFrame.activeWolves;
+                trace->birds=cpuFrame.activeBirds;
+                trace->vertices=cpuFrame.dynamicVertices;
+                trace->pages=cpuFrame.visiblePages;
+                trace->vsync=cpuFrame.vsyncEnabled;
+                trace=nullptr;
+                const auto saved=recording->submit(*renderer_);
+                if (opts_.perfFrames && saved==opts_.perfFrames) return 0;
+            }
             if (cpuProfiler_) cpuProfiler_->push(cpuFrame, fps_);
             if (gpuProfiler_) gpuProfiler_->push(gpuT, fps_);
             if (gorgeProfile.is_open()) {
@@ -912,6 +1071,7 @@ public:
                 profileSeconds += elapsed;
                 if (profileSeconds >= 8) return 0;
             }
+#endif
         }
         return 0;
     }
@@ -1399,7 +1559,10 @@ private:
                 scene.alpineRegion=AlpineAtmosphereRegion{region->up,region->across,region->along,region->phase,
                                                          region->span,region->floor,region->bend};
         }
+#if VOXEL_PROFILING
+        PERF_STAMP(cpu[perf::Ecology].start);
         const auto ecoStart = Clock::now();
+#endif
         if (ecology_) {
             std::optional<Vec> cameraSurface;
             const auto bounds=planet_.elevationRange();
@@ -1418,7 +1581,10 @@ private:
                 }
             }
         }
+#if VOXEL_PROFILING
+        PERF_STAMP(cpu[perf::Ecology].end);
         lastEcologyStreamMs_ = milliseconds(ecoStart);
+#endif
         // World workers only read terrainPages_/chunks. Residency changes the
         // renderer and this separate set, so camera teleport works even while
         // the next CPU generation is still building.
@@ -1618,7 +1784,9 @@ private:
             streamMs_ = stats.updateMs;
             streamBuilt_ = stats.build.built;
         }
+#if VOXEL_PROFILING
         if (stats.sdfWorkerPeak) lastSdfWorkerPeak_ = stats.sdfWorkerPeak;
+#endif
         for (std::size_t i = 0; i < invokers_.size(); ++i) {
             groundOnTerrain(invokers_[i], invokerGround_[i]);
         }
@@ -1659,8 +1827,10 @@ private:
 
     void buildObjects(double wildlifeDt = 0.0) {
         objects_.clear();
+#if VOXEL_PROFILING
         lastWildlifeMs_ = 0.0;
         lastBirdsMs_ = 0.0;
+#endif
         if (surface_ || freeView_) {
             const Vec focus = freeView_ ? flight_.position() : invokers_[selected_];
             for (const auto& body : shapes_) {
@@ -1681,12 +1851,18 @@ private:
             skinnedInstances_.clear();
             skinnedBones_.clear();
             if (wildlife_) {
+#if VOXEL_PROFILING
+                PERF_STAMP(cpu[perf::Wildlife].start);
                 const auto wStart = Clock::now();
+#endif
                 // GPU Hardware Skinning (species 0 = Wolf): CPU computes only compact bone palettes!
                 const double wStep = (paused_ && !controllingWolf_) ? 0.0 : wildlifeDt;
                 wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, wStep,
                                                       skinnedInstances_, skinnedBones_);
+#if VOXEL_PROFILING
+                PERF_STAMP(cpu[perf::Wildlife].end);
                 lastWildlifeMs_ = milliseconds(wStart);
+#endif
                 if (selectedWolf_ && !wildlife_->findWolf(selectedWolf_)) {
                     selectedWolf_ = 0;
                     if (controllingWolf_) detachWolf(true);
@@ -1695,12 +1871,18 @@ private:
                 wildlifeStats_ = {};
             }
             if (birds_) {
+#if VOXEL_PROFILING
+                PERF_STAMP(cpu[perf::Birds].start);
                 const auto bStart = Clock::now();
+#endif
                 // GPU Hardware Skinning (species 1 = 3-LOD feathered raptor): appends directly into shared skinned buffers!
                 const Vec camEye = freeView_ ? flight_.position() : camera().eye;
                 birdStats_ = birds_->updateGpu(spawnSources, camEye, paused_ ? 0.0 : wildlifeDt,
                                                skinnedInstances_, skinnedBones_);
+#if VOXEL_PROFILING
+                PERF_STAMP(cpu[perf::Birds].end);
                 lastBirdsMs_ = milliseconds(bStart);
+#endif
             } else {
                 birdStats_ = {};
             }
@@ -4050,7 +4232,9 @@ private:
                     "sample_dag_bytes,world_dag_bytes,world_dag_branches,ecology_tiles,ecology_fading_tiles,ecology_instances\n";
         const auto checkpoint = [&](const char* phase, double elapsed) {
             PROCESS_MEMORY_COUNTERS_EX memory{};
+#if VOXEL_PROFILING
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+#endif
             const auto terrain = world_->terrainMemory();
             const auto* dag = world_->terrainDag();
             const auto* vegetation = ecology_ ? ecology_->snapshot() : nullptr;
@@ -4223,7 +4407,9 @@ private:
             return values[std::max<std::size_t>(1, std::size_t(std::ceil(values.size() * p))) - 1];
         };
         PROCESS_MEMORY_COUNTERS_EX memory{};
+#if VOXEL_PROFILING
         GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory));
+#endif
         measureStressModelCasts(modelPlacements);
         const auto finalModels = modelStats();
         const auto* ecology = ecology_ ? ecology_->snapshot() : nullptr;
@@ -4322,7 +4508,9 @@ private:
                 if (const auto published = world_->pollUpdate([&] { return stagePreparedTerrain(false); })) {
                     applyTerrain(*published, false);
                     PROCESS_MEMORY_COUNTERS memory{};
+#if VOXEL_PROFILING
                     GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+#endif
                     progress << number << ',' << milliseconds(start) << ','
                              << invokers_.size() << ','
                              << world_->hasFinestLod(invokerLodSources_[selected_]) << ','
@@ -4650,10 +4838,14 @@ private:
         } else if (command == UseClipmap) {
             opts_.clipmap = !opts_.clipmap;
             world_->setClipmapEnabled(opts_.clipmap);
+#if VOXEL_PROFILING
         } else if (command == CpuStats) {
             if (cpuProfiler_) cpuProfiler_->toggle();
         } else if (command == GpuStats) {
             if (gpuProfiler_) gpuProfiler_->toggle();
+        } else if (command == PerfCapture) {
+            togglePerf();
+#endif
         } else if (command == Trajectories) {
             openTrajectoryManager();
         } else if (command == Density) {
@@ -4973,6 +5165,12 @@ private:
     }
 
     bool key(WPARAM code, bool first) {
+#if VOXEL_PROFILING
+        if (code=='P' && (GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_SHIFT)&0x8000)) {
+            if (first) togglePerf();
+            return true;
+        }
+#endif
         if (first && opts_.terrain == TerrainPreset::Ecology && code == '0' &&
             (GetKeyState(VK_CONTROL) & 0x8000)) {
             toggleOrbitToCtrl6Trajectory();
@@ -5064,8 +5262,10 @@ private:
         }
         else if (code == 'G' && (GetKeyState(VK_CONTROL)&0x8000)) {
             if (GetKeyState(VK_SHIFT) & 0x8000) {
+#if VOXEL_PROFILING
                 if (gpuProfiler_) gpuProfiler_->toggle();
                 repaintButtons();
+#endif
             } else {
                 opts_.render.renderDebug=RenderDebug((unsigned(opts_.render.renderDebug)+1)%unsigned(RenderDebug::Count));
                 updateFooter();
@@ -5088,8 +5288,10 @@ private:
         }
         else if (code == 'C') {
             if ((GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+#if VOXEL_PROFILING
                 if (cpuProfiler_) cpuProfiler_->toggle();
                 repaintButtons();
+#endif
             } else if (!(GetKeyState(VK_CONTROL) & 0x8000)) {
                 action(FreeView);
             }
@@ -5312,7 +5514,9 @@ private:
              << (world_->hasFinestLod(invokerLodSources_[selected_]) ? L"" : L" (LOD0 pending)")
              << L"   |   " << triangles_ << L" triangles   |   " << shapes_.size() << L" bodies   |   "
              << std::fixed << std::setprecision(1) << streamMs_ << L" ms LOD update (" << streamBuilt_ << L" built)";
+#if VOXEL_PROFILING
         if (fps_ > 0) info << L"   |   " << std::setprecision(0) << fps_ << L" FPS";
+#endif
         if (paused_) info << L"   |   Paused";
         if (renderer_->isWarp()) info << L"   |   WARP";
         status_ = info.str();
@@ -5324,6 +5528,7 @@ private:
         lodLegend_ = legend.str();
 
         constexpr double mib = 1024.0 * 1024.0;
+#if VOXEL_PROFILING
         PROCESS_MEMORY_COUNTERS_EX process{};
         process.cb = sizeof(process);
         std::wostringstream processInfo;
@@ -5355,15 +5560,22 @@ private:
                     << L"   |   Metadata " << memory.metadata / mib;
         terrainMemory_ = terrainInfo.str();
         const auto gpu=renderer_->materialGpuTiming();
+#endif
         std::wostringstream fpsInfo;
+#if VOXEL_PROFILING
         if (fps_ > 0) fpsInfo << std::fixed << std::setprecision(0) << fps_ << L" FPS";
         else fpsInfo << L"-- FPS";
         fpsInfo << L" | CPU " << std::fixed << std::setprecision(2) << cpuLastMs_
                 << L" ms | GPU " << gpu.totalMs
                 << L" ms | VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off");
+#else
+        fpsInfo << L"VSync " << (opts_.render.vsyncEnabled ? L"On" : L"Off");
+#endif
         footerFps_ = fpsInfo.str();
 
+#if VOXEL_PROFILING
         const auto gpuMemory = renderer_->gpuMemoryInfo();
+#endif
         std::wostringstream overview;
         overview << terrainModeLabel();
         if (world_->clipmapEnabled() != opts_.clipmap) overview << L" (switching)";
@@ -5389,6 +5601,7 @@ private:
             overview << (progress->uploading ? L"Uploading " : L"Building ") << progress->elapsedMs << L" ms";
         else overview << L"Idle";
         if (streamMs_ > 0) overview << L" | Last " << streamMs_ << L" ms (" << streamBuilt_ << L" built)";
+#if VOXEL_PROFILING
         const auto sdf = world_->sdfThreadStatus();
         overview << L" | SDF build threads " << sdf.active << L"/" << sdf.limit << L" active (";
         if (sdf.requested) overview << L"requested " << sdf.requested;
@@ -5396,12 +5609,14 @@ private:
         overview << L", " << sdf.available << L" available";
         if (lastSdfWorkerPeak_) overview << L", last peak " << lastSdfWorkerPeak_;
         overview << L")";
+#endif
         overview << L"\r\nGeometry " << triangles_ << L" triangles | " << shapes_.size() << L" bodies | "
                  << std::defaultfloat << std::setprecision(6)
                  << L"Voxel step " << world_->voxelDensity() << L" m | LOD0 " << world_->lod0Cells()
                  << L" cells/edge (" << world_->lod0Cells() * world_->voxelDensity() << L" m side)";
         if (world_->lod0Cells() != lod0Cells_ || world_->voxelDensity() != opts_.voxelDensity)
             overview << L" | New range/step building (see LOD)";
+#if VOXEL_PROFILING
         const bool meshBackend = world_->clipmapEnabled() && methods[method_] == Method::Mesh;
         overview << std::fixed << std::setprecision(1) << L"\r\n"
                  << (meshBackend ? L"Mesh AABB " : L"Voxel data ") << (meshBackend ? memory.meshAabb : memory.fields) / mib
@@ -5413,6 +5628,7 @@ private:
             overview << (gpuMemory.shared ? L" | GPU shared " : L" | GPU local ")
                      << gpuMemory.usage / mib << L" / " << gpuMemory.budget / mib << L" MiB";
         else overview << L" | GPU memory N/A";
+#endif
         const auto* models = world_->models();
         if (!modelInstances_.empty()) {
             const auto resident = models ? std::count_if(models->instances().begin(), models->instances().end(),
@@ -5438,8 +5654,12 @@ private:
             if (wildlifeStats_.activeWolves) {
                 overview << L" | Wolves " << wildlifeStats_.activeWolves << L" (" << wildlifeStats_.activePacks << L" packs";
                 if (wildlifeStats_.dormantWolves) overview << L", " << wildlifeStats_.dormantWolves << L" idle-far";
+#if VOXEL_PROFILING
                 overview << L", anim " << wildlifeStats_.animation.updateMs << L" ms / "
                          << wildlifeStats_.animation.workerThreads << L"T)";
+#else
+                overview << L")";
+#endif
             }
             if (birdStats_.activeBirds) {
                 overview << L" | Birds " << birdStats_.activeBirds << L" (" << birdStats_.activeFlocks << L" flocks";
@@ -5475,6 +5695,7 @@ private:
             lodInfo << L"\r\nLeaf boundaries at LOD " << rangeDebugLod_ << L" [Shift+K]";
         footerPages_[FooterLod] = lodInfo.str();
 
+#if VOXEL_PROFILING
         std::wostringstream memoryInfo;
         memoryInfo << std::fixed << std::setprecision(1);
         if (gpuMemory.available)
@@ -5494,20 +5715,25 @@ private:
         if (models && models->residentEcology())
             memoryInfo << L"\r\nTree and rock shared voxel data " << models->ecologyVoxelBytes() / mib << L" MiB";
         footerPages_[FooterMemory] = memoryInfo.str();
+#endif
 
         std::wostringstream rendering;
         rendering << terrainMaterialLabels[int(opts_.render.terrainMaterial)] << L" | " << materialAtlasLabels[int(opts_.render.materialAtlas)];
+#if VOXEL_PROFILING
         if (gpu.graphErrors || gpu.packFailures) rendering << L" | DIRECT FALLBACK";
+#endif
         if(!opts_.render.surfaceEnabled || opts_.render.terrainMaterial==TerrainMaterial::Legacy)rendering<<L"\r\nSurface: original reference";
         else rendering << L"\r\nSurface: " << detilingLabels[opts_.render.surfaceDetiling] << L" | Layers "
                   << (opts_.render.surfaceLayers?opts_.render.surfaceLayerLimit:1) << L" | Height " << (opts_.render.surfaceHeightBlend?L"On":L"Off")
                   << L" | Paint volumes " << materialPaint_[std::size_t(opts_.terrain)].size();
         rendering << std::fixed << std::setprecision(3)
+#if VOXEL_PROFILING
                   << L"\r\nGPU frame " << gpu.totalMs << L" ms | Uploads " << gpu.uploadMs << L" ms | CSM " << gpu.shadowMs << L" ms"
                   << L"\r\nGPU ms: GBuffer " << gpu.geometryMs << L" | Atlas " << gpu.atlasMs
                   << L" | Material " << gpu.materialMs << L" | Light " << gpu.lightingMs << L" | Pipeline " << gpu.frameMs
                   << L"\r\nCharts " << gpu.charts << L" | Scale " << gpu.atlasScale
                   << L" | Graph errors " << gpu.graphErrors << L" | Pack failures " << gpu.packFailures
+#endif
                   << std::setprecision(1) << L"\r\nHDR EV " << opts_.render.exposureEV << L" | CSM ";
         if (opts_.render.shadowsEnabled) rendering << opts_.render.shadowResolution << L" x " << opts_.render.shadowResolution;
         else rendering << L"Off";
@@ -5550,7 +5776,10 @@ private:
                  << L"\r\nP: paint material at screen center | Ctrl+P: clear paint | Render settings > Surface\r\n" << lodLegend_
                  << L"\r\nModels: F5 import OBJ | F6 place | F7 pick | F8 move | F9 rotate | F10 scale | Delete remove"
                  << L"\r\nCtrl+F6/F8 place in air | Shift reverses rotation/scale | Ctrl+S save scene"
-                 << L"\r\nCtrl+F11 pick path endpoints | F12 clear path | Ctrl+Shift+C: CPU chart | Ctrl+Shift+G: GPU chart"
+                 << L"\r\nCtrl+F11 pick path endpoints | F12 clear path"
+#if VOXEL_PROFILING
+                 << L" | Ctrl+Shift+C: CPU chart | Ctrl+Shift+G: GPU chart | Ctrl+Shift+P: perf capture"
+#endif
                  << L"\r\nStatus panel: wheel to scroll | Ctrl+A/C: select/copy | Esc: return to viewport";
         footerPages_[FooterControls] = controls.str();
         refreshFooterText();
@@ -5675,8 +5904,11 @@ private:
                             (button == Wireframe && wireframe_) || (button == Pause && paused_) ||
                             (button == Atmosphere && opts_.render.atmosphereEnabled) || (button == FreeView && freeView_) ||
                             (button == SurfaceFree && opts_.render.freeCameraSurfaceMode) ||
+#if VOXEL_PROFILING
+                            (button == PerfCapture && recording) ||
                             (button == CpuStats && cpuProfiler_ && cpuProfiler_->visible()) ||
                             (button == GpuStats && gpuProfiler_ && gpuProfiler_->visible()) ||
+#endif
                             (button == Trajectories && (trajectory_.active || recorder_.active)) ||
                             (button == Shadows && opts_.render.shadowsEnabled) || (button == Clouds && opts_.render.cloudsEnabled);
         const bool pressed = (item.itemState & ODS_SELECTED) != 0;
@@ -5845,9 +6077,14 @@ private:
     HFONT font_{};
     HBRUSH background_{};
     std::unique_ptr<Dx12Renderer> renderer_;
+#if VOXEL_PROFILING
+    std::unique_ptr<perf::Recorder> recording;
+    perf::Frame* trace{};
+    std::wstring normalTitle;
     std::unique_ptr<GpuProfilerWindow> gpuProfiler_;
     std::unique_ptr<CpuProfilerWindow> cpuProfiler_;
-    double cpuLastMs_{}, lastWildlifeMs_{}, lastBirdsMs_{}, lastEcologyStreamMs_{};
+    double fps_{}, cpuLastMs_{}, lastWildlifeMs_{}, lastBirdsMs_{}, lastEcologyStreamMs_{};
+#endif
     std::unique_ptr<World> world_;
     std::vector<Vec> invokers_;
     std::vector<Vec> invokerLodSources_;
@@ -5879,9 +6116,11 @@ private:
     std::wstring trajectoryNotice_;
     double flightSpeed_{200};
     POINT mouse_{};
-    double simulationTime_{}, streamMs_{}, fps_{};
+    double simulationTime_{}, streamMs_{};
     int streamBuilt_{};
+#if VOXEL_PROFILING
     int lastSdfWorkerPeak_{};
+#endif
     ModelInstances modelInstances_;
     std::shared_ptr<const ModelAsset> modelAsset_;
     InstanceId nextModelId_{1}, selectedModel_{}, selectedEcology_{};
@@ -5912,10 +6151,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (capture) {
             std::filesystem::create_directories(options.captures);
             errorPath = options.captures / "error.txt";
+#if VOXEL_PROFILING
+        } else if (!options.perfPath.empty()) {
+            capture = true;
+            errorPath = options.perfPath;
+            errorPath += L".error.txt";
         } else if (!options.streamProfile.empty()) {
             capture = true;
             errorPath = options.streamProfile;
             errorPath += L".error.txt";
+#endif
         }
         const bool offlineFlight=options.flightExport.enabled;
         voxel::App app(std::move(options));

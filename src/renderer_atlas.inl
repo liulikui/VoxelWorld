@@ -49,7 +49,9 @@ void ensureAtlas(UINT triangles,const RenderSettings& settings) {
     }
     if(!atlasConstants) {
         createBuffer(atlasConstants,256,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ,D3D12_RESOURCE_FLAG_NONE);
+#if VOXEL_PROFILING
         createBuffer(atlasReadback,256,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_FLAG_NONE);
+#endif
     }
     if(atlasResolution!=UINT(settings.materialAtlasResolution)) {
         atlasResolution=UINT(settings.materialAtlasResolution);D3D12_CLEAR_VALUE clear{};clear.Format=hdrFormat;
@@ -120,10 +122,15 @@ void prepareMaterialAtlas(const std::vector<AtlasBatch>& batches,const RenderSet
         list->SetPipelineState(atlasCompute[std::size_t(pack)].Get());list->Dispatch(64,1,1);atlasBarrier();
         list->SetPipelineState(atlasCompute[std::size_t(AtlasKernel::Choose)].Get());list->Dispatch(1,1,1);atlasBarrier();
     }
+#if VOXEL_PROFILING
     transition(*list.Get(),atlasScratch.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyBufferRegion(atlasReadback.Get(),0,atlasScratch.Get(),0,256);
     atlasScratchState=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     transition(*list.Get(),atlasScratch.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,atlasScratchState);
+#else
+    atlasScratchState=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    transition(*list.Get(),atlasScratch.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,atlasScratchState);
+#endif
     transition(*list.Get(),triangleIds.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     list->SetGraphicsRootSignature(root.Get());list->SetGraphicsRootConstantBufferView(0,frameUpload->GetGPUVirtualAddress());
     list->SetGraphicsRootDescriptorTable(2,srv->GetGPUDescriptorHandleForHeapStart());

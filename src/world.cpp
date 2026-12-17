@@ -23,6 +23,7 @@ SdfThreadStatus resolveSdfThreads(int requested) {
     return {requested, limit, available};
 }
 
+#if VOXEL_PROFILING
 struct SdfBuildActivity {
     explicit SdfBuildActivity(std::atomic<int>& active, std::atomic<int>& peak) : active_(active) {
         const int count = active_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -32,6 +33,7 @@ struct SdfBuildActivity {
     ~SdfBuildActivity() { active_.fetch_sub(1, std::memory_order_relaxed); }
     std::atomic<int>& active_;
 };
+#endif
 
 struct KeyBox { Key lo, hi; }; // Half-open in chunk coordinates.
 
@@ -373,7 +375,9 @@ World::World(const Planet& planet, Method method, bool morton, double density, T
 
 SdfThreadStatus World::sdfThreadStatus() const {
     auto status = sdfThreads_;
+#if VOXEL_PROFILING
     status.active = activeSdfWorkers_.load(std::memory_order_relaxed);
+#endif
     return status;
 }
 
@@ -386,20 +390,26 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                                   std::uint32_t lod0Cells, Clock::time_point start, bool rolling, const ClipmapForecast& forecast,
                                   std::size_t invokerCount, bool clipmapEnabled) {
     try {
+#if VOXEL_PROFILING
         const auto retirement = Clock::now();
+#endif
         // Destruction of VDB trees and mesh BVHs can be expensive. Detach them
         // at publication and free them before the next background build.
         retiredColliders_.clear();
         retiredChunks_.clear();
         retiredModels_.reset();
+#if VOXEL_PROFILING
         const double retireMs = milliseconds(retirement);
+#endif
         Batch batch{};
         batch.start = start;
         batch.clipmapEnabled = clipmapEnabled;
         batch.densityShift = densityShift;
         batch.lod0Cells = lod0Cells;
         batch.method = clipmapEnabled ? method_ : Method::Dag;
+#if VOXEL_PROFILING
         batch.stats.retireMs = retireMs;
+#endif
         auto plannedForecast = forecast;
         if (global && sources.size()>invokerCount && planet_.preset()==TerrainPreset::Ecology)
             plannedForecast.detailCamera=invokerCount;
@@ -453,11 +463,15 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             }
             if (budgeted) budgetDagMoves(batch, nextSources, sources, radius, invokerCount, sameSettings);
             if (sameSettings && dagSources_ == nextSources) {
+#if VOXEL_PROFILING
                 const auto preparation = Clock::now();
+#endif
                 batch.stats.selectMs = milliseconds(batch.start);
                 prepareModels(batch, nullptr, sources);
                 if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
+#if VOXEL_PROFILING
                 batch.stats.prepareMs = milliseconds(preparation);
+#endif
                 return batch;
             }
             updateHasWork_.store(true, std::memory_order_relaxed);
@@ -465,9 +479,13 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             layout = &adaptive->leaves();
             planAdaptiveUpdate(batch, *adaptive, replace);
         }
+#if VOXEL_PROFILING
         const auto construction = Clock::now();
+#endif
         build(batch, *layout, adaptive ? &*adaptive : nullptr);
+#if VOXEL_PROFILING
         batch.stats.buildMs = milliseconds(construction);
+#endif
         if (!clipmapEnabled && (!dag_ || !batch.build.empty() || !batch.remove.empty())) {
             const auto indexing = Clock::now();
             std::size_t addedFieldBytes = 0;
@@ -475,10 +493,14 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
             batch.stats.dagIndexMs = milliseconds(indexing);
             batch.stats.stagingBytes += addedFieldBytes + batch.dag->indexBytes();
         }
+#if VOXEL_PROFILING
         const auto preparation = Clock::now();
+#endif
         prepareModels(batch, layout, sources);
         if (prepareTerrain_) prepareTerrain_(chunks, batch.staged, batch.remove);
+#if VOXEL_PROFILING
         batch.stats.prepareMs = milliseconds(preparation);
+#endif
         if (!clipmapEnabled) {
             dagSources_ = std::move(nextSources);
             dagRolling_ = rolling;
@@ -678,11 +700,15 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
     const auto samplingEpoch = newTerrainSamplingEpoch();
     const Method previousMethod = publishedClipmapEnabled_ ? method_ : Method::Dag;
     const auto* previousDag = adaptive && batch.densityShift == publishedDensityShift_ ? dag_.get() : nullptr;
+#if VOXEL_PROFILING
     std::atomic<int> workerPeak{};
+#endif
     tbb::task_arena arena(sdfThreads_.limit);
     arena.execute([&] {
         tbb::parallel_for(tbb::blocked_range<std::size_t>(0, built.size(), 4), [&](const auto& range) {
+#if VOXEL_PROFILING
             const SdfBuildActivity activity(activeSdfWorkers_, workerPeak);
+#endif
             for (auto i = range.begin(); i != range.end(); ++i) {
                 const auto key = batch.build[i];
                 const auto previous = chunks.find(key);
@@ -694,12 +720,16 @@ void World::build(Batch& batch, const Layout& layout, const AdaptiveLayout* adap
             }
         });
     });
+#if VOXEL_PROFILING
     batch.stats.sdfWorkerPeak = workerPeak.load(std::memory_order_relaxed);
+#endif
     for (auto& item : built) {
         auto& chunk = item.chunk;
+#if VOXEL_PROFILING
         batch.stats.build.sampleMs += item.stats.sampleMs;
         batch.stats.build.storageMs += item.stats.storageMs;
         batch.stats.build.meshMs += item.stats.meshMs;
+#endif
         batch.stats.build.built += item.stats.built;
         batch.stats.build.reusedTriangles += item.stats.reusedTriangles;
         batch.stats.build.reusedLodSamples += item.stats.reusedLodSamples;
@@ -776,7 +806,9 @@ bool World::updateEcologyModels(const std::vector<Vec>& sources) {
 }
 
 void World::prepareModels(Batch& batch, const Layout* layout, const std::vector<Vec>& sources) {
+#if VOXEL_PROFILING
     const auto start = Clock::now();
+#endif
     const bool ecologyChanged = updateEcologyModels(sources);
     const auto desired = std::atomic_load(&desiredModels_);
     if (!desired && ecologyModelTiles_.empty() && !models_) return;
@@ -804,11 +836,15 @@ void World::prepareModels(Batch& batch, const Layout* layout, const std::vector<
     for (const auto& [key, instances] : ecologyModelTiles_)
         ecology.insert(ecology.end(), instances.begin(), instances.end());
     batch.models = std::make_unique<ModelSnapshot>(desired, terrainSpacing, &ecology);
+#if VOXEL_PROFILING
     batch.stats.modelPrepareMs = milliseconds(start);
+#endif
 }
 
 WorldStats World::publish(Batch batch) {
+#if VOXEL_PROFILING
     const auto activation = Clock::now();
+#endif
     if (!batch.remove.empty() || !batch.staged.empty()) ++terrainRevision_;
     for (const Key key : batch.remove) {
         const auto old = chunks.find(key);
@@ -829,7 +865,9 @@ WorldStats World::publish(Batch batch) {
         const auto collider = batch.colliders.find(chunk.key);
         if (collider != batch.colliders.end()) physics.addTerrain(chunk, std::move(collider->second));
     }
+#if VOXEL_PROFILING
     batch.stats.physicsLoadMs = milliseconds(activation);
+#endif
     publishedDensityShift_ = batch.densityShift;
     publishedLod0Cells_ = batch.lod0Cells;
     publishedClipmapEnabled_ = batch.clipmapEnabled;

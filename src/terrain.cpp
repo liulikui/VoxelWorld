@@ -936,14 +936,18 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     auto chunk = std::make_unique<Chunk>(Chunk{key, lod, cells, box, (box.hi.x - box.lo.x) / cells, {}, {}, {}, {}, {}});
     const bool filterAlpineRelief=planet.preset()==TerrainPreset::Ecology;
     const bool sameFieldScale=!filterAlpineRelief || (previous && alpineSampleScale(previous->spacing)==alpineSampleScale(chunk->spacing));
+#if VOXEL_PROFILING
     auto start = Clock::now();
+#endif
     const auto storeUniform = [&](float value, const Planet* deferred = nullptr) {
         if (method != Method::Mesh) {
             chunk->field = makeStorage(method, count, {value}, morton, chunk->spacing, box.lo, deferred, encoding);
             const auto solidMask = value < 0 ? std::uint32_t((std::uint64_t(1) << cells) - 1) : 0;
             chunk->rows.assign(1, CellRow{0, solidMask});
         }
+#if VOXEL_PROFILING
         stats.storageMs += milliseconds(start);
+#endif
         ++stats.built;
     };
     if (!shell) {
@@ -984,8 +988,10 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             }
         }
         if (uniform) {
+#if VOXEL_PROFILING
             stats.sampleMs += milliseconds(start);
             start = Clock::now();
+#endif
             storeUniform(float(sign * closest));
             return chunk;
         }
@@ -1051,8 +1057,10 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             } else *destination = exactSample(x, y, z);
         }
     }
+#if VOXEL_PROFILING
     stats.sampleMs += milliseconds(start);
     start = Clock::now();
+#endif
     if (deferred == sampleCount &&
         std::all_of(samples.begin(), samples.end(), [&](float value) { return value == samples.front(); })) {
         storeUniform(samples.front(), &planet);
@@ -1070,8 +1078,10 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
         }
     }
     if (method != Method::Dag) chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo);
+#if VOXEL_PROFILING
     stats.storageMs += milliseconds(start);
     start = Clock::now();
+#endif
     const bool reuseInterior = priorStride == stride && previous->cells == cells && previous->rows.size() > 1 && previous->interiorMeshValid;
     const Chunk* previousMesh = reuseInterior ? previous : nullptr;
     if (method == Method::Dag) {
@@ -1104,9 +1114,13 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
     // across resident and staged generations of the terrain.
     chunk->mesh.shrink_to_fit();
     chunk->interiorMesh.shrink_to_fit();
+#if VOXEL_PROFILING
     stats.meshMs += milliseconds(start);
+#endif
     if (method == Method::Dag) {
+#if VOXEL_PROFILING
         start = Clock::now();
+#endif
         if (narrowBand) {
             if (!hasCoarserEdge && !chunk->surfaceBounds) {
                 const auto sign = std::copysign(std::numeric_limits<float>::infinity(), samples.front());
@@ -1115,7 +1129,9 @@ std::unique_ptr<Chunk> buildChunk(const Planet& planet, const Layout& layout, Ke
             } else deferred += deferNonSurfaceDistances(*chunk, samples, hasCoarserEdge);
         }
         chunk->field = makeStorage(method, count, samples, morton, chunk->spacing, box.lo, deferred ? &planet : nullptr, encoding);
+#if VOXEL_PROFILING
         stats.storageMs += milliseconds(start);
+#endif
     }
     stats.deferredSamples += deferred;
     if (method == Method::Mesh) chunk->field.reset();

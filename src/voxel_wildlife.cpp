@@ -1934,7 +1934,9 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
     if (asset_.usingMann) {
         // Batched AVX2+FMA SIGGRAPH 2018 Mode-Adaptive Neural Network in a persistent TBB arena:
         // streams each expert weight matrix ONCE from RAM across all awake wolves simultaneously!
+#if VOXEL_PROFILING
         const auto t0 = std::chrono::steady_clock::now();
+#endif
         std::size_t awakeCount = 0;
         batchWolfIdx_.clear();
         batchCtx_.clear();
@@ -2057,7 +2059,9 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         stats.animation.activeInstances = awakeCount;
         stats.animation.totalJoints = awakeCount * jCount;
         stats.animation.workerThreads = mannArena_->threads;
+#if VOXEL_PROFILING
         stats.animation.updateMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+#endif
     } else {
         // CPU evaluates ONLY the compact bone matrices in parallel (< 0.15 ms total, ZERO CPU vertex skinning!).
         stats.animation = animation_.updatePalettes(instances_, clampedDt);

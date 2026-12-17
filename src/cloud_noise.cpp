@@ -111,7 +111,9 @@ std::vector<CloudNoiseMip> makeCloudNoise() {
 }
 
 CloudWeatherMap makeCloudWeather(CloudWeatherKey key) {
+#if VOXEL_PROFILING
     const auto start=std::chrono::steady_clock::now();
+#endif
     constexpr unsigned edge=256, faces=6;
     constexpr double tau=6.283185307179586;
     const auto low=std::uint32_t(key.seed),high=std::uint32_t(key.seed>>32);
@@ -179,7 +181,9 @@ CloudWeatherMap makeCloudWeather(CloudWeatherKey key) {
             }
         result.mips.push_back(std::move(next));
     }
+#if VOXEL_PROFILING
     result.generationMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+#endif
     return result;
 }
 
