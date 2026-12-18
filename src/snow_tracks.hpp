@@ -12,6 +12,7 @@ class SnowTracks {
 public:
     static constexpr double recoverySeconds = 100;
     static constexpr double areaRadius = snowBasinRadius;
+    static constexpr double compressionRadius = 2400;
 
     struct Stamp {
         Vec position, forward;
@@ -56,11 +57,16 @@ public:
 
     bool canCompress(const Planet& planet, Vec position) const {
         const Vec offset=position-center_;
-        if (dot(center_,center_)==0 || dot(offset,offset)>2400.0*2400.0) return false;
+        if (dot(center_,center_)==0 || dot(offset,offset)>compressionRadius*compressionRadius) return false;
         const double elevation=length(position)-planetRadius;
         const auto climate=planet.climate(unit(position),elevation);
         return elevation > length(center_)-planetRadius-75 &&
                elevation > climate.snowline-70 && climate.temperature<4;
+    }
+
+    bool overlapsCompression(Box box) const {
+        const Vec offset=box.clamp(center_)-center_;
+        return dot(center_,center_)>0 && dot(offset,offset)<=compressionRadius*compressionRadius;
     }
 
     std::uint64_t stamp(Vec position, Vec forward, double width, double length, double depth,

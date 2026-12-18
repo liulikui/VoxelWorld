@@ -39,6 +39,7 @@ struct Camera {
     std::uint64_t cloudWeatherSeed{};
     std::uint32_t meadowSeed{};
     const SnowTracks* snowTracks{};
+    std::optional<Vec> snowFocus;
     double skyLightWeight{1};
 };
 

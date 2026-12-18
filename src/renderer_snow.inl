@@ -20,6 +20,7 @@
         }
 
         bool update(const SnowTracks& tracks,Vec eye,double time) {
+            const bool newCenter=length(center-tracks.center())>1e-5;
             center=tracks.center();
             axes=frameAt(unit(center));
             const Vec offset=eye-center;
@@ -28,7 +29,7 @@
                 blockSize*int(std::floor(dot(offset,axes[1])/(cell*blockSize)))-edge/2};
             const int nextTick=int(time*15);
             // Rate-limit rebuilding the replacement terrain while actors move.
-            if (nextOrigin==origin && nextTick==tick) return false;
+            if (!newCenter && nextOrigin==origin && nextTick==tick) return false;
             origin=nextOrigin;
             tick=nextTick;
             active=false;
@@ -128,11 +129,19 @@
 
     bool prepareSnowField(const Camera& camera) {
         const auto* tracks=camera.snowTracks;
-        if (!tracks || tracks->stamps().empty() || !tracks->contains(camera.eye)) {
+        const Vec eye=camera.eye-camera.planetCenter;
+        if (!tracks || tracks->stamps().empty() || !tracks->contains(eye)) {
             snowField.tick=-1;
             return false;
         }
-        if (snowField.update(*tracks,camera.eye-camera.planetCenter,tracks->time())) ++snowFieldGeneration;
+        Vec focus=eye;
+        if (camera.snowFocus && tracks->contains(*camera.snowFocus)) {
+            const Vec up=unit(*camera.snowFocus);
+            const Vec offset=eye-*camera.snowFocus;
+            const Vec tangent=offset-up*dot(offset,up);
+            focus=*camera.snowFocus+tangent*std::min(1.0,2.5/std::max(length(tangent),.01));
+        }
+        if (snowField.update(*tracks,focus,tracks->time())) ++snowFieldGeneration;
         return snowField.active;
     }
 
