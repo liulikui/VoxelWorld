@@ -99,21 +99,21 @@
 <body>
 
 <header>
-  <div class="kicker">体素项目 · Ecology 雪地文档 · 2026-12-18</div>
-  <h1>雪地生态与雪地交互：从选址、压痕到着色，以及那次把交互搬到 Compute 的修复</h1>
+  <div class="kicker">体素项目 · Ecology 雪地文档 · 2026-12-19</div>
+  <h1>雪地生态与雪地交互：从全球雪线、压痕到着色，以及那次把交互搬到 Compute 的修复</h1>
   <p class="lede">
-    这份文档解剖 VoxelWorld 里新加的 <b>Ecology 雪谷</b>：为什么雪要落在那个位置、雪层厚度怎么来的、
-    脚掌与 Invoker 怎么把雪压出坑和雪埂、压痕怎么变成真正被细分的三角面、雪粉怎么抛起来、
-    雪面又怎么在延迟着色里被认出“这是雪”。中间有一节专门讲<b>雪地交互上线后紧接着的那次修复</b>——
+    这份文档解剖 VoxelWorld 里 Ecology 星球的雪：<b>哪里会积雪、积多厚</b>（全球雪线 + 盆地高精度公式 + 中间一段交叉淡出），
+    <b>脚掌与 Invoker 怎么把雪压出坑和雪埂</b>，<b>压痕怎么变成真正被细分的三角面</b>，<b>雪粉怎么抛起来</b>，
+    以及<b>雪面怎么在延迟着色里被认出“这是雪”</b>。中间有一节讲<b>交互上线后紧接着的那次修复</b>——
     同一份交互计算原来在顶点着色器里被算了 N 遍，最后被搬到了 Compute 队列。
-    所有公式与系数都逐条对应到源码函数，未做估算；基线是雪地代码的最新一次提交 <code>2446063</code>（其后若再有改动，见文末“两次提交”表与仓库历史）。
+    所有公式与系数都逐条对应到源码函数，未做估算；范围声明、常量与判据以正文与第 10 节为准。
   </p>
 </header>
 
 
 <nav class="toc">
   <a href="#s0">0 一页看懂</a>
-  <a href="#s1">1 先造一个雪盆</a>
+  <a href="#s1">1 雪落在哪里</a>
   <a href="#s2">2 接触模型</a>
   <a href="#s3">3 高度场</a>
   <a href="#s4">4 细分替换网格</a>
@@ -128,21 +128,19 @@
 
   <div class="callout">
     <p>
-      <b>版本说明（维护前必读）</b>：本文档描述的代码基线是雪地最后三次迭代之后的实现——
-      <code>0bb06c8</code>（恢复 Invoker 的实时体素变形）、<code>38ac128</code>（更厚的雪层模型 + 细化接触）、
-      <code>2446063</code>（修地形边界处的变形、把树根埋进雪里）；更早的
-      <code>0add183</code>（雪地交互 + 雪粉）与 <code>5446cd8</code>（把草/树交互姿态搬到 Compute 队列，即第 7 节那次修复）仍是本文两条主线。
-      相比 <code>0add183</code> 的初版，雪地这一块有四处口径已经变了，读旧代码或旧截图时最容易对不上：
+      <b>读法（维护前必读）</b>：雪地在这个项目里有<b>三层彼此独立</b>的东西，读代码时最容易把它们混成一件：
     </p>
     <ul>
-      <li><b>厚度</b>：从“基厚 0.385 m + 风积 ±0.095 m”换成五项相乘
-        <code>thickness = base × shape × coverage × edge × retention</code>，并多出一条 <code>powder</code>（松软度）通道（第 1.3 节）。</li>
-      <li><b>压痕深度</b>：不再是一个常数上限，而是由雪层厚度与松软度共同封顶
-        <code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code>（第 2.2 节）。</li>
-      <li><b>加载时长</b>：从固定 115 ms 变成 <code>0.065 + 0.37·depth</code> 秒——深坑压得慢，浅印压得快（第 2.2 节）。</li>
-      <li><b>顶点色 alpha</b>：从一个“覆盖度”通道变成<b>两个</b>：32…104 表示松散堆雪，111…208 表示被压实的雪；着色端因此多解出一个 <code>snowCompression</code>（第 4.2、6.1 节）。</li>
+      <li><b>雪量</b>——任意经纬度上都成立的解析场：这套场决定“这里积了多厚的雪、有多松”，
+        它同时喂给地形 SDF（几何厚度）、材质（白度）以及接触模型（能不能踩出脚印）。见第 1 节。</li>
+      <li><b>压痕</b>——只在角色附近 16 m 见方的一层临时高度场，把地形页局部细分后位移。见第 3、4 节。</li>
+      <li><b>着色</b>——顶点色 alpha 两个通道（松散雪量 / 压实量）在延迟材质里被解包，纠正“雪被踩陡了就判成岩石”的错误。见第 6 节。</li>
     </ul>
-    <p>第 1～6 节的结构与数据流没有变，变化的只是这几处系数与通道划分；具体数值以第 10.1 节常量表和仓库代码为准。</p>
+    <p>
+      三层的边界条件不同：雪量是<b>全球</b>的（纬度、海拔、温度、湿度、风积），压痕是<b>局部</b>的（16 m 高度场 + 近处几个地形页），
+      着色是<b>逐像素</b>的。第 1 节末尾两小节专门讲“全球”是怎么接进来的，以及雪在什么位置淡出到零。
+      文档只讲原理与判据，具体数值以第 10.1 节常量表与仓库代码为准。
+    </p>
   </div>
 
 <section id="s0">
@@ -150,8 +148,9 @@
 
   <p>
     先把结论放在最前面。整套雪地交互只做了一件事：<b>不动地形本体，只叠一层很薄的“可压缩高度场”</b>。
-    地形高度、碰撞、体素页、LOD 全都不变；踩出来的坑是一个 16 m 见方、格距 4.2 cm 的临时高度图，
-    它只在离角色最近的那几个地形页上，把原有三角形<b>局部细分</b>后再往上/往下推，形成真正的几何压痕。
+    注意区分两件事：<b>雪本身是地形的一部分</b>——雪层厚度由解析场给出、直接加在 SDF 高度上，所以碰撞、体素页、LOD 天然一致；
+    但<b>踩出来的坑不是</b>：它是一个 16 m 见方、格距 4.2 cm 的临时高度图，
+    只在离角色最近的那几个地形页上，把原有三角形<b>局部细分</b>后再往上/往下推，形成真正的几何压痕。
     时间一到（最后一次接触后 100 秒），高度图自己归零，页面又退回原始网格。
   </p>
 
@@ -165,13 +164,13 @@
       <g font-size="12.5" fill="#cfe0ee">
         <!-- row 1 -->
         <rect x="16" y="22" width="196" height="66" rx="9" fill="#121c25" stroke="#2b3f4f"/>
-        <text x="30" y="46" fill="#8fc4e8">Planet::buildGeology</text>
-        <text x="30" y="66" font-size="11.5" fill="#9fb2c2">winterScore 选出雪盆方向</text>
-        <text x="30" y="82" font-size="11.5" fill="#9fb2c2">半径 4500 m，海拔/温度带</text>
+        <text x="30" y="46" fill="#8fc4e8">雪量场（全球）</text>
+        <text x="30" y="66" font-size="11.5" fill="#9fb2c2">雪线由纬度 + 湿度给出</text>
+        <text x="30" y="82" font-size="11.5" fill="#9fb2c2">盆地高精度区 + 区域公式</text>
 
         <rect x="248" y="22" width="200" height="66" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="262" y="46" fill="#8fc4e8">withSnowpack</text>
-        <text x="262" y="66" font-size="11.5" fill="#9fb2c2">厚度 = base×shape×edge×留存</text>
+        <text x="262" y="66" font-size="11.5" fill="#9fb2c2">厚度加到地形 SDF 高度上</text>
         <text x="262" y="82" font-size="11.5" fill="#9fb2c2">另出 powder（松软度）通道</text>
 
         <rect x="484" y="22" width="196" height="66" rx="9" fill="#121c25" stroke="#2b3f4f"/>
@@ -239,22 +238,48 @@
   </div>
 
   <div class="grid3">
-    <div class="card"><div class="t">体量</div><p>两次提交共改 30 个文件，+2186 / −225 行。雪地部分新增 4 个实现文件（<code>snow_tracks.hpp</code>、<code>snow_trail.inl</code>、<code>renderer_snow.inl</code>、<code>snow_powder.hlsl</code>）。</p></div>
-    <div class="card"><div class="t">时间线</div><p>23:18 加交互与雪粉；<b>16 分钟后</b>（23:34）把草交互与 PP2 姿态搬到 Compute 队列缓存——就是第 7 节那次修复。</p></div>
-    <div class="card"><div class="t">一句话原理</div><p>“未变形地形 + 局部浅高度场 = 雪痕”，位移只发生在近处几页，且随最后接触时间线性淡出。</p></div>
+    <div class="card"><div class="t">三层边界</div><p>雪量场是<b>全球</b>的（纬度、海拔、温度、湿度、风积）；压痕是<b>局部</b>的（16 m 高度场 + 近处几页）；着色是<b>逐像素</b>的。三者靠两个顶点色通道接起来。</p></div>
+    <div class="card"><div class="t">两个开关</div><p><code>mayHaveSnow(box)</code> 用地形页包围盒的<u>最高点与最靠极的纬度</u>判断“这一页值不值得进替换流程”，与相机、痕迹都无关；<code>contactSnowpack()</code> 在 55 mm 以下直接判“踩不出印”。</p></div>
+    <div class="card"><div class="t">一句话原理</div><p>“全球解析雪量 + 未变形地形 + 局部浅高度场 = 雪痕”，位移只发生在近处几页，且随最后接触时间线性淡出。</p></div>
   </div>
 </section>
 
 <section id="s1">
-  <h2><span class="no">1</span>先造一个雪盆：雪为什么要落在那个位置</h2>
+  <h2><span class="no">1</span>雪落在哪里：一个全球成立的雪量场</h2>
 
   <p>
-    雪地不是一个“材质贴图”，它是生态星球上的一块真实地形。<code>Planet::buildGeology</code> 在生成山系之后，
-    要在已经算好的峡谷里挑一块地方当雪谷。如果随便挑，结果通常是：雪线附近但坡太陡（雪挂不住）、
-    或者太靠山脚（温度不够）、或者贴着山壁（压痕一展开就把岩壁拉长）。
+    雪不是一张贴图，也不是只在某个手挑的山谷里才有的东西。雪量由一组<b>只依赖点点本身</b>的解析函数给出：
+    给一个方向 <code>d</code> 和一个高度 <code>height</code>，就能算出这里的雪厚与松软度，与相机在哪、走过哪些路、加载了哪些页都无关。
+    这套函数的定义域是整颗星球——赤道到两极、海拔 0 到最高峰。
   </p>
 
-  <h3>1.1 winterScore：8×5 候选点的打分</h3>
+  <p>
+    但“处处都能算”不等于“处处都用同一种算法”。这里有一个实际的取舍：盆地那一套公式很贵——
+    它有两个 2 m / 48 m 的留存网格、两套风积噪声、双线性插值，以及为了贴合地面做的一次迭代；
+    放到整个星球上，每次采样都要付这个代价。所以实现是<b>三段两式</b>：
+  </p>
+
+  <table>
+    <thead><tr><th style="width:20%">区间（离雪盆中心）</th><th style="width:26%">用哪套</th><th>为什么</th></tr></thead>
+    <tbody>
+      <tr><td class="num">≤ 1950 m</td><td>盆地式 <code>sampleBasinSnowpack</code></td><td>玩家真的会走的地方。烘焙网格、盆地方向的风、局部气候，细节最全，厚度最准。</td></tr>
+      <tr><td class="num">1950 – 4500 m</td><td>两式按 <code>ramp(1950, 4500)</code> 混合</td><td>过渡带。避免边界处出现台阶式的厚度跳变，也避免压痕在边界上“踩空”。</td></tr>
+      <tr><td class="num">≥ 4500 m（含另一半球、两极）</td><td>区域式 <code>sampleRegionalSnowpack</code></td><td>几百公里外的一层雪不需要 2 m 网格。用纯解析式：纬度定雪线，噪声定风积，成本与盆地式同量级但常数小得多。</td></tr>
+    </tbody>
+  </table>
+
+  <p class="sub">
+    两式共用同一个<b>雪线定义</b>：<code>snowlineAt(lat, moisture)</code>。这条共享是关键——
+    如果盆地式与区域式各自定义雪线，过渡带里就会出现“同一座山，一半有雪一半没有”的裂缝。
+  </p>
+
+  <h3>1.1 盆地式：为什么最初的雪谷要“挑”出来</h3>
+
+  <p>
+    即使在全局方案里，盆地仍然是唯一需要精雕的区域。它由 <code>Planet::buildGeology</code> 在生成山系之后，
+    从每条峡谷轴线上挑一块地方当雪谷。如果随便挑，结果通常是：雪线附近但坡太陡（雪挂不住）、
+    或者太靠山脚（温度不够）、或者贴着山壁（压痕一展开就把岩壁拉长）。
+  </p>
 
   <p>
     候选点沿每条山系的峡谷轴线铺开：纵向 7 个位置（−7200、−5000、−2800、0、2800、5000、7200），
@@ -297,29 +322,49 @@
       右：当前点的分项贡献。“雪线以上 260 m、−8 °C、平地”正好是分数的峰。</p>
   </div>
 
-  <h3>1.2 雪线：不是常数，是气候函数</h3>
+  <h3>1.2 雪线：一条被四处共用的气候曲线</h3>
 
   <p>
-    上面所有判断都依赖 <code>climate(dir, elevation).snowline</code>，而雪线由纬度与湿度共同给出
-    （预设下限 1180 m，赤道附近约 5000 m）。同一套雪线同时喂给三处：地形材质（雪/岩混合）、
-    植被布点（树线上移）、以及 <code>SnowTracks::canCompress</code> 的判定。
+    上面所有判断都依赖 <code>climate(dir, elevation).snowline</code>，而雪线是一个<b>只随纬度与湿度变化</b>的函数，
+    不是某个常数。把它写成两个自由函数之后，四处使用者读到的是同一个值：
   </p>
 
+  <pre><code>// 纬度参数：0 = 赤道 / 球心平面，1 = 极点。用 asin(|z|) 而不是 |z|，
+// 让极区附近的变化率不至于被压平。
+lat = asin(clamp(|z|, 0, 1)) * (2 / π)          // 0 … 1
+
+// 雪线：赤道附近 ~5000 m，向极地单调下降，最低锁在 1180 m
+snowlineAt(lat, moisture) =
+    max(1180,  5050 - 4780·lat^1.22 - 300·(moisture - .5))
+
+constexpr double snowlineMargin = 255;          // 全部“早退判据”共用的余量</code></pre>
+
   <p>
-    交互还有一层“可压缩性”检查，避免在雪线附近薄雪上踩出深坑，或在两公里外还维护高度场：
+    四处使用者：
   </p>
 
-  <pre><code>bool canCompress(planet, position) const {
-    if (中心未设置 || 距中心 &gt; 2400 m) return false;
-    elevation &gt; 雪谷海拔 − 75  &amp;&amp;  elevation &gt; snowline − 70  &amp;&amp;  温度 &lt; 4 °C
-}</code></pre>
+  <table>
+    <thead><tr><th style="width:34%">使用者</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><code>Planet::climate()</code></td><td>返回给所有调用方（植被、生态、材质）的雪线；盆地式的 <code>coverage</code> 也用它。</td></tr>
+      <tr><td><code>sampleRegionalSnowpack</code></td><td>区域式的 <code>above = height − snowline</code>，即“离雪线多高”。</td></tr>
+      <tr><td><code>Planet::mayHaveSnow(box)</code></td><td>决定某个地形页要不要进雪地替换流程（见 1.4）。</td></tr>
+      <tr><td>地形着色（snowEntry）</td><td>逐像素决定岩石 → 雪的混合权重（见第 6 节）。</td></tr>
+    </tbody>
+  </table>
 
-  <h3>1.3 雪层厚度：五项相乘，外加一条“松软度”</h3>
+  <p class="sub">
+    <code>lat^1.22</code> 这个不整齐的指数是有意为之：线性下降会让中纬度（30°–50°）雪线偏低，
+    整片森林被雪盖住；指数型让雪线在低纬平缓、在高纬快速下落，与真实山地的雪线分布更接近。
+    常数 1180 m 是“全球最低雪线”，保证极地海平面附近也有雪——这一点是“任意位置都能积雪”的必要条件。
+  </p>
+
+  <h3>1.3 盆地式：六项相乘，外加一条“松软度”</h3>
 
   <p>
-    雪谷一旦定下来，<code>sampleSnowpack</code> 就要回答两个问题：<b>这里积了多厚的雪</b>，以及<b>这些雪有多松</b>。
-    答案不是一个常数加噪声，而是五项系数相乘——气候、高度、风的沉积、盆地边缘、坡面留存各占一项，
-    任何一项为 0，雪就没有。（<code>withSnowpack</code> 把 <code>thickness</code> 加到地形高度上，同时把它的解析梯度加进 <code>gradient</code>；
+    在雪盆内部（1.95 km 以内），<code>sampleBasinSnowpack</code> 要回答两个问题：<b>这里积了多厚的雪</b>，以及<b>这些雪有多松</b>。
+    答案不是一个常数加噪声，而是若干项系数相乘——气候、高度、风的沉积、坡面留存各占一项，任何一项为 0，雪就没有。
+    （<code>withSnowpack</code> 把 <code>thickness</code> 加到地形高度上，同时把它的解析梯度加进 <code>gradient</code>；
     若不改梯度，法线、碰撞与细分网格的朝向会和高度不一致，雪面看上去像贴上去的一层皮。）
   </p>
 
@@ -328,7 +373,6 @@ coverage  = ramp(-52, 150, height - snowline)      // 雪线以下 52 m 起长�
 if (coverage &lt;= 0) return {}                       // 雪线以下直接返回空，后续采样全省
 elevation = ramp( 20, 690, height - snowline)      // 越高越干、越容易被风搬走
 cold      = ramp(  1,  13, -temperature)           // temperature = 谷地温度 − .0064·(高度 − 谷地海拔)
-edge      = 1 - ramp(1950, 4500, distance)         // 4.5 km 盆地，2 km 外开始收薄
 moisture  = smooth(.15, .66, climate.moisture)
 
 // 2) 沿风向拉伸的两层噪声：同一份沉积被吹成条状
@@ -343,18 +387,19 @@ if (distance &lt; 118)
     retention = mix(粗网格, sample(snowTrailSlopes),        // 2 m 一格，±64 格 ≈ ±128 m
                     1 - ramp(88, 118, distance))
 
-// 4) 合成
+// 4) 合成（盆地式不再自带边缘项——边缘由与外层区域式的交叉淡出负责）
 base      = .40 + .19·moisture + .30·elevation + .14·cold
 shape     = .44 + .94·deposit + .095·ripple
-thickness = base · shape · coverage · edge · retention
+thickness = base · shape · coverage · retention
 powder    = clamp(.42 + .36·cold + .24·deposit − .19·moisture − .25·(1 − retention), .18, .93)
 return { thickness, powder }</code></pre>
 
   <p>
-    <b>五项相乘的含义是“短板效应”，而不是叠加。</b>雪线以下 <code>coverage = 0</code>，函数在最前面就返回，连噪声都不采；
-    盆地之外 <code>edge = 0</code>；陡到 63° 以上的坡面 <code>retention</code> 掉到 0.10。所以厚度不是一个“越靠谷心越厚”的鼓包，
-    而是一张被风、坡度和边缘共同剪裁出来的地毯。按公式的取值范围，<code>base ∈ [0.40, 1.03]</code>、<code>shape ∈ [0.44, 1.48]</code>，
-    谷心厚度在 0.3–1.5 m 之间（多数地方落在 0.6–0.9 m），到 4.5 km 边界处平滑归零。
+    <b>相乘的含义是“短板效应”，而不是叠加。</b>雪线以下 <code>coverage = 0</code>，函数在最前面就返回，连噪声都不采；
+    陡到 63° 以上的坡面 <code>retention</code> 掉到 0.10。所以厚度不是一个“越靠谷心越厚”的鼓包，
+    而是一张被风、坡度和雪线共同剪裁出来的地毯。按公式的取值范围，<code>base ∈ [0.40, 1.03]</code>、<code>shape ∈ [0.44, 1.48]</code>，
+    谷心厚度在 0.3–1.5 m 之间（多数地方落在 0.6–0.9 m）。它<b>没有</b>自己收尾：到 1.95 km 之后由外层与外圈的区域式交叉，
+    4.5 km 之后完全交给区域式（1.4 节）。
   </p>
 
   <p>
@@ -362,7 +407,7 @@ return { thickness, powder }</code></pre>
     对每个格点取裸地法线与径向的点积 <code>grade = dot(dir, surface(dir, step·0.45).normal)</code>，写成
     <code>.10 + .90·smooth(.70, .96, grade)</code>——约 46° 以下算满留存，63° 以上只剩 0.10。
     粗网格 48 m 一格覆盖整个盆地，细网格 2 m 一格只覆盖角色活动区，两者在 88–118 m 之间线性混合。
-    这也是 <code>2446063</code> 之后“雪径两旁的岩石与新雪能贴在一起”的数据基础：近处的小尺度坡面由细网格说话，
+    这也是“雪径两旁的岩石与新雪能贴在一起”的数据基础：近处的小尺度坡面由细网格说话，
     远处的山体靠粗网格，查询时只需两次双线性插值。
   </p>
 
@@ -388,13 +433,238 @@ return { thickness, powder }</code></pre>
     <div class="ctrl">
       <label>地形相位 <input type="range" id="d2p" min="0" max="6.28" step="0.05" value="1.1"><output id="d2po">1.10</output></label>
       <label>坡面留存 retention <input type="range" id="d2r" min="0.1" max="1" step="0.01" value="0.9"><output id="d2ro">0.90</output></label>
-      <label>观察点距离 <input type="range" id="d2d" min="0" max="4500" step="10" value="900"><output id="d2do">900 m</output></label>
+      <label>观察点距离 <input type="range" id="d2d" min="0" max="6000" step="20" value="900"><output id="d2do">900 m</output></label>
     </div>
-    <p class="cap">左：雪层总厚度（cm）沿半径的变化——实线是中心线，浅色带是同一点上 9.5 m ripple 造成的实际起伏范围，
-      紫色虚线是“理想平地（retention = 1）”的对照，两条线的整体落差就是坡面留存这一项的贡献。
-      包络的起伏来自 51 m 的 drift，整体衰减来自 1.95 km 起的 edge 淡出。
-      右：观察点处的五项系数与它们的乘积，可以直接看出是哪一项把厚度压下去的。
-      本图固定“雪线以上 260 m、−8 °C、湿度 0.55”，因此 coverage = 1。</p>
+    <p class="cap">三条线叠在同一张剖面上：<b>浅蓝虚线</b>是盆地式（保留两张留存网格，1.95 km 之后仍能算，但不再被采用）；
+      <b>橙色点线</b>是区域式（纯解析、无留存、无半径上限，因此一直延伸到 6 km 以外）；
+      <b>白色实线</b>是最终取值——1.95 km 内全信盆地，4.5 km 外全信区域，中间按 <code>ramp(1950, 4500)</code> 线性加权。
+      两条虚线在交叉带里的落差，就是混合权重要抹平的台阶。右侧列出观察点处各项系数与最终的加权式：
+      把“厚度”拆成两式各自的贡献，可以一眼看出某一处为什么薄——是盆地式的留存低，还是区域式已经出了雪线的软过渡带。</p>
+  </div>
+
+  <h3>1.4 区域式：任意经纬度都能算的那一套</h3>
+
+  <p>
+    出了 4.5 km，雪量改由一个短得多的式子给出。它没有网格、没有双线性插值、没有“盆地中心”这个概念，
+    输入只有两样：<b>方向 <code>d</code></b> 与 <b>高度 <code>height</code></b>。
+  </p>
+
+  <pre><code>lat      = latitudeFraction(d.z)              // asin(|z|)·2/π，极区不会被压平
+if (height &lt; snowlineAt(lat, 1) - 255) return {}   // 先用最湿雪线做一次保守早退
+snowline = climate(d, height).snowline          // 真实雪线（带本点的湿度）
+above    = height - snowline                    // “离雪线多高”，整个式子的主轴
+if (above &lt; -255 || temperature &gt;= 4) return {}   // 雪线以下 / 零上，直接归零
+
+wind  = unit(.69, -.16, .68)                   // 行星坐标里的固定风向，不随相机转
+drift = noise( (d + wind·(.57·(d·wind)))·R/58 + (31,17,49), 9 octaves)
+cover = ramp(-165, 155, above + 90·drift)      // 雪线附近的软过渡，被风积推来推去
+if (cover &lt;= 0) return {}                      // 连软过渡都够不到：直接空
+
+altitude  = ramp( -35, 930, above)
+cold      = ramp(  -4,  12, -temperature)
+freeze    = ramp(  -4,   1, -temperature)      // 0 °C 以上迅速失活
+
+supply    = .20 + .22·moisture + .40·altitude + .17·cold
+crust     = (.38 + .62·cold) · freeze
+thickness = supply · crust · (.95 + .46·drift) · cover
+powder    = clamp(.43 + .32·cold + .16·drift - .19·moisture, .18, .93)</code></pre>
+
+  <p>
+    和盆地式逐项对照，能看出<b>它省掉了什么，以及为什么敢省</b>：
+  </p>
+
+  <table>
+    <thead><tr><th style="width:26%">盆地式里有</th><th style="width:22%">区域式</th><th>理由</th></tr></thead>
+    <tbody>
+      <tr><td><code>retention</code>（两张烘焙网格）</td><td>没有</td><td>2 m 网格不可能覆盖整颗星球。区域尺度上“坡陡挂不住雪”被并进 58 m 的风积噪声，作为统计效果出现。</td></tr>
+      <tr><td><code>base</code> / <code>shape</code> 分离</td><td>合成 <code>supply</code> × <code>crust</code></td><td>盆地式要分别调“气候给多少”和“风怎么堆”；区域式只需一个单调组合：水汽 × 冻结。</td></tr>
+      <tr><td>径向 <code>edge</code> 收尾</td><td>没有边界</td><td>区域式的定义域是整颗球，本来就没有“外面”。</td></tr>
+      <tr><td><code>wind</code> 取自盆地切平面</td><td>固定的行星坐标风向</td><td>必须固定。否则跨半球、跨页时风向会随局部坐标架翻转，噪声在接缝处撕裂。</td></tr>
+      <tr><td><code>distance &lt; 118</code> 换细网格</td><td>无</td><td>区域式只有 58 m 这一个特征长度，不存在多尺度切换。</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    <b>为什么这套式子在两极不会坏？</b>因为纬度直接从 <code>z</code> 算：<code>asin(|z|)</code> 在极点处导数虽然趋零，
+    但雪线在该处已经触底（<code>max(1180, …)</code> 的下限接管），整段都是“1180 m 以上有雪”，
+    不依赖 <code>lat</code> 的精确值。反过来，赤道附近 <code>lat ≈ 0</code>，雪线 ≈ 5050 m，只有最高的几座峰顶才有雪。
+  </p>
+
+  <p>
+    另一件保证“走到哪儿都一致”的事：<b>区域式的输入全部是行星坐标系下的量</b>（<code>d</code>、<code>height</code>、<code>climate</code>），
+    没有一项依赖相机、LOD、已加载页或走过的痕迹。同一座山，从 5 km 外看、从 500 km 外看、瞬移过去看，算出的雪厚完全相同。
+  </p>
+
+  <p>
+    两式由同一个入口分派。<b>混合不是“厚度的插值”这么简单</b>，松软度与梯度都得单独处理：
+  </p>
+
+  <pre><code>SnowpackSample Planet::sampleSnowpack(Vec d, double height, Vec&amp; gradient) const {
+    if (!snowpackReady_ || height &lt; 1180 - snowlineMargin) return {};   // 全球下限，先挡掉大半空间
+    offset   = d - snowBasinDirection_;
+    distance = |offset| · planetRadius;
+    if (distance &lt;= 1950) return sampleBasinSnowpack(d, height);        // 只走一套
+    if (distance &gt;= 4500) return sampleRegionalSnowpack(d, height);     // 只走一套
+
+    local    = sampleBasinSnowpack(d, height);     // 各自算完整结果（含各自的梯度）
+    regional = sampleRegionalSnowpack(d, height);
+    blend    = ramp(1950, 4500, distance);         // 同时给出 blendSlope = d blend / d distance
+
+    thickness = mix(local.thickness, regional.thickness, blend);
+
+    // 松软度是“比值”，必须按厚度加权：等价于先混合松散雪的绝对量，再除以总厚度
+    powder = (local.powder·local.thickness·(1-blend) + regional.powder·regional.thickness·blend) / thickness;
+
+    // 梯度 = 两式梯度的加权 + 权重自身随距离变化的一项
+    gradient = mix(local.gradient, regional.gradient, blend)
+             + offset · ((regional.thickness - local.thickness) · blendSlope · planetRadius² / distance);
+}</code></pre>
+
+  <p>
+    三个细节值得单独说明，因为它们都是“看起来可以偷懒、实际会坏”的地方：
+  </p>
+
+  <ul>
+    <li><b>松软度不能直接线性插值。</b><code>powder</code> 是“松散雪占总厚的比例”。如果 4.4 km 处区域式算出一层很薄的粉雪（<code>powder</code> 高、<code>thickness</code> 低），
+      直接对 <code>powder</code> 插值会让这层薄雪的“粉”污染到厚得多的盆地雪上，压痕会莫名其妙变深。按厚度加权等价于混合绝对松散量，物理上才对。</li>
+    <li><b>梯度要多一项。</b><code>blend</code> 本身随距离变化，所以 <code>∂thickness/∂d</code> 里除了两式各自的梯度，
+      还有“权重在变”带来的那一项 <code>offset·Δthickness·blendSlope·R²/distance</code>。少了它，接缝处的法线是错的，
+      光照上会出现一圈淡但可见的折痕——这类错误在阴天光照下几乎看不出来，一到低角度逆光就暴露。</li>
+    <li><b>每一项都用 <code>planetRadius</code> 把无量纲距离换成米。</b><code>offset</code> 是单位球面上的方向差，
+      与它相乘得到的是弧长量级；<code>R²/distance</code> 那一项同理，是把“单位球面梯度”换算成“每米的厚度变化”。</li>
+  </ul>
+
+  <h3>1.5 一个页要不要进雪地流程：<code>mayHaveSnow</code></h3>
+
+  <p>
+    雪量处处可算，但<b>渲染侧的雪地替换流程</b>不能对每个页都开——那会给赤道海面和低海拔草原白付一份顶点开销。
+    判据是 <code>Planet::mayHaveSnow(box)</code>，它只用页的包围盒：
+  </p>
+
+  <pre><code>bool Planet::mayHaveSnow(const Box&amp; box) const {
+    if (!snowpackReady_) return false;
+    highest = length(box.center) + box.radius - planetRadius;      // 这一页的最高点
+    if (highest &lt; 1180 - snowlineMargin) return false;             // 够不到全球最低雪线
+    if (box.radius &gt;= length(box.center)) return true;              // 跨壳巨页，必然穿过雪线
+    lat = latitudeFraction((|box.center.z| + box.radius) / (length(box.center) - box.radius));  // 页内最靠极的纬度
+    return highest &gt;= snowlineAt(lat, 1) - snowlineMargin;         // 用最湿（雪线最低）保守估计
+}</code></pre>
+
+  <p>
+    三处“保守”叠在一起：页内<b>最高点</b>、页内<b>最靠极</b>的纬度、<b>最湿</b>（雪线最低）的湿度。
+    只要还有一种组合可能有雪，这一页就算“有雪”。多算的代价只是几个页多做一次替换；漏算的代价是走到那里发现雪突然断掉，所以宁可放宽。
+  </p>
+
+  <div class="stage plain">
+    <svg class="flow" viewBox="0 0 1040 250" role="img" aria-label="mayHaveSnow 判据">
+      <rect x="0" y="0" width="1040" height="250" fill="#0b1016"/>
+      <g font-size="12.5" fill="#cfe0ee">
+        <rect x="20" y="96" width="180" height="58" rx="8" fill="#121c25" stroke="#2b3f4f"/>
+        <text x="36" y="120" fill="#8fc4e8">地形页包围盒</text>
+        <text x="36" y="139" font-size="11.5" fill="#9fb2c2">center · radius</text>
+
+        <rect x="240" y="96" width="200" height="58" rx="8" fill="#121c25" stroke="#2b3f4f"/>
+        <text x="256" y="120" fill="#8fc4e8">最高点够得到雪线</text>
+        <text x="256" y="139" font-size="11.5" fill="#9fb2c2">highest &lt; 1180 − 255 ?</text>
+
+        <rect x="480" y="96" width="200" height="58" rx="8" fill="#121c25" stroke="#2b3f4f"/>
+        <text x="496" y="120" fill="#8fc4e8">页内最靠极的纬度</text>
+        <text x="496" y="139" font-size="11.5" fill="#9fb2c2">snowlineAt(lat, 1)</text>
+
+        <rect x="720" y="26" width="300" height="58" rx="8" fill="rgba(79,195,247,.10)" stroke="#4fc3f7"/>
+        <text x="736" y="50" fill="#bfe6fb">进雪地替换流程</text>
+        <text x="736" y="69" font-size="11.5" fill="#9fb2c2">该页顶点会被加雪、可被压痕细分</text>
+
+        <rect x="720" y="166" width="300" height="58" rx="8" fill="rgba(255,123,123,.08)" stroke="#ff7b7b"/>
+        <text x="736" y="190" fill="#ffc4c4">跳过</text>
+        <text x="736" y="209" font-size="11.5" fill="#9fb2c2">按裸地形渲染，零额外顶点开销</text>
+      </g>
+      <g stroke="#3d566b" stroke-width="1.4" fill="none" marker-end="url(#ar1)">
+        <path d="M200 125 H238"/>
+        <path d="M440 125 H478"/>
+        <path d="M680 116 C700 100 706 66 718 58"/>
+        <path d="M680 134 C700 150 706 186 718 194"/>
+      </g>
+      <defs><marker id="ar1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M0,0 L10,5 L0,10 z" fill="#3d566b"/></marker></defs>
+      <text x="240" y="84" font-size="11" fill="#9fb2c2">否 → false</text>
+      <text x="480" y="84" font-size="11" fill="#9fb2c2">highest ≥ 雪线 − 255 ?</text>
+      <text x="20" y="196" font-size="11.5" fill="#8a9bab">关键：整条判据不含相机、驻留集合、痕迹时间戳 —— 同一页在任何时刻结论都一样。</text>
+    </svg>
+    <p class="cap">页分类是一个“纯函数”：输入只有包围盒与雪量场本身。这一点比判据本身更重要——只要分类会随相机漂移，
+      就会出现“转头回来雪突然出现/消失”的闪变，而这在体素 LOD 里极难调试。</p>
+  </div>
+
+  <h3>1.6 全球雪线的样子：一张纬度剖面</h3>
+
+  <p>
+    把 <code>snowlineAt</code> 与区域式放在同一个纬度轴上，可以直观看“为什么两极处处有雪、赤道只有峰顶有雪”。
+    下面几个滑块分别控制海拔、湿度与风积相位：海拔线穿过雪线曲线的那一点，就是“从这个纬度起开始有雪”的边界。
+  </p>
+
+  <div class="stage">
+    <canvas class="cv" id="d12" data-w="1040" data-h="340" width="1040" height="340"></canvas>
+    <div class="ctrl">
+      <label>海拔 <input type="range" id="d12a" min="0" max="5200" step="50" value="2600"><output id="d12ao">2600 m</output></label>
+      <label>湿度 <input type="range" id="d12m" min="0" max="1" step="0.02" value="0.55"><output id="d12mo">0.55</output></label>
+      <label>风积相位 <input type="range" id="d12p" min="0" max="6.28" step="0.05" value="1.4"><output id="d12po">1.40</output></label>
+      <label>温度偏移 <input type="range" id="d12t" min="-10" max="10" step="0.5" value="0"><output id="d12to">0 °C</output></label>
+    </div>
+    <p class="cap">横轴纬度 0°→90°（南北对称，只画一半）。<b>蓝色实线</b>是雪线 <code>snowlineAt</code>：
+      赤道约 5050 m，向极地单调下降，到 1180 m 的下限后锁死。<b>橙色线</b>是当前海拔，两线交点就是“雪线以上/以下”的分界。
+      <b>白色曲线</b>是该纬度、该海拔处区域式给出的雪厚（cm）：靠近雪线时被 <code>cover</code> 的软过渡和
+      <code>90·drift</code> 的风积抖动推来推去，所以边界是一条毛边，而不是干净的等值线。
+      极区整片有雪，是因为雪线已经触底，海拔线几乎总在它上面。</p>
+  </div>
+
+  <h3>1.7 淡出：雪在哪些位置、以什么方式归零</h3>
+
+  <p>
+    “全球都能积雪”带来一个必然的工程问题：雪必须<b>在某个位置平滑地变成 0</b>，否则边界上会出现一道硬边——
+    几何上是台阶、材质上是一条白线、压痕上是“走到这里突然踩不动”。实现里一共有五层淡出，各自负责不同的边界：
+  </p>
+
+  <table>
+    <thead><tr><th style="width:6%">#</th><th style="width:26%">在哪里</th><th style="width:32%">表达式</th><th>负责哪种边界</th></tr></thead>
+    <tbody>
+      <tr><td class="num">①</td><td>区域式 <code>cover</code></td><td><code>ramp(-165, 155, above + 90·drift)</code></td>
+        <td>雪线的软过渡，宽度约 320 m 并随风积上下推 ±90 m。这是最主要的“雪 → 裸地”过渡。</td></tr>
+      <tr><td class="num">②</td><td>区域式 <code>freeze</code> / <code>crust</code></td><td><code>ramp(-4, 1, -T)</code>、<code>(.38+.62·cold)·freeze</code></td>
+        <td>温度边界：0 °C 附近迅速变薄，4 °C 以上完全归零——低海拔暖区不会“薄薄一层贴在草地上”。</td></tr>
+      <tr><td class="num">③</td><td>两式的早退</td><td><code>height &lt; 1180−255</code>、<code>above &lt; −255</code></td>
+        <td>性能边界兼数值兜底：远离雪线时连噪声都不采，也避免极小值在 float 里抖成噪点。</td></tr>
+      <tr><td class="num">④</td><td>盆地式 ↔ 区域式</td><td><code>ramp(1950, 4500, distance)</code></td>
+        <td>两套公式之间的接缝。2.55 km 宽的过渡带里厚度、松软度、梯度同时按同一权重混合（1.4 节）。</td></tr>
+      <tr><td class="num">⑤</td><td>渲染侧压痕</td><td>20 m 戳记裁剪 + <code>smoothstep</code> 边缘衰减</td>
+        <td>视野边界：压痕在替换页边沿淡出到 0，避免出现“高度场被切断”的竖直断面（第 3 节）。</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    五层里，① 与 ② 决定“<b>雪在哪里结束</b>”，③ 是它的性能与数值兜底，④ 决定“<b>两套算法在哪里交接</b>”，
+    ⑤ 决定“<b>压痕在哪里收边</b>”。它们刻意用了同一种形状：<code>ramp</code>（即 smoothstep）——一阶导连续，
+    所以几何上看不到折线，光照上看不到法线突变。
+  </p>
+
+  <p>
+    还有一个容易漏掉的协作点：<b>接触判定用的是厚度本身，而不是“在不在雪区”</b>。
+    <code>contactSnowpack</code> 要求 <code>thickness ≥ 0.055 m</code> 才算踩到雪。
+    于是淡出带里的薄雪既不产生脚印、也不扬雪粉——淡出不仅发生在视觉上，也发生在交互上，
+    而且两边读的是同一个物理量，不需要再维护一套“雪区”定义去和它对齐。
+  </p>
+
+  <div class="stage">
+    <canvas class="cv" id="d13" data-w="1040" data-h="330" width="1040" height="330"></canvas>
+    <div class="ctrl">
+      <label>温度 <input type="range" id="d13t" min="-30" max="6" step="0.5" value="-8"><output id="d13to">−8 °C</output></label>
+      <label>湿度 <input type="range" id="d13m" min="0" max="1" step="0.02" value="0.55"><output id="d13mo">0.55</output></label>
+      <label>风积 drift <input type="range" id="d13d" min="-1" max="1" step="0.02" value="0.3"><output id="d13do">0.30</output></label>
+    </div>
+    <p class="cap">横轴是“相对雪线的高度” <code>above</code>（负值表示在雪线以下）。<b>绿色阶梯线</b>是 <code>cover</code>：
+      从 −165 m 起、+155 m 满，并随 <code>90·drift</code> 整体左右平移——拖动风积滑块可以看到整条边界被推走。
+      <b>青色线</b>是 <code>supply</code>（水汽 × 高度），<b>紫色线</b>是 <code>crust</code>（温度 × 冻结），
+      <b>白色粗线</b>是三者相乘得到的厚度。虚线是 <b>55 mm 的接触门槛</b>：只有它以上的雪才能踩出痕迹。
+      于是“雪开始变薄”和“脚印开始消失”并不在同一个位置——前者是连续淡出，后者是一条阈值。</p>
   </div>
 </section>
 
@@ -508,9 +778,16 @@ return { thickness, powder }</code></pre>
   <h2><span class="no">3</span>从戳记到高度场：4.2 cm 的“雪皮肤”</h2>
 
   <p>
-    <code>SnowField</code> 是这份实现的核心数据结构。它不是世界空间的高度图，而是<b>以 SnowTracks 中心为原点的局部切平面高度图</b>：
-    384 × 384 格，格距 <code>cell = 0.042 m</code>，覆盖 16.1 m × 16.1 m；轴向由 <code>frameAt(unit(center))</code> 给出，
+    <code>SnowField</code> 是这份实现的核心数据结构。它不是世界空间的高度图，而是<b>以“焦点”为原点的局部切平面高度图</b>
+    （焦点默认是相机眼，第三人称时取被控角色——见第 7.5 节）：
+    384 × 384 格，格距 <code>cell = 0.042 m</code>，覆盖 16.1 m × 16.1 m；轴向由 <code>frameAt(unit(focus))</code> 给出，
     第三轴是径向（<code>p.z = dot(offset, axis2)</code>），所以“高度”是沿星球径向的。
+  </p>
+
+  <p class="sub">
+    这里有一个关键的分工，也是“任意位置都能用”的原因：<b>高度图本身跟着焦点走，但戳记永远存行星坐标</b>。
+    换一个半球、瞬移到另一块雪地，只要把 <code>center</code> 重置到新位置、把戳记的行星坐标重新投影进局部轴，旧的压痕会自动落到正确的位置；
+    而 20 m 以外的戳记在第 3.4 节会被直接裁掉，不会拖慢重建。
   </p>
 
   <table>
@@ -542,9 +819,15 @@ profile = run * (shoulder*berm - base) + (0.17 + 0.12*powder)*nose</code></pre>
 
   <p class="sub">
     这里的 <code>smooth(t)</code> 是 <code>t²(3−2t)</code>（clamp 到 0…1），全部是廉价的多项式，没有三角函数。
-    <code>variation = 0.63·sin(v·0.81 + u·0.19) + 0.37·sin(u·1.67 − v·1.27)</code>（<code>u、v</code> 是世界固定的格坐标）
-    叠了两个不可通约的频率，所以雪埂的起伏既不会随戳记间距重复，也不会像单一正弦那样出现明显的周期条纹——这是注释里专门写的一条经验。
-    雪埂高度 <code>berm</code> 与前端推雪 <code>nose</code> 都乘上了 <code>powder</code>：粉雪被推开时堆得更高、更碎，湿雪只能挤出很浅的一圈。
+    <code>variation</code> 由两组不可通约频率的正弦叠加而成，<code>u、v</code> 是世界固定的格坐标，
+    所以雪埂的起伏既不会随戳记间距重复，也不会像单一正弦那样出现明显的周期条纹——这是注释里专门写的一条经验。
+    实现上它并不是每个格子调两次 <code>sin</code>：两组波被拆成 <code>sin/cos</code> 两个一维查表（按 <code>x</code> 与 <code>y</code> 各存四条），
+    再用和角公式 <code>sin(a+b)=sin a·cos b + cos a·sin b</code> 合成（见 3.4）。这样相邻戳记重叠处的纹理是<b>同一张连续场</b>，
+    不会出现“两个戳记各自一套花纹”的拼接感。
+  </p>
+
+  <p class="sub">
+    雪埂高度 <code>berm</code> 与前端推雪 <code>nose</code> 都乘上 <code>powder</code>：粉雪被推开时堆得更高、更碎，湿雪只能挤出很浅的一圈。
   </p>
 
   <h3>3.2 正负分开合成</h3>
@@ -590,9 +873,51 @@ displacement = profile * stamp.depth * remaining</code></pre>
   </div>
 
   <div class="callout warm">
-    <p><b>代价与取舍：</b>高度场是“相机无关”的，但它只覆盖 16 m。这也是为什么 <code>canCompress</code> 要限制 2400 m、
-    而 <code>contains()</code> 用 4500 m 的盆地半径做粗筛——真正细腻的压痕只在角色脚边，远处的雪靠雪层几何与着色表现。</p>
+    <p><b>代价与取舍：</b>高度图是“相机无关”的，但它只覆盖 16 m。这也是为什么压痕不能铺满整颗星球：
+    <b>细腻的压痕只在焦点脚边</b>，远处的雪靠雪层几何（第 1 节）与着色（第 6 节）表现。
+    接触判定因此不看“在不在雪盆里”，而是看脚下这一点的雪厚是否 ≥ 5.5 cm——同一个判据在赤道和极地都成立。</p>
   </div>
+
+  <h3>3.4 重建一次要付多少：15 Hz、块吸附、20 m 裁剪与查表噪声</h3>
+
+  <p>
+    <code>SnowField::update</code> 每帧被调用，但真正重算 384×384 的时刻很少。它有三道“先别急”的闸门：
+  </p>
+
+  <table>
+    <thead><tr><th style="width:26%">闸门</th><th style="width:30%">判据</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td>心跳</td><td><code>int(time·15)</code> 变化</td><td>最多 15 Hz 重建。雪是低频形变，60 Hz 重算纯属浪费。</td></tr>
+      <tr><td>块吸附</td><td>原点按 <code>blockSize = 12</code> 格对齐</td><td>只有跨过约 0.5 m 的块边界才换原点。否则每毫米移动都要重采整图，纹理会在雪面上“游动”。</td></tr>
+      <tr><td>戳记裁剪</td><td><code>|stamp.position − focus|² &gt; 20²</code></td><td>20 m 以外的戳记对这张 16 m 的图没有贡献，先扔掉再投影，省掉绝大部分越界遍历。</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    还有一处惰性初始化：高度数组与占用位图<b>不再每帧清零</b>，而是遇到第一个真正可见的戳记时才分配并清零。
+    雪地上大部分时间是“视野里一脚印、20 m 外几百个戳记”，这一条把空帧的成本从 384² 次写降到零。
+  </p>
+
+  <p>
+    <b>查表噪声</b>是为了消除一个视觉毛病。原来的雪埂起伏每格现算
+    <code>0.63·sin(v·.81+u·.19) + 0.37·sin(u·1.67−v·1.27)</code>，而 <code>u、v</code> 用的是<b>当前图的原点</b>坐标：
+    原点一跳（块吸附），同一个世界位置的花纹就换了相位；两个相邻戳记重叠处也各自算出一套互不相干的花纹，
+    雪埂上因此留下可见的“重复接缝”。
+  </p>
+
+  <pre><code>// 换原点时准备一次：把两组波在各 x / 各 y 上的 sin、cos 预先算好
+for i in 0..edge:
+    a = coarsePhase + x·coarseX ;  b = finePhase + x·fineX
+    bankX[i] = { sin a, cos a, sin b, cos b }        // y 方向同理存入 bankY
+
+// 内层循环里用和角公式合成：两次乘法代替两次 sin
+variation = .63·(bankX[x][0]·bankY[y][1] + bankX[x][1]·bankY[y][0])
+          + .37·(bankX[x][2]·bankY[y][3] + bankX[x][3]·bankY[y][2])</code></pre>
+
+  <p>
+    这样得到的不再是“每个戳记自己的一套花纹”，而是<b>一张固定在行星上的连续噪声场</b>：重叠处相位一致，原点移动时花纹不动。
+    代价是换原点时多 <code>2·384</code> 次三角函数，换来内层循环每格少两次——对动辄几万格的重建，这个交换很划算。
+  </p>
 </section>
 
 <section id="s4">
@@ -621,7 +946,10 @@ displacement = profile * stamp.depth * remaining</code></pre>
 
   <ul>
     <li><b>阴影和主视图共用同一份网格</b>：<code>useSnowMesh()</code> 在 CSM 与 G-Buffer 的 <code>geometry()</code> 里判断同一个 <code>snowDraw</code>，所以压痕不会只在画面里出现、阴影里却是平的。</li>
-    <li><b>只有最细一档页参与</b>：<code>snowTerrainPage()</code> 要求 <code>page.key.level == finestPageLevel</code>、顶点数 ≤ 160000、且页中心在雪盆内。粗页不动。</li>
+    <li><b>只有足够细的页参与</b>：<code>snowSupportsLod(chunk)</code> 要求 <code>level ≤ 1</code> 且
+      <code>gridSpacing(densityShift) · 2^level ≤ 2 m</code>——即“细分之后格距仍在 2 m 以内”的页才值得替换。
+      判据写成“实际格距”而不是“某一档 level”，是因为不同的 <code>densityShift</code> 会给出不同基准间距；
+      粗页不动，雪对它们只有材质上的白。</li>
     <li><b>预算硬上限</b>：每帧所有可见页 + 投影页加起来最多 192000 个顶点（<code>maximumFrameVertices</code>），超出就整页回退到原始网格。</li>
   </ul>
 
@@ -653,7 +981,7 @@ alpha = max(alpha, round(cover + compression));</code></pre>
   </p>
 
   <p>
-    <b>edgeFade 是 <code>2446063</code> 补上的第三重遮罩。</b>高度图是 384×384 的有限格子，最外几圈的位移只能拿到单边邻居，
+    <b>edgeFade 是第三重遮罩。</b>高度图是 384×384 的有限格子，最外几圈的位移只能拿到单边邻居，
     梯度会算成两倍，于是 16 m 见方的边界上会出现一圈“折起来”的雪皮——尤其在雪径两端的岩石旁边，看起来像雪面被撕开。
     现在按“离最近的格子边界还有多少米”做 0.7 m 的 smoothstep，位移与法线在边界内侧收紧到零，替换网格与原始网格的接缝就不再可见。
   </p>
@@ -932,10 +1260,17 @@ const float3 snowTint = lerp(lerp(powder, ice, saturate(.45*blueIce + .13*escarp
 
   <p>
     <code>snowyPine</code> 不是渲染期判出来的，而是<b>种树的时候就决定好的</b>。
-    <code>ecology.cpp</code> 在雪谷范围内（离雪谷中心 <code>snowBasinRadius</code> 以内）、
-    雪线以上 35–540 m、气温 −18…2 °C 的松树上打一个标记：
+    <code>ecology.cpp</code> 在布点时读<b>该点的雪厚</b>（<code>surface.snowThickness</code>）：
+    雪线以上 35–540 m、气温 −18…2 °C 的松树，只要脚下雪厚超过 8 cm 就打上标记：
     <code>shade = 131072 + round(255·rand)</code>——高位 <code>0x20000</code> 是位标，低字节仍然留给那棵树的随机明暗。
     一个整数同时带了“这是雪松”和“它有多亮”，不需要额外的属性通道。
+  </p>
+
+  <p class="sub">
+    这里用“雪厚 &gt; 8 cm”而不是“在雪盆半径内”，是为了让这条规则<b>自动跟着全球雪线走</b>：
+    换一个半球、换一个纬度，只要雪真的积起来了，松林就会跟着变成雪松，不需要再维护一张“雪区”的地图。
+    同一个厚度也被用来<b>压掉草与碎石</b>：草和碎石的生成概率乘上 <code>1 − smooth(.11, .48, thickness)</code>，
+    于是雪越厚草越少，48 cm 以上基本只剩雪。这解释了为什么雪坡上没有一根草从雪里钻出来。
   </p>
 
   <p>
@@ -1003,8 +1338,9 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
     ① <code>sky_lighting.hlsli</code>（天光/环境光模块，内含 <code>pbrDirect</code> 与 <code>skyIrradiance</code>）新增了
     <code>snowFill</code>，并让 <code>skyIrradiance</code> 的强度改由 <code>skyLightWeight</code> 驱动（可做天光强弱的 A/B）；
     ② <code>atmosphere.hlsl</code> 只在 <code>cbuffer Camera</code> 里加了 <code>grassField</code> /
-    <code>grassFieldBounds</code> 两个 float4——那是交互区域的数据通道，所有 pass 共用这份 cbuffer。
-    两个文件出现在同一批提交里，但大气散射本身没有改动。</p>
+    <code>grassFieldBounds</code> 两个 float4——那是<b>草交互</b>区域的数据通道，所有 pass 共用这份 cbuffer。
+    两个文件出现在同一组改动里，但大气散射本身没有因为雪改动过：雪没有引入新的散射介质，
+    它影响的只是地表反射与天光权重。</p>
   </div>
 
   <p class="sub">
@@ -1051,10 +1387,9 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
   <h2><span class="no">7</span>那次修复：把交互从顶点着色器搬到 Compute 队列</h2>
 
   <p>
-    雪地交互提交后 16 分钟，紧接着一次提交叫
-    <i>“Cache Ecology grass interaction and PP2 poses on the compute queue”</i>。
-    这次改的不是雪，而是<b>和雪同一批上线的草交互</b>——但它们共用同一份“推力场”，
-    而且暴露了同一个结构性问题。
+    雪地交互上线之后，紧跟着还有一次独立的重构，改的不是雪本身，而是<b>与雪共用同一份“推力场”的草交互</b>——
+    但两者暴露的是同一个结构性问题：<b>一份每帧只该算一次的状态，被写进了每个顶点、每个 pass、每一帧</b>。
+    这一节把它当作一个反面教材读：任何“逐顶点采样一张共享小图”的写法，都会长成这个样子。
   </p>
 
   <h3>7.1 症状：同一份计算被算了 N 遍</h3>
@@ -1162,26 +1497,26 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
       <label>绘制 pass <input type="range" id="d8p" min="1" max="5" step="1" value="3"><output id="d8po">3</output></label>
     </div>
     <p class="cap">同一画面的顶点级计算次数（对数刻度）：修复前 = 实例 × 顶点 × (4 次场采样 + 2 帧) × pass；
-      修复后 = 实例 × (1 次 CS 作业) + 顶点 × 1 次四元数/4 float 读取。倍数差就是这次提交要拿回来的帧时间。</p>
+      修复后 = 实例 × (1 次 CS 作业) + 顶点 × 1 次四元数/4 float 读取。倍数差就是这次重构要拿回来的帧时间。</p>
   </div>
 
   <p>
     <b>为什么这次修复和雪地文档写在一起：</b>草交互的推力场、雪的压实覆盖、以及这一版新增的
-    <code>grassField</code> cbuffer 是同一次提交进来的；而“把逐顶点计算搬走”这个模式，后来也被用作
+    <code>grassField</code> cbuffer 是同一次改动引进来的；而“把逐顶点计算搬走”这个模式，后来也被用作
     “雪的高度场只在 Compute 生成、VS 只读”的同一思路。换句话说：<b>雪教给这个项目的是“别在顶点里算状态”</b>。
   </p>
 
-  <h3>7.5 连带故障：控制 Invoker 走位时，雪面不再出压痕</h3>
+  <h3>7.5 第二次返工：把“以痕迹中心为准”换成“以雪量场为准”</h3>
 
   <p>
-    Compute 化之后紧接着的那次提交，标题是
-    <i>“Restore live voxel snow deformation for Invokers”</i>——雪又坏了，而且是<b>静默</b>坏的：
-    不报错、不闪烁，只是踩上去不再出现压痕，画面像一块干净的雪壳。原因不在变形算法，而在两条“附近还有什么”的判据被并到别的系统之后各偏了一点。
+    这一节是全文最值得维护者读的一段。上一版交互能跑，但<b>只在雪盆里、只在第三/第一人称的特定机位下</b>成立；
+    换半球、瞬移到另一块雪地、或者把相机拉远，压痕就消失。它坏了三次，而且每次都是<b>静默</b>坏的：
+    不报错、不闪烁，画面只是一块干净的雪壳。
   </p>
 
   <p>
-    <b>第一处是替换网格的顶点预算。</b>第 4.1 节的流程里，替换网格的价格是“整页原顶点 + 受影响三角形的细分”。
-    <code>prepareSnowPages()</code> 在动手前先算这本账：
+    <b>第一处：替换网格的顶点预算。</b>第 4.1 节的流程里，替换网格的价格是“整页原顶点 + 受影响三角形的细分”。
+    <code>prepareSnowPages()</code> 动手前先算这本账：
   </p>
 
   <pre><code>std::size_t base=0, affected=0;
@@ -1192,58 +1527,95 @@ const unsigned divisions=std::min(nominal,fit);              // 16 段装不下�
 
   <p>
     <code>maximumFrameVertices = 192000</code>。<b><code>base</code> 超了就直接 <code>return</code></b>，
-    这一段是硬失败而不是降级——它是为“相机突然飞出一大片地形”准备的保险丝，但页的合并粒度也会踩到它。
-    地形页原本按 <code>chunk.level + (2 或 3)</code> 合并相邻 chunk（合并越粗、页越少、绘制批次越高），
-    一页的原顶点数因此可能已经接近甚至超过 19.2 万。雪只在这里插一脚：同样的三角形，合并粗了就装不下细分。
-    修复的写法是把“有雪”作为分组条件的一部分：
+    这是硬失败而不是降级——它本来是为“相机突然飞出一大片地形”准备的保险丝，但页的合并粒度也会踩到它：
+    地形页按 <code>chunk.level + (2 或 3)</code> 合并相邻 chunk，一页的原顶点数可能已经接近 19.2 万，
+    同样的三角形合并粗了就装不下细分。所以“有雪”必须成为<b>分组条件的一部分</b>：
   </p>
 
-  <pre><code>const bool trackSnow = terrain==Ecology &amp;&amp; chunk.level==0 &amp;&amp;
-                       snowTracks_.overlapsCompression(bounds(chunk));
+  <pre><code>const bool trackSnow = terrain == Ecology &amp;&amp; snowSupportsLod(chunk) &amp;&amp;
+                       planet_.mayHaveSnow(bounds(chunk));
 const int grouping = trackSnow ? (chunk.densityShift&lt;=-2 ? 0 : 1)      // 雪区：细页
                                : (chunk.level==0 &amp;&amp; chunk.densityShift&lt;=-2 ? 2 : 3);
 const int level = chunk.level + grouping;</code></pre>
 
   <p>
-    判据是 <code>overlapsCompression()</code>：只有落在“可压缩半径”内的 chunk 才换细页，
-    因为压痕只会出现在这个范围内。这样做的代价是雪区的绘制批次变多、页表更碎，
-    换来的是每页的原顶点数稳稳落在预算内，细分一定放得下。
-  </p>
-
-  <p>
-    <b>第二处是高度场该跟着谁。</b><code>prepareSnowField()</code> 原来以<b>相机眼</b>为中心铺 384×384 的网格，
-    并且在 <code>!tracks->contains(eye)</code> 时直接判空。第三人称控制 Invoker 走位时，相机在身后 6–10 m，
-    网格只盖住画面这一侧，角色走到视野边缘或镜头拉远，压痕就落到了网格之外。
-    修复后引入 <code>camera.snowFocus</code>：把焦点放到“正在被控制的那个实体”身上（Invoker 或狼），
-    再把它沿切平面向相机方向最多拉开 2.5 m，避免网格完全脱离视野：
-  </p>
-
-  <pre><code>Vec focus=eye;
-if (camera.snowFocus &amp;&amp; tracks-&gt;contains(*camera.snowFocus)) {
-    const Vec up=unit(*camera.snowFocus), offset=eye-*camera.snowFocus;
-    const Vec tangent=offset-up*dot(offset,up);
-    focus=*camera.snowFocus+tangent*std::min(1.0,2.5/std::max(length(tangent),.01));
-}
-if (snowField.update(*tracks,focus,tracks->time())) ++snowFieldGeneration;</code></pre>
-
-  <p>
-    同时 <code>update()</code> 多了一个“中心变了”的判断（<code>newCenter</code>）：以前只有网格原点或 15 Hz 心跳变化才重建，
-    现在只要戳记中心移动就重建。否则跟着角色走的时候，网格会停在原地，而压痕跟着角色走了。
+    这里换了判据，是这次返工的核心：从 <code>snowTracks_.overlapsCompression(bounds(chunk))</code>
+    换成 <code>planet_.mayHaveSnow(bounds(chunk))</code>。旧判据问的是“这一页离<b>痕迹中心</b>够近吗”，
+    新判据问的是“这一页<b>可能有雪</b>吗”。差别不只是精度：
   </p>
 
   <table>
-    <thead><tr><th>症状</th><th>真正的判据</th><th>修法</th></tr></thead>
+    <thead><tr><th style="width:26%">判据</th><th style="width:34%">旧：以痕迹中心为准</th><th>新：以雪量场为准</th></tr></thead>
     <tbody>
-      <tr><td>雪面完全平，连雪粉都没有</td><td><code>prepareSnowField</code> 返回 false：网格没盖住戳记</td><td>焦点跟实体 + 切向限位 2.5 m</td></tr>
-      <tr><td>压痕出现一帧又消失</td><td>网格中心不更新，<code>update()</code> 提前返回</td><td>加 <code>newCenter</code> 判据</td></tr>
+      <tr><td>依赖什么</td><td>戳记中心、可压缩半径 2400 m</td><td>页包围盒 + 雪线函数</td></tr>
+      <tr><td>稳定性</td><td>角色走动 → 中心移动 → 同一个页在“有雪/无雪”之间反复切换</td><td>纯函数，同一页任何时候结论相同</td></tr>
+      <tr><td>跨半球</td><td>痕迹中心在另一半球，距离永远 &gt; 4500 m，恒为 false</td><td>按页自身的纬度与高度判断，南北半球各自成立</td></tr>
+      <tr><td>换人/瞬移</td><td>重置后中心突变，整片页重新分类，出现成片闪变</td><td>分类不变，只有高度场换位置</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    <b>第二处：接触判定里的“中心”。</b><code>contactSnowpack</code> 原来是成员函数，开头先查
+    <code>contains(position)</code>——距离中心 4500 m 内才继续。于是即使 <code>sampleSnowpack</code> 在另一块雪地上
+    算出了 0.8 m 的雪，接触也会在第一步被判死；狼和 Invoker 走在上面什么都不会发生。
+    现在它是<b>静态函数</b>，只问两件事：位置在球壳外吗、脚下雪厚够 55 mm 吗。
+    <b>“雪够不够厚”取代了“在不在盆地内”</b>，这也是 1.7 节说的“淡出同时发生在交互上”的落点。
+  </p>
+
+  <pre><code>static SnowpackSample contactSnowpack(const Planet&amp; planet, Vec position) {
+    if (length(position) &lt; planetRadius * .5) return {};          // 球壳以内，不是地表
+    const Vec dir = unit(position);
+    const auto sample = planet.snowpack(dir, length(position) - planetRadius);
+    return sample.thickness &gt;= .055 ? sample : SnowpackSample{};    // 太薄：踩不出印
+}</code></pre>
+
+  <p>
+    <b>第三处：渲染场把两个坐标空间混着用。这是最隐蔽的一处。</b>戳记存的是<b>行星坐标</b>（以球心为原点），
+    而 <code>camera.eye</code> 是<b>世界坐标</b>（相机可以离球心几万米）。旧代码在
+    <code>prepareSnowField</code> 里直接用 <code>contains(camera.eye)</code>、在
+    <code>uploadSnowPowder</code> 里把 <code>lift-&gt;position</code>（行星坐标）直接当世界坐标用，
+    于是雪粉出现在离星球几万米的空中，而高度场因为 <code>contains(eye)</code> 判空根本不生成。
+    修法只有一句话：<b>进入渲染场之前，所有位置统一减 <code>planetCenter</code></b>；
+    出来时再补回去。
+  </p>
+
+  <pre><code>const Vec eye = camera.eye - camera.planetCenter;      // 统一到行星坐标
+...
+puff.position = lift->position + camera.planetCenter;   // 补回世界坐标再上传</code></pre>
+
+  <p>
+    顺带修掉了“网格跟着相机还是跟着角色”的摇摆。现在：
+  </p>
+
+  <pre><code>const Vec radial = unit(focus), reference = radial * planetRadius;
+if (length(center - reference) &gt; 512) {     // 只有真的走远了才换坐标架
+    center = reference;
+    axes = frameAt(radial);
+    bankOrigin.reset();                      // 查表噪声的相位随新坐标架重建
+}
+const Vec offset = focus - center;            // 原点吸附仍按 12 格块走</code></pre>
+
+  <p>
+    <b>为什么是 512 m 而不是“每帧重建”？</b>因为坐标架一换，第 3.4 节那两张 <code>sin/cos</code> 查表的相位就得重算；
+    每帧重建等于每帧把整张雪埂花纹重洗一遍，视觉上就是雪埂在“沸腾”。512 m 的阈值让坐标架在玩家正常活动范围内基本不动，
+    只有真的换了山头才换轴——而这个距离已经远大于高度场本身 16 m 的尺寸，切换时画面里本来就没有压痕。
+  </p>
+
+  <table>
+    <thead><tr><th>症状</th><th>真正的根因</th><th>修法</th></tr></thead>
+    <tbody>
+      <tr><td>只有雪盆里出压痕，走到别的雪地没有</td><td>页分类用 <code>overlapsCompression</code>，跨半球恒 false</td><td>改用 <code>mayHaveSnow(bounds)</code></td></tr>
+      <tr><td>雪很厚但踩不出印</td><td><code>contactSnowpack</code> 先查 4500 m 中心距</td><td>改成静态、按 55 mm 厚度判定</td></tr>
+      <tr><td>雪面完全平，雪粉飘在天上</td><td>行星坐标与世界坐标混用，<code>contains(eye)</code> 判空</td><td>统一减 <code>planetCenter</code>，补回时再加</td></tr>
+      <tr><td>压痕出现一帧又消失</td><td>网格中心不更新，<code>update()</code> 提前返回</td><td>512 m 阈值触发 <code>newCenter</code></td></tr>
       <tr><td>压痕只出现一半、跨页处断开</td><td><code>base &gt; 192000</code> 整页放弃</td><td>雪区改用细页分组</td></tr>
     </tbody>
   </table>
 
   <p>
-    这三条都值得记住，因为它们的共同点是<b>“失败时保持原样”</b>——系统不会崩，只是安静地不生效。
-    雪地这条链路上所有类似的保险丝（预算、接触门槛、坡度归零）都应当配一条可观测的计数，
-    否则下一次回归仍然只能靠人眼在雪面上找压痕。
+    这五条值得记住，因为它们的共同点是<b>“失败时保持原样”</b>：系统不会崩，只是安静地不生效。
+    所以雪地这条链路上每一个“保险丝”（顶点预算、接触门槛、坡度归零、页分类）都应该配一条可观测的计数或断言——
+    第 8 节那四个离线用例就是干这个的。否则下一次回归仍然只能靠人眼在雪面上找压痕，而“今天这块雪好像有点平”永远不是一个能复现的 bug 报告。
   </p>
 </section>
 
@@ -1251,8 +1623,8 @@ if (snowField.update(*tracks,focus,tracks->time())) ++snowFieldGeneration;</code
   <h2><span class="no">8</span>怎么验证：四个可复现的离线用例</h2>
 
   <p>
-    雪地交互最容易出现“画面看着像、数据其实没接上”的问题，所以两次提交都配了可在 CI / 本地跑的离线捕获，
-    它们不看截图好不好看，只断言几何与光照的<b>数值关系</b>。
+    雪地交互最容易出现“画面看着像、数据其实没接上”的问题，所以这一块配了四个可在 CI / 本地跑的离线捕获，
+    它们不看截图好不好看，只断言几何与光照的<b>数值关系</b>。下面按“看几何 → 看时序 → 看逻辑 → 看性能”排。
   </p>
 
   <h3>8.1 <code>--capture-snow</code>：压痕、雪埂、雪粉、恢复</h3>
@@ -1296,7 +1668,31 @@ if (snowField.update(*tracks,focus,tracks->time())) ++snowFieldGeneration;</code
     <li>瞬移 20 m 的 Invoker：重新建立接触，sink &lt; 0.05，不产生“长雪沟”。</li>
   </ul>
 
-  <h3>8.4 修复的 A/B：<code>--capture-ecology-deformation</code></h3>
+  <h3>8.4 远雪点：<code>tests/ecology.cpp</code> 的南北半球用例</h3>
+
+  <p>
+    “全球都能积雪”光靠人眼看不算数，所以测试里直接<b>搜</b>两个远雪点：在 66°–84° 之间，
+    南北半球各找一个满足三个条件的格子——脚下雪厚 ≥ 0.52 m、地面法线与径向点积 ≥ 0.98（够平）、
+    并且 8 m 外仍有 ≥ 0.38 m 的雪。三个条件一起排除了“一小撮孤雪”和“陡坡上的雪”。找到之后断言：
+  </p>
+
+  <table>
+    <thead><tr><th style="width:38%">断言</th><th>含义</th></tr></thead>
+    <tbody>
+      <tr><td><code>|contactSnowpack(p).thickness − sampleSurface(dir,0).snowThickness| &lt; 0.005</code></td><td>接触路径与地形路径读的是同一份厚度，误差只允许来自二次估算的毫米级迭代。</td></tr>
+      <tr><td><code>mayHaveSnow(bounds(keyAt(ground)))</code> 为真</td><td>这个远雪点所在的地形页必须被判为“可能有雪”，否则页面不会被替换，雪只能是材质上的白。</td></tr>
+      <tr><td>两个半球各有一条 <code>sink &gt; 0.20 m</code> 的戳记</td><td>真的踩下去能压出深坑，而不只是“有厚度”这个数字。</td></tr>
+      <tr><td>戳记位置与地面高度差 &lt; 0.001</td><td>行星坐标没有在某个环节被错当成世界坐标（7.5 节的第三处）。</td></tr>
+      <tr><td>暖草甸既无接触、也无变形页</td><td>反向断言：不该有雪的地方不能“顺手”长出雪来。</td></tr>
+    </tbody>
+  </table>
+
+  <p class="sub">
+    这类用例的价值在于它<b>不写死一个坐标</b>，而是按条件去搜。星球参数一改（雪线下调、噪声种子变化），
+    测试会自己找到新的雪点；只有“全球雪”真的坏了，它才会失败。
+  </p>
+
+  <h3>8.5 修复的 A/B：<code>--capture-ecology-deformation</code></h3>
 
   <p>
     固定一块 36 m × 38 m 的草地页面、13×29 株草、两棵树（阔叶/白桦）、两枚交互体，然后在
@@ -1317,23 +1713,27 @@ if (sample("cached") != reference)
 </section>
 
 <section id="s9">
-  <h2><span class="no">9</span>九个坑，和它们换来的设计</h2>
+  <h2><span class="no">9</span>坑与结论：从一口雪盆到整颗星球踩过的地方</h2>
 
   <ol>
     <li><b>“改地形”是最贵的方案。</b>碰撞、体素页、LOD、服务端地形都要跟着动；改成“未变形地形 + 浅高度场”，整条链路零侵入。</li>
     <li><b>4.2 cm 的坑放在 1 m 的三角形上没有顶点可推。</b>必须局部细分，而且只细分被覆盖的三角形，其余原样拷贝。</li>
     <li><b>陡壁会被拉成布。</b>所以 deform 里用 <code>grade = (n·up − 0.68)/0.2</code> 做遮罩，47° 以上完全不位移。</li>
-    <li><b>高度图边界会出现台阶。</b>所以有 <code>altitudeFade</code>：离上下边界 24 cm 内位移归零；<code>2446063</code> 又补了 <code>edgeFade</code>，四周 0.7 m 内也归零，接缝不再翻边。</li>
+    <li><b>高度图边界会出现台阶。</b>所以有 <code>altitudeFade</code>：离上下边界 24 cm 内位移归零；另有 <code>edgeFade</code> 让四周 0.7 m 内也归零，接缝不再翻边。</li>
     <li><b>凹坑和雪埂不能统一取极值。</b>负数取 min、正数只在非负格取 max，两套极值才同时成立。</li>
     <li><b>每帧重构整张高度图会卡。</b>原点按 12 格（约 0.5 m）吸附，重建频率锁 15 Hz，整页顶点预算 192k。</li>
-    <li><b>雪埂随戳记间距重复。</b>所以 swept 截面的 <code>variation</code> 用世界格坐标、并叠两个不可通约的频率。</li>
+    <li><b>按戳记各自算雪埂花纹会拼不上。</b>改成按行星固定的两组波、查表合成（3.4），重叠处才连续。</li>
     <li><b>压实雪会被材质系统判成裸岩。</b>把“松散堆雪 / 压实量”两个量写进顶点色 alpha（32…104 / 111…208），材质里削弱 87% 的坡度惩罚，再用 <code>snowCompression</code> 补一层压暗。</li>
-    <li><b>别在顶点着色器里算状态。</b>这就是第 7 节：一次 Compute 写缓存，所有 pass 只读，顺带解决阴影与 TAA 的不一致。</li>
+    <li><b>别在顶点着色器里算状态。</b>一次 Compute 写缓存，所有 pass 只读，顺带解决阴影与 TAA 的不一致（第 7 节）。</li>
+    <li><b>别用“离某个中心多远”当雪区判据。</b>只要判据依赖痕迹中心，跨半球就恒假、来回走就闪变。判据必须只依赖页本身与雪量场（1.5 节）。</li>
+    <li><b>别在渲染层混用行星坐标与世界坐标。</b>戳记是行星坐标，<code>camera.eye</code> 是世界坐标；混一次，雪粉就飘到几万米高空、高度场直接判空（7.5 节）。</li>
+    <li><b>全球化的第一步不是“把公式推广”，而是“把判据去中心化”。</b>公式早就能算任意点，真正拦住它的是四处 <code>contains(中心)</code> 式的早退。</li>
   </ol>
 
   <div class="callout good">
     <p><b>如果只记一句话：</b>雪地交互不是“给地面加位移”，而是“维护一份有时效的接触记录，把它的影响局部地、可逆地、按时失效地烙进渲染几何，
-    并让所有绘制通道读到同一份结果”。</p>
+    并让所有绘制通道读到同一份结果”；而它能在任意经纬度成立，是因为<b>雪量场是纯函数、接触判据只看厚度、渲染场跟着焦点换坐标系</b>，
+    三者都不依赖“玩家从哪儿来、走过哪条路”。</p>
   </div>
 </section>
 
@@ -1344,20 +1744,28 @@ if (sample("cached") != reference)
   <table>
     <thead><tr><th>常量</th><th>值</th><th>位置</th></tr></thead>
     <tbody>
-      <tr><td>雪盆半径 / 可压缩半径</td><td class="num">4500 m / 2400 m</td><td><code>terrain.hpp</code> · <code>canCompress</code></td></tr>
-      <tr><td>厚度项</td><td class="num"><code>base×shape×coverage×edge×retention</code>，base .40–1.03 / shape .44–1.48</td><td><code>sampleSnowpack</code></td></tr>
-      <tr><td>coverage / elevation / cold</td><td class="num">ramp(−52,150) / ramp(20,690) / ramp(1,13, −T)</td><td><code>sampleSnowpack</code></td></tr>
-      <tr><td>风积噪声特征长度</td><td class="num">51 m（9 octave） / 9.5 m（4 octave），沿风向压 0.66</td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>雪线</td><td class="num"><code>max(1180, 5050 − 4780·lat^1.22 − 300·(moisture−.5))</code>，<code>lat = asin|z|·2/π</code></td><td><code>snowlineAt</code> / <code>latitudeFraction</code></td></tr>
+      <tr><td>雪线余量</td><td class="num"><code>snowlineMargin = 255 m</code>（所有早退共用）</td><td><code>planet_geology.cpp</code></td></tr>
+      <tr><td>三区边界</td><td class="num">盆地 ≤ 1950 m ／ 交叉 1950–4500 m ／ 区域 ≥ 4500 m</td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>盆地式厚度</td><td class="num"><code>base×shape×coverage×retention</code>，base .40–1.03 / shape .44–1.48</td><td><code>sampleBasinSnowpack</code></td></tr>
+      <tr><td>coverage / elevation / cold</td><td class="num">ramp(−52,150) / ramp(20,690) / ramp(1,13, −T)</td><td><code>sampleBasinSnowpack</code></td></tr>
+      <tr><td>盆地风积噪声</td><td class="num">51 m（9 octave） / 9.5 m（4 octave），沿风向压 0.66</td><td><code>sampleBasinSnowpack</code></td></tr>
       <tr><td>坡面留存网格</td><td class="num">48 m/格 ±4.5 km；2 m/格 ±128 m；88–118 m 混合；<code>.10+.90·smooth(.70,.96,grade)</code></td><td><code>bakeSnowSlopes</code></td></tr>
-      <tr><td>松软度 powder</td><td class="num"><code>clamp(.42+.36·cold+.24·deposit−.19·moisture−.25·(1−retention), .18, .93)</code></td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>盆地 powder</td><td class="num"><code>clamp(.42+.36·cold+.24·deposit−.19·moisture−.25·(1−retention), .18, .93)</code></td><td><code>sampleBasinSnowpack</code></td></tr>
+      <tr><td>区域式厚度</td><td class="num"><code>supply·crust·(.95+.46·drift)·cover</code>；cover = ramp(−165,155, above+90·drift)</td><td><code>sampleRegionalSnowpack</code></td></tr>
+      <tr><td>区域式系数</td><td class="num">supply <code>.20+.22m+.40alt+.17cold</code>；crust <code>(.38+.62cold)·freeze</code>；freeze ramp(−4,1,−T)</td><td><code>sampleRegionalSnowpack</code></td></tr>
+      <tr><td>区域风积</td><td class="num">58 m 特征长度（9 octave），风向 <code>(.69,−.16,.68)</code>，沿风向压 0.57</td><td><code>sampleRegionalSnowpack</code></td></tr>
+      <tr><td>区域 powder</td><td class="num"><code>clamp(.43+.32·cold+.16·drift−.19·moisture, .18, .93)</code></td><td><code>sampleRegionalSnowpack</code></td></tr>
       <tr><td>戳记上限 / 回填时间</td><td class="num">4096 / 100 s</td><td><code>SnowTracks</code></td></tr>
       <tr><td>脚掌落地 / 释放阈值</td><td class="num">0.063 / 0.083 × scale</td><td><code>stepPaw</code></td></tr>
       <tr><td>脚掌深度</td><td class="num"><code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code></td><td><code>stepPaw</code></td></tr>
       <tr><td>加载时间</td><td class="num"><code>0.065 + 0.37·depth</code> 秒，起始 20%</td><td><code>loadedFraction</code></td></tr>
       <tr><td>Invoker 槽</td><td class="num">深 <code>min(.59, th·(.32+.36·powder))</code> / 半轴 <code>.365+.15d</code>×<code>.27+.13d</code> / 间距 .17 / preload .30 s</td><td><code>stepInvoker</code></td></tr>
-      <tr><td>接触门槛</td><td class="num"><code>thickness ≥ 0.055 m</code></td><td><code>contactSnowpack</code></td></tr>
-      <tr><td>高度场</td><td class="num">384² · 0.042 m · 16.1 m</td><td><code>SnowField</code></td></tr>
-      <tr><td>页细分 / 帧顶点预算</td><td class="num">2…16 段 / 192000</td><td><code>prepareSnowPage</code></td></tr>
+      <tr><td>接触门槛</td><td class="num"><code>thickness ≥ 0.055 m</code></td><td><code>contactSnowpack</code>（static）</td></tr>
+      <tr><td>页分类</td><td class="num">最高点 / 最靠极纬度 / moisture = 1，减 <code>255 m</code></td><td><code>Planet::mayHaveSnow</code></td></tr>
+      <tr><td>高度场</td><td class="num">384² · 0.042 m · 16.1 m；坐标架 <code>512 m</code> 阈值重建</td><td><code>SnowField</code></td></tr>
+      <tr><td>戳记裁剪 / 重建闸门</td><td class="num">20 m ／ 15 Hz + 12 格块吸附</td><td><code>SnowField::update</code></td></tr>
+      <tr><td>页细分 / 帧顶点预算</td><td class="num">2…16 段 / 192000；<code>snowSupportsLod</code>: level ≤ 1 且间距 ≤ 2 m</td><td><code>prepareSnowPage</code> / <code>snowSupportsLod</code></td></tr>
       <tr><td>顶点色 alpha</td><td class="num">32…104 堆雪（÷.041）/ 111…208 压实（÷.14）</td><td><code>SnowField::deform</code></td></tr>
       <tr><td>位移遮罩</td><td class="num">slopeSupport(.68,.20) · altitudeFade 24 cm · edgeFade 0.7 m</td><td><code>SnowField::deform</code></td></tr>
       <tr><td>姿态池</td><td class="num">8192 作业 · 12 MiB · 16 B/草 · 64 B/关节</td><td><code>ecology_deform.hlsli</code></td></tr>
@@ -1368,34 +1776,38 @@ if (sample("cached") != reference)
   <table>
     <thead><tr><th>文件</th><th>职责</th></tr></thead>
     <tbody>
-      <tr><td><code>src/snow_tracks.hpp</code></td><td>接触数据模型：Stamp / Paw / Invoker / Lift，加载与到期</td></tr>
-      <tr><td><code>src/renderer_snow.inl</code></td><td>SnowField 高度场、页细分与变形、雪粉展开与上传</td></tr>
+      <tr><td><code>src/snow_tracks.hpp</code></td><td>接触数据模型：Stamp / Paw / Invoker / Lift，加载与到期；<code>contactSnowpack</code> 是 static</td></tr>
+      <tr><td><code>src/renderer_snow.inl</code></td><td>SnowField 高度场（含查表雪埂噪声）、页细分与变形、雪粉展开与上传</td></tr>
       <tr><td><code>src/snow_trail.inl</code></td><td>雪径场景：带雪帽的岩石、枯木、草丛，以及雪径的朝向与光照</td></tr>
       <tr><td><code>src/shaders/snow_powder.hlsl</code></td><td>雪粉 VS/PS：DF64 相机相对、软深度、预乘 alpha</td></tr>
       <tr><td><code>src/shaders/ecology_surface.hlsli</code></td><td>四种地表材质混合，含 packedSnow 的坡度修正与雪层参数</td></tr>
       <tr><td><code>src/shaders/sky_lighting.hlsli</code></td><td>pbrDirect / skyIrradiance / 新增 snowFill</td></tr>
       <tr><td><code>src/shaders/deferred.hlsl</code></td><td>解包 packedSnow、接上 snowFill、skyLightWeight</td></tr>
       <tr><td><code>src/shaders/ecology_deform.hlsli</code></td><td>姿态预留、Job 队列、Indirect 派发、姿态写回与采样</td></tr>
-      <tr><td><code>src/planet_geology.cpp</code></td><td>雪盆选址（winterScore）与雪层叠加（withSnowpack）</td></tr>
-      <tr><td><code>src/viewer.cpp</code></td><td>Ctrl+3 接管、Invoker 雪接触、捕获与断言</td></tr>
+      <tr><td><code>src/planet_geology.cpp</code></td><td>雪盆选址（winterScore）、盆地式与区域式雪量、三区混合、<code>mayHaveSnow</code></td></tr>
+      <tr><td><code>src/viewer.cpp</code></td><td>Ctrl+3 接管、Invoker 雪接触、页分组（<code>mayHaveSnow</code>）、捕获与断言</td></tr>
+      <tr><td><code>src/ecology.cpp</code></td><td>按雪厚决定雪松、压掉草与碎石、树根与岩石埋深</td></tr>
+      <tr><td><code>tests/ecology.cpp</code></td><td>南北半球远雪点回归（8.4）</td></tr>
     </tbody>
   </table>
 
-  <h3>10.3 提交链</h3>
+  <h3>10.3 不变量：改代码前必须保持的六条</h3>
   <table>
-    <thead><tr><th>提交</th><th>内容</th></tr></thead>
+    <thead><tr><th style="width:34%">不变量</th><th>破坏了会发生什么</th></tr></thead>
     <tbody>
-      <tr><td class="num">0add183</td><td>交互式雪径 + 草交互：雪盆选址、雪层、接触模型、高度场、细分替换、雪粉、snowFill、雪松、DRED 诊断</td></tr>
-      <tr><td class="num">5446cd8</td><td>把草交互推力与 PP2 关节姿态搬到 Compute 队列缓存，修正阴影/TAA 不一致并追回帧时间（第 7 节）</td></tr>
-      <tr><td class="num">0bb06c8</td><td>恢复 Invoker 的实时体素雪变形：雪区改用细页分组（避开 19.2 万顶点预算），高度场焦点跟随被控实体（第 7.5 节）</td></tr>
-      <tr><td class="num">38ac128</td><td>新雪层模型：五项相乘的厚度 + powder 通道、深度相关的加载时长、双通道顶点色 alpha、powder 驱动的雪埂与雪粉</td></tr>
-      <tr><td class="num">2446063</td><td>修地形边界处的变形（edgeFade），雪径岩石改成“带雪帽、按雪层厚度调形”，树根埋进雪里</td></tr>
+      <tr><td>雪量场是<b>纯函数</b>：只依赖方向与高度</td><td>同一座山在不同机位/不同路径下雪厚不同，出现“回头雪没了”这类无法复现的 bug。</td></tr>
+      <tr><td>雪线只有<b>一个定义</b>（<code>snowlineAt</code>），四处共用</td><td>雪线与材质、页分类、接触三处不一致，过渡带里出现半有半无的裂缝。</td></tr>
+      <tr><td>盆地式与区域式在<b>交叉带同权重混合</b>，含 powder 与梯度</td><td>接缝处厚度台阶、法线折痕；粉雪比例被薄雪污染，压痕深度乱跳。</td></tr>
+      <tr><td>接触只看<b>厚度 ≥ 55 mm</b>，不看“在不在雪区”</td><td>需要第二套“雪区”定义去对齐，两套定义迟早漂移；淡出与交互脱节。</td></tr>
+      <tr><td>戳记存<b>行星坐标</b>，渲染场入口统一减 <code>planetCenter</code></td><td>跨半球错位、雪粉飘在空中、高度场判空（7.5 节）。</td></tr>
+      <tr><td>页分类与相机、驻留、痕迹<b>无关</b></td><td>页在“有雪/无雪”之间反复切换，成片闪变，且难以在单帧截图里发现。</td></tr>
     </tbody>
   </table>
 
   <p class="foot">
-    写作时间 2026-12-18。所有阈值、公式与常量取自 <code>2446063</code>，即雪地代码的最新一次迭代。
-    示例画布是<b>按同一批公式重写的简化仿真</b>，用于观察行为，数值范围与代码一致，但不代替 <code>--capture-snow</code> 的真机断言。
+    写作时间 2026-12-19，口径对应“Ecology 全星球积雪与交互”这一版实现。所有阈值、公式与常量取自仓库当前代码，
+    函数名可在 10.2 的文件地图里定位。示例画布是<b>按同一批公式重写的简化仿真</b>，
+    用于观察行为，数值范围与代码一致，但不代替第 8 节那些真机断言。
   </p>
 </section>
 
@@ -1529,16 +1941,18 @@ if (sample("cached") != reference)
     draw();
   })();
 
-  /* ---------- D2 : snowpack thickness ---------- */
+  /* ---------- D2 : snowpack thickness（盆地式 / 区域式 / 混合） ---------- */
   (function(){
     var cv = document.getElementById("d2"); if(!cv) return;
     var o = fit(cv), g = o.g, W = o.W, H = o.H;
     var ep = document.getElementById("d2p"), er = document.getElementById("d2r"), ed = document.getElementById("d2d");
     var op = document.getElementById("d2po"), orr = document.getElementById("d2ro"), od = document.getElementById("d2do");
     var P = { x:56, y:40, w:600, h:206 };
-    // 谷心代表值：湿度 .55 → moisture .881；雪线以上 260 m → elevation .318；−8 °C → cold .624
-    var MOIST = .881, ELEV = .318, COLD = .624;
-    var BASE = .40 + .19*MOIST + .30*ELEV + .14*COLD;
+    // 代表气候：湿度 .55 → moisture .881；雪线以上 260 m；−8 °C（freeze = 1）
+    var MOIST = .881, ELEV = .318, COLD = .624, ABOVE = 260;
+    var BASE   = .40 + .19*MOIST + .30*ELEV + .14*COLD;
+    var SUPPLY = .20 + .22*MOIST + .40*ELEV + .17*COLD;
+    var CRUST  = .38 + .62*COLD;
 
     function hash(i,s){ var x = Math.sin(i*127.1 + s*311.7)*43758.5453; return x - Math.floor(x); }
     function vnoise(x,f,s){
@@ -1552,9 +1966,20 @@ if (sample("cached") != reference)
       return { d: smoothstep(-.48,.58,.78*drift+.22*ripple), r: ripple };
     }
     function shape(d,ph){ var dp = deposit(d,ph); return .44 + .94*dp.d + .095*dp.r; }
-    function edge(d){ return 1 - smoothstep(1950,4500,d); }
-    function thickness(d,ph,ret){ return BASE * shape(d,ph) * edge(d) * ret * 100; }   // cm
-    function X(d){ return P.x + (d/4500)*P.w; }
+
+    // 盆地式：不做半径收尾，边缘交给交叉淡出
+    function basin(d,ph,ret){ return BASE * shape(d,ph) * ret * 100; }          // cm
+    // 区域式：纯解析——风积噪声（特征长度 58 m）+ 雪线软过渡，没有留存网格
+    function driftR(d){ return clamp(.62*vnoise(d,58,7) + .26*vnoise(d,151,8) + .12*vnoise(d,37,9), -1, 1); }
+    function regional(d){
+      var dr = driftR(d);
+      var cover = smoothstep(-165, 155, ABOVE + 90*dr);
+      return Math.max(0, SUPPLY * CRUST * (.95 + .46*dr) * cover) * 100;        // cm
+    }
+    function blendW(d){ return smoothstep(1950, 4500, d); }
+    function total(d,ph,ret){ var b = blendW(d); return basin(d,ph,ret)*(1-b) + regional(d)*b; }
+
+    function X(d){ return P.x + (d/6000)*P.w; }
     function Y(cm){ return P.y + P.h - (cm/160)*P.h; }
 
     var BX = 700, BW = 300;
@@ -1562,85 +1987,89 @@ if (sample("cached") != reference)
     function draw(){
       var ph = +ep.value, ret = +er.value, d0 = +ed.value;
       op.textContent = ph.toFixed(2); orr.textContent = ret.toFixed(2); od.textContent = d0 + " m";
-      frame(g,W,H,"雪层总厚度沿半径（cm）：base × shape × coverage × edge × retention，实线当前留存、虚线理想平地");
+      frame(g,W,H,"雪层厚度沿半径（cm）：盆地式、区域式与按 ramp(1950, 4500) 的混合");
       for(var cm=0;cm<=160;cm+=40){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(P.x,Y(cm)); g.lineTo(P.x+P.w,Y(cm)); g.stroke(); }
-      for(var d=0;d<=4500;d+=500){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(X(d),P.y); g.lineTo(X(d),P.y+P.h); g.stroke(); }
+      for(var d=0;d<=6000;d+=1000){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(X(d),P.y); g.lineTo(X(d),P.y+P.h); g.stroke(); }
+
+      // 交叉带
+      g.fillStyle = "rgba(79,195,247,.06)";
+      g.fillRect(X(1950), P.y, X(4500)-X(1950), P.h);
+
       axis(g,P.x,P.y+P.h,P.x+P.w,P.y);
       g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
       for(var cm2=0;cm2<=160;cm2+=40) g.fillText(cm2, 30, Y(cm2)+4);
-      for(var d2=0;d2<=4500;d2+=1000) g.fillText((d2/1000).toFixed(1)+" km", X(d2)-14, P.y+P.h+16);
-      g.save(); g.translate(16, P.y+P.h/2); g.rotate(-Math.PI/2);
+      for(var d2=0;d2<=6000;d2+=1000) g.fillText((d2/1000).toFixed(0)+" km", X(d2)-12, P.y+P.h+16);
+      g.save(); g.translate(14, P.y+P.h/2); g.rotate(-Math.PI/2);
       g.textAlign = "center"; g.fillText("厚度 (cm)", 0, 0); g.textAlign = "left"; g.restore();
+      g.fillStyle = "rgba(79,195,247,.55)"; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("交叉淡出 1.95–4.5 km", X(1950)+6, P.y+14);
 
-      // 逐像素包络：每列覆盖约 7.5 m，9.5 m 的 ripple 在这一尺度上是“带状抖动”
-      var lo = [], hi = [], mid = [], dLo = [], dHi = [];
-      for(var px=0; px<=P.w; px++){
-        var dc = px/P.w*4500, span = 4500/P.w, m = 1e9, M = -1e9, s = 0;
-        for(var k=0;k<5;k++){
-          var v = thickness(clamp(dc+(k-2)*span/4,0,4500), ph, ret);
-          if(v<m) m=v; if(v>M) M=v; s+=v;
-        }
-        lo.push(m); hi.push(M); mid.push(s/5);
-      }
-      function bandPath(){ g.beginPath(); for(var i2=0;i2<=P.w;i2++){ if(i2===0) g.moveTo(P.x+i2,Y(hi[i2])); else g.lineTo(P.x+i2,Y(hi[i2])); }
-        for(var i3=P.w;i3>=0;i3--) g.lineTo(P.x+i3,Y(Math.max(0,lo[i3]))); g.closePath(); }
-      bandPath();
-      var grad = g.createLinearGradient(0,P.y,0,P.y+P.h);
-      grad.addColorStop(0,"rgba(223,233,244,.30)"); grad.addColorStop(1,"rgba(143,196,232,.05)");
-      g.fillStyle = grad; g.fill();
+      // 盆地式（细）
       g.beginPath();
-      for(var i4=0;i4<=P.w;i4++){ if(i4===0) g.moveTo(P.x+i4,Y(mid[i4])); else g.lineTo(P.x+i4,Y(mid[i4])); }
-      g.strokeStyle = C.snow; g.lineWidth = 1.6; g.stroke();
+      for(var i=0;i<=300;i++){ var dd=i/300*4500; if(i===0) g.moveTo(X(dd),Y(Math.min(160,basin(dd,ph,ret)))); else g.lineTo(X(dd),Y(Math.min(160,basin(dd,ph,ret)))); }
+      g.strokeStyle = "rgba(143,196,232,.9)"; g.lineWidth = 1.3; g.setLineDash([5,4]); g.stroke(); g.setLineDash([]);
 
-      // 理想平地对照（retention = 1）
-      g.setLineDash([4,4]); g.beginPath();
-      for(var px2=0; px2<=P.w; px2++){
-        var dc2 = px2/P.w*4500, sp2 = 4500/P.w, s2 = 0;
-        for(var k2=0;k2<5;k2++) s2 += thickness(clamp(dc2+(k2-2)*sp2/4,0,4500), ph, 1);
-        if(px2===0) g.moveTo(P.x+px2,Y(s2/5)); else g.lineTo(P.x+px2,Y(s2/5));
+      // 区域式
+      g.beginPath();
+      for(var j=0;j<=300;j++){ var d3=j/300*6000; if(j===0) g.moveTo(X(d3),Y(Math.min(160,regional(d3)))); else g.lineTo(X(d3),Y(Math.min(160,regional(d3)))); }
+      g.strokeStyle = "rgba(255,183,77,.9)"; g.lineWidth = 1.3; g.setLineDash([2,3]); g.stroke(); g.setLineDash([]);
+
+      // 混合结果（5 点平滑，模拟每列的亚像素抖动）
+      g.beginPath();
+      for(var px=0; px<=P.w; px++){
+        var dc = px/P.w*6000, span = 6000/P.w, s = 0;
+        for(var k=0;k<5;k++) s += total(clamp(dc+(k-2)*span/4,0,6000), ph, ret);
+        if(px===0) g.moveTo(P.x+px,Y(Math.min(160,s/5))); else g.lineTo(P.x+px,Y(Math.min(160,s/5)));
       }
-      g.strokeStyle = "rgba(179,157,219,.85)"; g.lineWidth = 1.3; g.stroke(); g.setLineDash([]);
+      g.strokeStyle = C.snow; g.lineWidth = 1.9; g.stroke();
 
       // 边界
-      [[118,"细网格 118 m"],[1950,"edge 1.95 km"],[4500,"盆地 4.5 km"]].forEach(function(b){
-        g.setLineDash([3,4]); g.strokeStyle = "rgba(255,183,77,.45)";
+      [[118,"细网格 118 m"],[1950,"盆地式止于 1.95 km"],[4500,"区域式接管 4.5 km"]].forEach(function(b){
+        g.setLineDash([3,4]); g.strokeStyle="rgba(255,183,77,.45)";
         g.beginPath(); g.moveTo(X(b[0]),P.y); g.lineTo(X(b[0]),P.y+P.h); g.stroke(); g.setLineDash([]);
-        g.fillStyle = "rgba(255,183,77,.75)"; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
-        g.fillText(b[1], Math.min(X(b[0])+3, P.x+P.w-70), P.y-6);
+        g.fillStyle="rgba(255,183,77,.75)"; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(b[1], Math.min(X(b[0])+3, P.x+P.w-104), P.y+P.h-24);
       });
 
-      // 观察点
-      var cm0 = thickness(d0,ph,ret);
-      g.strokeStyle = "rgba(79,195,247,.8)"; g.beginPath(); g.moveTo(X(d0),P.y); g.lineTo(X(d0),P.y+P.h); g.stroke();
-      g.beginPath(); g.arc(X(d0),Y(Math.max(0,cm0)),4,0,Math.PI*2); g.fillStyle = C.accent; g.fill();
+      // 图例（图下方，避开曲线与标题）
+      g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillStyle = "rgba(143,196,232,.95)"; g.fillText("— — 盆地式", P.x+4, P.y+P.h+38);
+      g.fillStyle = "rgba(255,183,77,.95)";  g.fillText("· · 区域式", P.x+104, P.y+P.h+38);
+      g.fillStyle = C.snow;                  g.fillText("—— 混合（实际取值）", P.x+186, P.y+P.h+38);
 
-      // 右：五项系数
+      // 观察点
+      var cm0 = total(d0,ph,ret);
+      g.strokeStyle = "rgba(79,195,247,.8)"; g.beginPath(); g.moveTo(X(d0),P.y); g.lineTo(X(d0),P.y+P.h); g.stroke();
+      g.beginPath(); g.arc(X(d0),Y(Math.min(160,cm0)),4,0,Math.PI*2); g.fillStyle = C.accent; g.fill();
+
+      // 右：各项与权重
       g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("观察点 " + d0 + " m 处的五项系数", BX, P.y+2);
-      var s0 = shape(d0,ph), e0 = edge(d0);
+      g.fillText("观察点 " + d0 + " m", BX, P.y+2);
+      var s0 = shape(d0,ph), b0 = blendW(d0), r0 = regional(d0)/100;
       var rows = [
-        { k:"base",      v:BASE, max:1.05, c:C.ice,    note:"气候与高度" },
-        { k:"shape",     v:s0,   max:1.50, c:C.accent, note:"风积 deposit" },
-        { k:"coverage",  v:1,    max:1.00, c:C.good,   note:"雪线以上 260 m" },
-        { k:"edge",      v:e0,   max:1.00, c:C.warm,   note:"半径淡出" },
-        { k:"retention", v:ret,  max:1.00, c:C.violet, note:"坡面留存" }
+        { k:"base",        v:BASE,   max:1.05, c:C.ice,    note:"盆地：气候与高度" },
+        { k:"shape",       v:s0,     max:1.50, c:C.accent, note:"盆地：风积 deposit" },
+        { k:"retention",   v:ret,    max:1.00, c:C.violet, note:"盆地：坡面留存" },
+        { k:"supply×crust",v:r0/((.95+.46*driftR(d0))*Math.max(1e-3,smoothstep(-165,155,ABOVE+90*driftR(d0)))), max:1.2, c:C.warm, note:"区域：水汽 × 冻结" },
+        { k:"blend",       v:b0,     max:1.00, c:C.good,   note:"越靠外越信区域式" }
       ];
       rows.forEach(function(r, i){
         var y = P.y + 30 + i*36;
         g.fillStyle = C.muted; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
         g.fillText(r.k, BX, y);
         g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
-        g.fillText(r.note, BX+74, y);
+        g.fillText(r.note, BX+96, y);
         g.fillStyle = C.text; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
         g.fillText(r.v.toFixed(2), BX+BW-30, y);
         g.fillStyle = "rgba(26,38,50,.95)"; g.fillRect(BX, y+6, BW, 7);
         g.fillStyle = r.c; g.fillRect(BX, y+6, BW*clamp(r.v/r.max,0,1), 7);
       });
-      var prod = BASE*s0*1*e0*ret*100;
       g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("乘积 → 厚度 " + prod.toFixed(1) + " cm", BX, P.y+30+5*36+6);
+      g.fillText("厚度 " + cm0.toFixed(1) + " cm ＝ 盆地 " + basin(d0,ph,ret).toFixed(1)
+                 + " × " + (1-b0).toFixed(2) + " ＋ 区域 " + regional(d0).toFixed(1) + " × " + b0.toFixed(2),
+                 BX, P.y+30+5*36+6);
       g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("曲线抖动：9.5 m 的 ripple；包络：51 m 的 drift 与 1.95 km 的 edge", BX, H-12);
+      g.fillText("盆地式抖动：51 m drift + 9.5 m ripple；区域式抖动：58 m 风积", BX, H-8);
     }
     ep.addEventListener("input",draw); er.addEventListener("input",draw); ed.addEventListener("input",draw);
     draw();
@@ -2654,6 +3083,252 @@ if (sample("cached") != reference)
       g.fillText("这里只比较“交互相关的重复计算量”，不含光栅化与像素着色", 30, 314);
     }
     [ei,ev,ep].forEach(function(el){ el.addEventListener("input",draw); });
+    draw();
+  })();
+
+  /* ---------- D12 : 全球雪线纬度剖面 ---------- */
+  (function(){
+    var cv=document.getElementById("d12"); if(!cv) return;
+    var o=fit(cv), g=o.g, W=o.W, H=o.H;
+    var ea=document.getElementById("d12a"), em=document.getElementById("d12m");
+    var ep=document.getElementById("d12p"), et=document.getElementById("d12t");
+    var oa=document.getElementById("d12ao"), om=document.getElementById("d12mo");
+    var op=document.getElementById("d12po"), ot=document.getElementById("d12to");
+    var P={x:64,y:48,w:552,h:214}, Q={x:700,y:48,w:300,h:214};
+
+    // 纬度以“度”传入，公式内部换算成 0…1 的纬度分数（与 latitudeFraction 一致）
+    function snowline(deg,m){ var lat=deg/90; return Math.max(1180, 5050-4780*Math.pow(lat,1.22)-300*(m-.5)); }
+    function driftAt(deg,phase){ return clamp(.62*Math.sin(deg*.11+phase)+.38*Math.sin(deg*.27+phase*1.7), -1, 1); }
+    function thickness(lat,alt,m,T,phase){
+      var above=alt-snowline(lat,m);
+      if (above < -255) return 0;
+      var dr=driftAt(lat,phase);
+      var cover=smoothstep(-165,155,above+90*dr);
+      var altitude=smoothstep(-35,930,above);
+      var cold=smoothstep(-4,12,-T), freeze=smoothstep(-4,1,-T);
+      var supply=.20+.22*m+.40*altitude+.17*cold;
+      var crust=(.38+.62*cold)*freeze;
+      return Math.max(0, supply*crust*(.95+.46*dr)*cover);        // m
+    }
+    function X(lat){ return P.x+(lat/90)*P.w; }
+    function Y(alt){ return P.y+P.h-(alt/5200)*P.h; }
+    function QX(lat){ return Q.x+(lat/90)*Q.w; }
+    function QY(cm){ return Q.y+Q.h-(cm/160)*Q.h; }
+
+    function draw(){
+      var alt=+ea.value, m=+em.value, phase=+ep.value, dT=+et.value, T=-8+dT;
+      oa.textContent=alt+" m"; om.textContent=m.toFixed(2);
+      op.textContent=phase.toFixed(2); ot.textContent=(dT>0?"+":"")+dT.toFixed(1)+" °C";
+      frame(g,W,H,"全球雪线：纬度 → 雪线高度（左）与该点雪厚（右，cm）");
+
+      // 左：雪线以上的区域填充
+      g.beginPath(); g.moveTo(X(0),Y(5200));
+      for(var i=0;i<=180;i++){ var la=i/180*90; g.lineTo(X(la),Y(snowline(la,m))); }
+      g.lineTo(X(90),Y(5200)); g.closePath();
+      var grad=g.createLinearGradient(0,P.y,0,P.y+P.h);
+      grad.addColorStop(0,"rgba(143,196,232,.22)"); grad.addColorStop(1,"rgba(143,196,232,.04)");
+      g.fillStyle=grad; g.fill(); 
+      g.fillStyle="rgba(143,196,232,.55)"; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("雪线以上（有雪）", X(8)+6, P.y+16);
+
+      for(var a=0;a<=5200;a+=1300){ g.strokeStyle=C.grid; g.beginPath(); g.moveTo(P.x,Y(a)); g.lineTo(P.x+P.w,Y(a)); g.stroke(); }
+      for(var la2=0;la2<=90;la2+=15){ g.strokeStyle=C.grid; g.beginPath(); g.moveTo(X(la2),P.y); g.lineTo(X(la2),P.y+P.h); g.stroke(); }
+      axis(g,P.x,P.y+P.h,P.x+P.w,P.y);
+      g.fillStyle=C.dim; g.font="11px 'Microsoft YaHei',system-ui,sans-serif";
+      for(var a2=0;a2<=5200;a2+=1300) g.fillText(a2, 30, Y(a2)+4);
+      for(var la3=0;la3<=90;la3+=15) g.fillText(la3+"°", X(la3)-8, P.y+P.h+16);
+      g.save(); g.translate(20,P.y+P.h/2); g.rotate(-Math.PI/2);
+      g.textAlign="center"; g.fillText("海拔 (m)",0,0); g.textAlign="left"; g.restore();
+
+      // 雪线曲线
+      g.beginPath();
+      for(var i2=0;i2<=180;i2++){ var l2=i2/180*90, v=snowline(l2,m); if(i2===0) g.moveTo(X(l2),Y(v)); else g.lineTo(X(l2),Y(v)); }
+      g.strokeStyle=C.ice; g.lineWidth=2.2; g.stroke();
+
+      // 海拔线
+      g.setLineDash([6,4]); g.strokeStyle=C.warm; g.lineWidth=1.6;
+      g.beginPath(); g.moveTo(P.x,Y(alt)); g.lineTo(P.x+P.w,Y(alt)); g.stroke(); g.setLineDash([]);
+      g.fillStyle=C.warm; g.font="11.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("当前海拔 "+alt+" m", P.x+6, Y(alt)-7);
+
+      // 交点：雪线首次降到当前海拔以下
+      var crossLat=null;
+      for(var i3=0;i3<=360;i3++){
+        var l3=i3/360*90;
+        if (snowline(l3,m) <= alt) { crossLat=l3; break; }
+      }
+      if (crossLat!==null){
+        g.beginPath(); g.arc(X(crossLat),Y(alt),4.5,0,Math.PI*2); g.fillStyle=C.accent; g.fill();
+        g.strokeStyle=C.accent; g.lineWidth=1.2; g.setLineDash([2,3]);
+        g.beginPath(); g.moveTo(X(crossLat),Y(alt)); g.lineTo(X(crossLat),P.y+P.h); g.stroke(); g.setLineDash([]);
+        g.fillStyle=C.accent; g.font="11px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText("当前海拔：从 " + crossLat.toFixed(0) + "° 往极地才有雪",
+                   X(56), P.y+P.h-26);
+      }
+
+      // 回归测试纬度刻度
+      [66,84].forEach(function(lat){
+        g.setLineDash([2,3]); g.strokeStyle="rgba(125,220,154,.5)";
+        g.beginPath(); g.moveTo(X(lat),P.y); g.lineTo(X(lat),P.y+P.h); g.stroke(); g.setLineDash([]);
+        g.fillStyle="rgba(125,220,154,.8)"; g.font="10px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(lat+"°", X(lat)-7, P.y+P.h-6);
+      });
+
+      // 右：厚度剖面
+      g.fillStyle=C.text; g.font="12.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("该海拔上的雪厚 (cm)", Q.x, Q.y-14);
+      for(var c=0;c<=160;c+=40){ g.strokeStyle=C.grid; g.beginPath(); g.moveTo(Q.x,QY(c)); g.lineTo(Q.x+Q.w,QY(c)); g.stroke(); }
+      axis(g,Q.x,Q.y+Q.h,Q.x+Q.w,Q.y);
+      g.fillStyle=C.dim; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      for(var c2=0;c2<=160;c2+=40) g.fillText(c2, Q.x-26, QY(c2)+4);
+      for(var la4=0;la4<=90;la4+=30) g.fillText(la4+"°", QX(la4)-8, Q.y+Q.h+16);
+
+      var N=180, hiA=[], loA=[], midA=[];
+      for(var i4=0;i4<=N;i4++){
+        var l4=i4/N*90, lo=1e9, hi=-1e9, sum=0;
+        for(var k=0;k<14;k++){
+          var th=thickness(l4,alt,m,T,phase+k*.47)*100;
+          if(th<lo) lo=th; if(th>hi) hi=th; sum+=th;
+        }
+        hiA.push(QY(Math.min(160,hi)));
+        loA.push(QY(Math.min(160,lo)));
+        midA.push(QY(Math.min(160,sum/14)));
+      }
+      g.beginPath();
+      for(var i5=0;i5<=N;i5++){ var xx=QX(i5/N*90); if(i5===0) g.moveTo(xx,hiA[i5]); else g.lineTo(xx,hiA[i5]); }
+      for(var i6=N;i6>=0;i6--) g.lineTo(QX(i6/N*90), loA[i6]);
+      g.closePath(); g.fillStyle="rgba(223,233,244,.18)"; g.fill();
+      g.beginPath();
+      for(var i7=0;i7<=N;i7++){ var xx2=QX(i7/N*90); if(i7===0) g.moveTo(xx2,midA[i7]); else g.lineTo(xx2,midA[i7]); }
+      g.strokeStyle=C.snow; g.lineWidth=1.8; g.stroke();
+
+      // 55 mm 接触门槛
+      g.setLineDash([4,4]); g.strokeStyle="rgba(255,183,77,.7)";
+      g.beginPath(); g.moveTo(Q.x,QY(5.5)); g.lineTo(Q.x+Q.w,QY(5.5)); g.stroke(); g.setLineDash([]);
+      g.fillStyle="rgba(255,183,77,.85)"; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("55 mm 接触门槛", Q.x+6, QY(5.5)-6);
+
+      g.fillStyle=C.dim; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("雪线：max(1180, 5050 − 4780·lat^1.22 − 300·(m−.5))", Q.x, Q.y+Q.h+38);
+    }
+    [ea,em,ep,et].forEach(function(el){ el.addEventListener("input",draw); });
+    draw();
+  })();
+
+  /* ---------- D13 : 淡出 —— 相对雪线高度上的各项 ---------- */
+  (function(){
+    var cv=document.getElementById("d13"); if(!cv) return;
+    var o=fit(cv), g=o.g, W=o.W, H=o.H;
+    var et=document.getElementById("d13t"), em=document.getElementById("d13m"), ed=document.getElementById("d13d");
+    var ot=document.getElementById("d13to"), om=document.getElementById("d13mo"), od=document.getElementById("d13do");
+    var P={x:64,y:46,w:640,h:212}, BX=760, BW=240;
+    var A0=-400, A1=1200;                      // above 范围
+
+    function X(a){ return P.x+((a-A0)/(A1-A0))*P.w; }
+    function Y(v){ return P.y+P.h-(v/1.3)*P.h; }
+
+    function parts(above,T,m,dr){
+      var cover=smoothstep(-165,155,above+90*dr);
+      var altitude=smoothstep(-35,930,above);
+      var cold=smoothstep(-4,12,-T), freeze=smoothstep(-4,1,-T);
+      var supply=.20+.22*m+.40*altitude+.17*cold;
+      var crust=(.38+.62*cold)*freeze;
+      var thick=Math.max(0, supply*crust*(.95+.46*dr)*cover);
+      return {cover:cover, supply:supply, crust:crust, thick:thick,
+              alt:altitude, cold:cold, freeze:freeze, driftW:.95+.46*dr};
+    }
+
+    function draw(){
+      var T=+et.value, m=+em.value, dr=+ed.value;
+      ot.textContent=(T<0?"−":"")+Math.abs(T).toFixed(1)+" °C";
+      om.textContent=m.toFixed(2); od.textContent=dr.toFixed(2);
+      frame(g,W,H,"淡出：cover、supply、crust 与最终厚度（相对雪线的高度 above）");
+
+      for(var v=0;v<=1.3;v+=0.26){ g.strokeStyle=C.grid; g.beginPath(); g.moveTo(P.x,Y(v)); g.lineTo(P.x+P.w,Y(v)); g.stroke(); }
+      for(var a=A0;a<=A1;a+=200){ g.strokeStyle=C.grid; g.beginPath(); g.moveTo(X(a),P.y); g.lineTo(X(a),P.y+P.h); g.stroke(); }
+      axis(g,P.x,P.y+P.h,P.x+P.w,P.y);
+      g.fillStyle=C.dim; g.font="11px 'Microsoft YaHei',system-ui,sans-serif";
+      for(var v2=0;v2<=1.3;v2+=0.26) g.fillText(v2.toFixed(2), 26, Y(v2)+4);
+      for(var a2=A0;a2<=A1;a2+=200) g.fillText(a2, X(a2)-12, P.y+P.h+16);
+      g.save(); g.translate(18,P.y+P.h/2); g.rotate(-Math.PI/2);
+      g.textAlign="center"; g.fillText("系数 / 厚度 (m)",0,0); g.textAlign="left"; g.restore();
+
+      // 雪线位置
+      g.setLineDash([4,4]); g.strokeStyle="rgba(143,196,232,.6)";
+      g.beginPath(); g.moveTo(X(0),P.y); g.lineTo(X(0),P.y+P.h); g.stroke(); g.setLineDash([]);
+      g.fillStyle="rgba(143,196,232,.85)"; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("雪线 above = 0", X(0)+4, P.y+12);
+
+      function curve(fn,color,width,dash){
+        g.beginPath();
+        for(var i=0;i<=320;i++){
+          var a=A0+(A1-A0)*i/320, v=fn(a);
+          if(i===0) g.moveTo(X(a),Y(clamp(v,0,1.3))); else g.lineTo(X(a),Y(clamp(v,0,1.3)));
+        }
+        g.strokeStyle=color; g.lineWidth=width||1.7; if(dash) g.setLineDash(dash); else g.setLineDash([]);
+        g.stroke(); g.setLineDash([]);
+      }
+      curve(function(a){ return parts(a,T,m,dr).cover; }, C.good, 2.2);
+      curve(function(a){ return parts(a,T,m,dr).supply; }, C.ice, 1.5);
+      curve(function(a){ return parts(a,T,m,dr).crust; }, C.violet, 1.5, [5,4]);
+      curve(function(a){ return parts(a,T,m,dr).thick; }, C.snow, 2.6);
+
+      // 55 mm 门槛
+      g.setLineDash([4,4]); g.strokeStyle="rgba(255,183,77,.75)";
+      g.beginPath(); g.moveTo(P.x,Y(.055)); g.lineTo(P.x+P.w,Y(.055)); g.stroke(); g.setLineDash([]);
+      g.fillStyle="rgba(255,183,77,.9)"; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("55 mm：接触门槛", P.x+6, Y(.055)-9);
+
+      // 找出厚度越过门槛的 above
+      var cross=null;
+      for(var i2=1;i2<=320;i2++){
+        var a3=A0+(A1-A0)*(i2-1)/320, b3=A0+(A1-A0)*i2/320;
+        var t1=parts(a3,T,m,dr).thick, t2=parts(b3,T,m,dr).thick;
+        if(t1<.055 && t2>=.055){ cross=b3; break; }
+      }
+      if(cross!==null){
+        g.strokeStyle="rgba(79,195,247,.85)"; g.lineWidth=1.2;
+        g.beginPath(); g.moveTo(X(cross),P.y); g.lineTo(X(cross),P.y+P.h); g.stroke();
+      }
+
+      // 图例（放在图下方，避开曲线）
+      g.font="11px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillStyle=C.good;   g.fillText("cover（雪线软过渡）", P.x+4, P.y+P.h+36);
+      g.fillStyle=C.ice;    g.fillText("supply（水汽×高度）", P.x+164, P.y+P.h+36);
+      g.fillStyle=C.violet; g.fillText("crust（温度×冻结）", P.x+320, P.y+P.h+36);
+      g.fillStyle=C.snow;   g.fillText("厚度 = 三者相乘", P.x+470, P.y+P.h+36);
+      g.fillStyle="rgba(79,195,247,.9)";
+      g.fillText(cross!==null ? ("竖线：厚度越过 55 mm（above ≈ " + cross.toFixed(0) + " m）") : "竖线：厚度未越过 55 mm",
+                 P.x+4, P.y+P.h+54);
+
+      // 右侧读数
+      var p0=parts(300,T,m,dr);
+      g.fillStyle=C.text; g.font="12.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("above = 300 m 处", BX, P.y);
+      var rows=[
+        {k:"cover",  v:p0.cover,  c:C.good,  note:"雪线软过渡"},
+        {k:"supply", v:p0.supply, c:C.ice,   note:"水汽×高度"},
+        {k:"crust",  v:p0.crust,  c:C.violet,note:"温度×冻结"},
+        {k:"driftW", v:p0.driftW, c:C.warm,  note:"风积权重"},
+        {k:"厚度",   v:p0.thick,  c:C.snow,  note:"最终结果（m）"}
+      ];
+      rows.forEach(function(r,i){
+        var y=P.y+26+i*36;
+        g.fillStyle=C.muted; g.font="11.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.k, BX, y);
+        g.fillStyle=C.dim; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.note, BX+72, y);
+        g.fillStyle=C.text; g.font="11.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.v.toFixed(2), BX+BW-34, y);
+        g.fillStyle="rgba(26,38,50,.95)"; g.fillRect(BX, y+6, BW, 7);
+        g.fillStyle=r.c; g.fillRect(BX, y+6, BW*clamp(r.v/1.2,0,1), 7);
+      });
+
+      g.fillStyle=C.dim; g.font="10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("cover 随 90·drift 整体平移", BX, H-34);
+      g.fillText("温度 ≥ 4 °C → freeze 归零 → 无雪", BX, H-16);
+    }
+    [et,em,ed].forEach(function(el){ el.addEventListener("input",draw); });
     draw();
   })();
 
