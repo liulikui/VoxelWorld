@@ -105,6 +105,48 @@ int main() {
                   "persistent summit snow excludes soil plants and loose scree instances");
         };
         verifyAlpine(first);
+        {
+            const auto& region=first.alpineRegion();
+            const auto& summit=region.summits[0];
+            const Vec direction=region.direction(summit.x,summit.y), target=first.surface(direction);
+            const Vec eye=target-region.along*8300+direction*700;
+            const Vec forward=unit(target-eye), right=unit(cross(forward,direction));
+            const Vec up=cross(right,forward);
+            const RenderCameraHint facing{eye,forward,right,up,.93,.52,1037};
+            const RenderCameraHint away{eye,forward*-1,right*-1,up,.93,.52,1037};
+            const Box ridge=Box{target,target}.expanded(splat(64));
+            const double error=projectedAlpineError(first,ridge,128,facing);
+            check(error>2 && projectedAlpineError(first,ridge,64,facing)<error &&
+                  projectedAlpineError(first,ridge,128,away)==0,
+                  "alpine screen error follows spacing and the camera frustum");
+            auto highResolution=facing;
+            highResolution.focalPixels*=2;
+            check(highResolution.movedFrom(facing) && away.movedFrom(facing) && !facing.movedFrom(facing) &&
+                  std::abs(projectedAlpineError(first,ridge,128,highResolution)-2*error)<1e-9,
+                  "camera rotation and output resolution invalidate alpine detail");
+
+            Clipmap map(0,first.elevationRange(),&first);
+            ClipmapForecast forecast;
+            std::size_t visits=0;
+            map.update({eye},true,visits,64,true,forecast);
+            const auto nominal=leafAt(map.layout(),target);
+            forecast.renderCamera=facing;
+            map.update({eye},true,visits,64,true,forecast);
+            const auto visible=leafAt(map.layout(),target);
+            forecast.renderCamera=away;
+            map.update({eye},true,visits,64,true,forecast);
+            const auto hidden=leafAt(map.layout(),target);
+            check(nominal && visible && hidden && visible->level<nominal->level && hidden==nominal,
+                  "rolling clipmap refines the ridge in view and restores nominal coverage after a turn");
+            AdaptiveLayout dag(first,{{eye,0,false,{},true}},0,64,visits,false,&facing);
+            const auto adaptiveVisible=dag.leafAt(target);
+            AdaptiveLayout dagAway(first,{{eye,0,false,{},true}},0,64,visits,false,&away);
+            const auto adaptiveHidden=dagAway.leafAt(target);
+            check(adaptiveVisible && adaptiveHidden && adaptiveVisible->level<adaptiveHidden->level,
+                  "adaptive terrain uses the same screen error for visible ridges");
+            std::cout << "Alpine ridge LOD at 8.3 km, clipmap " << hidden->level << " -> " << visible->level
+                      << ", adaptive " << adaptiveHidden->level << " -> " << adaptiveVisible->level << ".\n";
+        }
         check(length(first.alpineRegion().up-repeat.alpineRegion().up)<1e-12,"alpine province placement is seeded");
         check(first.alpineRegion().incision==repeat.alpineRegion().incision &&
               first.alpineRegion().drainageFlow==repeat.alpineRegion().drainageFlow &&
@@ -268,6 +310,30 @@ int main() {
         const auto final = wait(nextSite, [](const auto& s) { return s.activeTiles && !s.fadingTiles; });
         for (const auto& p : final->instances)
             check(length(position(p) - nextSite) < 450, "departed region no longer occupies the instance snapshot");
+        {
+            const auto& alpine=first.alpineRegion();
+            const Vec camera=first.surface(alpine.direction(alpine.canyonCenter(-9300),-9300));
+            EcologyStream alpineStream(first,42);
+            std::shared_ptr<const EcologySnapshot> snapshot;
+            const auto deadline=Clock::now()+std::chrono::seconds(20);
+            do {
+                snapshot=alpineStream.update({},camera);
+                if (!snapshot) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } while (!snapshot && Clock::now()<deadline);
+            check(snapshot && snapshot->distantPines>0,"alpine valleys stream distant conifer crowns");
+            unsigned beyondNearTrees=0;
+            for (const auto& item : snapshot->instances) if (ecologyDistantPine(item)) {
+                check(!ecologyDistanceCaster(item),"distant crowns do not allocate near tree shadow proxies");
+                const Vec p=position(item);
+                const double h=length(p)-planetRadius;
+                check(h<first.climate(unit(p),h).snowline && std::abs(first.sdf(p))<1,
+                      "distant conifers meet the valley surface below perpetual snow");
+                if (length(p-camera)>2400 && length(p-camera)<10300) ++beyondNearTrees;
+            }
+            check(beyondNearTrees>32,"distant crowns extend beyond the near tree streaming range");
+            for (const auto object : snapshot->objects)
+                check(!ecologyDistantPine(snapshot->instances[object.index]),"distant crowns keep near tree selection IDs separate");
+        }
         const auto closestObject = [](const EcologySnapshot& snapshot, Vec site, auto accept) {
             EcologyObject found{};
             double distance = std::numeric_limits<double>::infinity();

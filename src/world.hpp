@@ -179,6 +179,7 @@ private:
     bool clipmapEnabled_{true}, publishedClipmapEnabled_{true};
     std::optional<Clipmap> clipmap_;
     std::vector<LodSource> dagSources_;
+    std::optional<RenderCameraHint> lastDagRenderCamera_;
     bool dagRolling_{};
     std::unique_ptr<TerrainDag> dag_;
     std::shared_ptr<const ModelInstances> desiredModels_;

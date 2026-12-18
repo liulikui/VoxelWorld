@@ -16,6 +16,11 @@ constexpr int radii[] = {1, 2, 3, 4};
 double anchorMargin(int densityShift) { return 0.125 * gridChunkSize(densityShift); }
 constexpr std::size_t mapNodeOverhead = 4 * sizeof(void*);
 
+bool changedRenderCamera(const std::optional<RenderCameraHint>& current,const std::optional<RenderCameraHint>& previous) {
+    if (!current || !previous) return current.has_value()!=previous.has_value();
+    return current->movedFrom(*previous);
+}
+
 SdfThreadStatus resolveSdfThreads(int requested) {
     if (requested < 0) throw std::invalid_argument("SDF thread count must be nonnegative");
     const int available = std::max(1, tbb::info::default_concurrency());
@@ -155,7 +160,7 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
             const double spacing=std::ldexp(gridSpacing(densityShift_),lod);
             const Vec position = invokers[i];
             const double nominal=lodSideLength(lod0Cells, densityShift_, lod) / 2;
-            const bool detail=planet_ && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
+            const bool detail=planet_ && !forecast.renderCamera && planet_->preset()==TerrainPreset::Ecology && forecast.detailCamera==i &&
                 spacing>=1 && spacing<=512;
             const double probeStep=std::max(64.0,spacing*24);
             Vec probe=position;
@@ -256,15 +261,21 @@ std::set<Key> Clipmap::update(const std::vector<Vec>& invokers, bool global, std
         }
         for (std::size_t i = sameRange ? windows.size() : 0; i < globalWindows_.size(); ++i)
             if (globalWindows_[i].enabled) dirty.push_back({globalWindows_[i].box, globalWindows_[i].lod});
-        const bool cameraChanged = forecast.renderCamera.has_value() != lastRenderCamera_.has_value() ||
-            (forecast.renderCamera && lastRenderCamera_ &&
-             length(forecast.renderCamera->eye - lastRenderCamera_->eye) > 64.0);
-        if (cameraChanged) lastRenderCamera_ = forecast.renderCamera;
+        if (changedRenderCamera(forecast.renderCamera,lastRenderCamera_)) {
+            const auto markView=[&](const std::optional<RenderCameraHint>& camera) {
+                if (!rebuild && camera) {
+                    const auto reach=splat(RenderCameraHint::alpineRange);
+                    dirty.push_back({{camera->eye-reach,camera->eye+reach},0});
+                }
+            };
+            markView(lastRenderCamera_);
+            markView(forecast.renderCamera);
+            lastRenderCamera_=forecast.renderCamera;
+        }
         const RenderCameraHint* cameraHint = lastRenderCamera_ ? &*lastRenderCamera_ : nullptr;
-        const bool rebuildLayout = rebuild || cameraChanged;
-        changed = updatePlanetLayout(idealLayout_, layout_, windows, dirty, densityShift_, rebuildLayout, visits,
+        changed = updatePlanetLayout(idealLayout_, layout_, windows, dirty, densityShift_, rebuild, visits,
                                      elevationRange_, planet_, cameraHint);
-        if (!dirty.empty() || rebuildLayout) ++windowRevision_;
+        if (!dirty.empty() || rebuild) ++windowRevision_;
         globalAnchors_ = std::move(next);
         globalWindows_ = std::move(windows);
         lod0Cells_ = lod0Cells;
@@ -411,8 +422,14 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
         batch.stats.retireMs = retireMs;
 #endif
         auto plannedForecast = forecast;
-        if (global && sources.size()>invokerCount && planet_.preset()==TerrainPreset::Ecology)
-            plannedForecast.detailCamera=invokerCount;
+        if (plannedForecast.renderCamera) {
+            const Vec eye=plannedForecast.renderCamera->eye;
+            if (planet_.preset()!=TerrainPreset::Ecology || length(eye)>planetRadius+24000 ||
+                !planet_.alpineRegionNear(unit(eye),RenderCameraHint::alpineRange+AlpineRegion::reach*1.64))
+                plannedForecast.renderCamera.reset();
+        }
+        if (global && sources.size()>invokerCount && planet_.preset()==TerrainPreset::Ecology &&
+            (!forecast.renderCamera || plannedForecast.renderCamera)) plannedForecast.detailCamera=invokerCount;
         batch.streaming = streamingPlan(plannedForecast, invokerCount, global || !clipmapEnabled, densityShift, lod0Cells);
         const bool replace = clipmapEnabled != publishedClipmapEnabled_ && !chunks.empty();
         std::optional<AdaptiveLayout> adaptive;
@@ -462,7 +479,8 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                 }
             }
             if (budgeted) budgetDagMoves(batch, nextSources, sources, radius, invokerCount, sameSettings);
-            if (sameSettings && dagSources_ == nextSources) {
+            const bool cameraChanged=changedRenderCamera(plannedForecast.renderCamera,lastDagRenderCamera_);
+            if (sameSettings && !cameraChanged && dagSources_ == nextSources) {
 #if VOXEL_PROFILING
                 const auto preparation = Clock::now();
 #endif
@@ -475,7 +493,9 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
                 return batch;
             }
             updateHasWork_.store(true, std::memory_order_relaxed);
-            adaptive.emplace(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits, rolling);
+            const auto& camera=cameraChanged ? plannedForecast.renderCamera : lastDagRenderCamera_;
+            adaptive.emplace(planet_, nextSources, densityShift, lod0Cells, batch.stats.windowVisits, rolling,
+                             camera ? &*camera : nullptr);
             layout = &adaptive->leaves();
             planAdaptiveUpdate(batch, *adaptive, replace);
         }
@@ -503,9 +523,14 @@ World::Batch World::prepareUpdate(const std::vector<Vec>& sources, bool global, 
 #endif
         if (!clipmapEnabled) {
             dagSources_ = std::move(nextSources);
+            if (changedRenderCamera(plannedForecast.renderCamera,lastDagRenderCamera_))
+                lastDagRenderCamera_=plannedForecast.renderCamera;
             dagRolling_ = rolling;
             clipmap_.reset();
-        } else dagSources_ = std::vector<LodSource>{};
+        } else {
+            dagSources_=std::vector<LodSource>{};
+            lastDagRenderCamera_.reset();
+        }
         recoverPlan_ = false;
         return batch;
     } catch (...) {

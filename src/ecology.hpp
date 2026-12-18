@@ -44,6 +44,9 @@ struct EcologyGpuInstance {
     std::uint32_t kind;
 };
 static_assert(sizeof(EcologyGpuInstance) == 64);
+inline bool ecologyDistantPine(const EcologyGpuInstance& item) {
+    return item.kind == unsigned(PlantKind::Pine) && item.shade < 0;
+}
 
 struct EcologyObject {
     std::uint64_t id;
@@ -55,6 +58,7 @@ struct EcologySnapshot {
     std::vector<EcologyObject> objects;
     std::array<std::uint32_t, plantKinds> counts{};
     std::size_t activeTiles{}, fadingTiles{};
+    std::uint32_t distantPines{};
 };
 
 float ecologyTime();

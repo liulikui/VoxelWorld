@@ -12,6 +12,9 @@ namespace {
 constexpr double tileSize = 80;
 constexpr double carpetTileSize = 20;
 constexpr unsigned carpetFamily = 4;
+constexpr unsigned forestFamily = 5;
+constexpr double forestTileSize = 480;
+constexpr double forestRange = 10500;
 constexpr double tau = 6.283185307179586;
 constexpr std::size_t maxResidentTiles = 768;
 
@@ -331,6 +334,39 @@ std::vector<EcologyGpuInstance> generateEcologyTile(const Planet& planet, std::u
     return generateTile(planet, seed, key, families, tileSize, ids);
 }
 
+// Each wide tile owns a sparse set of stable conifer anchors. The detailed
+// vegetation stream owns the near trees and all collision and selection IDs.
+static std::vector<EcologyGpuInstance> generateAlpineForest(const Planet& planet, std::uint64_t seed, EcologyTileKey key) {
+    const Vec center=tileCenter(key,forestTileSize);
+    if (!planet.alpineRegionNear(center,50000,true)) return {};
+    const auto root=tileHash(seed^0xe3daab01be3854f1ULL,key);
+    const double u0=edge(key.u,forestTileSize), u1=edge(key.u+1,forestTileSize);
+    const double v0=edge(key.v,forestTileSize), v1=edge(key.v+1,forestTileSize);
+    const double areaScale=std::pow(std::abs(center[key.face/2]),3)*(u1-u0)*(v1-v0)/(forestTileSize*forestTileSize);
+    constexpr int cells=13;
+    std::vector<EcologyGpuInstance> trees;
+    for (int y=0;y<cells;++y) for (int x=0;x<cells;++x) {
+        const auto hash=mix(root^((std::uint64_t(y*cells+x)+1)*0x9e3779b97f4a7c15ULL));
+        const double keep=rand01(hash^3011);
+        if (keep>areaScale) continue;
+        const Vec d=onFace(key.face,u0+(u1-u0)*(x+.10+.80*rand01(hash^82))/cells,
+                                    v0+(v1-v0)*(y+.10+.80*rand01(hash^32))/cells);
+        const auto height=planet.elevation(d);
+        const auto climate=planet.climate(d,height);
+        const auto bands=vegetationElevationBands(climate,height);
+        const double grove=smooth(.32,.72,planet.vegetationClustering(d));
+        const double habitat=bands.tree*smooth(.28,.58,climate.moisture)*(.12+.88*grove);
+        if (keep>areaScale*habitat) continue;
+        const auto surface=planet.sampleSurface(d,18);
+        const double grade=dot(surface.normal,d);
+        if (keep>areaScale*habitat*smooth(.62,.88,grade)) continue;
+        const double size=.94+1.32*rand01(hash^919);
+        trees.push_back(pack(d*(planetRadius+height-.45),d,PlantKind::Pine,size,
+                             tau*rand01(hash^373),-(.80+.32*rand01(hash^724))));
+    }
+    return trees;
+}
+
 std::vector<EcologyTileKey> ecologyCollisionTiles(const std::vector<Vec>& positions) {
     std::vector<Vec> directions;
     for (const auto p : positions)
@@ -352,6 +388,8 @@ struct EcologyStream::State {
     std::map<Layer, Tile> tiles;
     std::vector<Vec> previousDirections;
     std::optional<Vec> previousCamera;
+    std::optional<Vec> forestFocus;
+    std::vector<NearbyTile> forestTiles;
 
     std::shared_ptr<const EcologySnapshot> update(const Planet& planet, std::uint64_t seed,
                                                  const std::vector<Vec>& positions, std::optional<Vec> camera) {
@@ -386,15 +424,25 @@ struct EcologyStream::State {
             if (camera) request(desiredTiles({*camera}, ecologyFocusRanges[family], family == 0 ? 3200 : 950,
                                              carpet ? carpetTileSize : tileSize), family);
         }
+        const bool nearAlpine=camera && planet.alpineRegionNear(*camera,50000,true);
+        if (!nearAlpine) {
+            forestFocus.reset();
+            forestTiles.clear();
+        } else if (!forestFocus || length(*forestFocus-*camera)*planetRadius>240) {
+            forestFocus=camera;
+            forestTiles=desiredTiles({*camera},forestRange+420,2200,forestTileSize);
+        }
+        request(forestTiles,forestFamily);
         bool changed = !missing.empty();
         std::vector<std::pair<Layer, bool>> retarget;
         for (auto it = tiles.begin(); it != tiles.end();) {
             const auto key = it->first;
             auto& tile = it->second;
             const bool carpet = key.second == carpetFamily;
-            const double width = carpet ? carpetTileSize : tileSize;
+            const bool forest = key.second == forestFamily;
+            const double width = carpet ? carpetTileSize : forest ? forestTileSize : tileSize;
             const auto center = tileCenter(key.first, width);
-            const bool insideGuard = tiles.size() + missing.size() <= wanted.size() + 240 &&
+            const bool insideGuard = !forest && tiles.size() + missing.size() <= wanted.size() + 240 &&
                 ((camera && length(*camera - center) * planetRadius <= ecologyFocusRanges[key.second] + 0.95 * width) ||
                  (!carpet && std::any_of(directions.begin(), directions.end(), [&](Vec source) {
                     return length(source - center) * planetRadius <= radius + 0.95 * tileSize;
@@ -416,7 +464,8 @@ struct EcologyStream::State {
             arena.execute([&] {
                 tbb::parallel_for(std::size_t(0), missing.size(), [&](std::size_t i) {
                     const auto [tile, family] = missing[i];
-                    generated[i].instances = generateTile(planet, seed, tile, 1u << family,
+                    if (family==forestFamily) generated[i].instances=generateAlpineForest(planet,seed,tile);
+                    else generated[i].instances = generateTile(planet, seed, tile, 1u << family,
                         family == carpetFamily ? carpetTileSize : tileSize,
                         family == 0 || family == 3 ? &generated[i].ids : nullptr);
                 });
@@ -435,11 +484,13 @@ struct EcologyStream::State {
             tiles.emplace(missing[i], std::move(generated[i]));
         }
         auto result = std::make_shared<EcologySnapshot>();
-        std::set<std::pair<bool, EcologyTileKey>> active, fading;
+        std::set<Layer> active, fading;
         for (const auto& [key, tile] : tiles) {
-            if (tile.to) active.emplace(key.second == carpetFamily, key.first);
-            else fading.emplace(key.second == carpetFamily, key.first);
+            const Layer footprint{key.first,key.second>=carpetFamily ? key.second : 0};
+            if (tile.to) active.insert(footprint);
+            else fading.insert(footprint);
             for (const auto& item : tile.instances) ++result->counts[item.kind];
+            if (key.second==forestFamily) result->distantPines+=std::uint32_t(tile.instances.size());
         }
         result->activeTiles = active.size();
         result->fadingTiles = fading.size();

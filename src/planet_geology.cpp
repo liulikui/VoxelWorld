@@ -20,7 +20,7 @@ constexpr unsigned alpineBinCount = alpineBins*alpineBins*alpineBins;
 constexpr double alpineSearchReach = 128000;
 struct RockBand { double period, relief; Vec offset; };
 constexpr RockBand alpineRockBands[]{
-    {1680,154,{23,91,61}}, {632,53,{72,31,94}}, {191,23,{96,54,28}},
+    {1680,227,{23,91,61}}, {632,83,{72,31,94}}, {191,30,{96,54,28}},
     {54,7.6,{56,13,82}}, {13.5,2.25,{15,68,47}}, {2.65,.42,{36,21,87}}
 };
 
@@ -63,19 +63,22 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
         // A small bend in each sector keeps arêtes from radiating as straight,
         // evenly spaced spokes. Cirques cut the wall between two neighbouring crests.
         const double axis=std::clamp(qx+.21*r*qy*qy-.17*r*r*qy,-1.0,1.0);
-        const double sector=axis*(4*axis*axis-3)+.22*qy+.11*qy*qx;
-        const double crest=smooth(.24,.91,sector);
-        const double bowl=1-smooth(-.68,.30,sector);
+        const double axis2=axis*axis;
+        const double primary=axis*(4*axis2-3);
+        const double secondary=qy*(16*axis2*axis2-12*axis2+1);
+        const double sector=primary+.30*secondary+.23*qy+.16*qy*qx;
+        const double crest=smooth(.23,.84,sector);
+        const double bowl=1-smooth(-.79,.27,sector);
         const double glac=s.glacial*smooth(.012,.11,r);
-        const double distance=r*(1+glac*(.15*bowl-.30*crest))+
+        const double distance=r*(1+glac*(.23*bowl-.41*crest))+
                               .081*std::abs(shoulder)+.055*std::abs(dy-.64*dx);
         if (distance>=1) continue;
         const double t=1-distance;
         const double buttress=smooth(.14,.33,t)*(1-smooth(.54,.84,t))*
                                (1-smooth(.07,.39,std::abs(shoulder)));
         // Steep upper headwall, then a longer concave apron into the valley.
-        const double cirque=smooth(.17,.37,r)*(1-smooth(.52,.84,r))*bowl;
-        double height=t*(.31+.69*t)+.063*buttress-glac*.179*cirque;
+        const double cirque=smooth(.12,.34,r)*(1-smooth(.52,.88,r))*bowl;
+        double height=t*(.39+.61*t)+.09*buttress-glac*.25*cirque;
         if (r<.83 && s.glacial>.10) {
             // Subsidiary horns share the underlying divide but are displaced
             // from its axis. Their sharp crowns sit above a broader rock apron.
@@ -103,9 +106,9 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
         const double arch=4*t*(1-t);
         const double crestOffset=std::abs(transverse-d.bend*arch*(.62+.60*t))*d.invWidth;
         if (crestOffset>=1.2) continue;
-        const double edge=std::sqrt(crestOffset*crestOffset+.00024)-std::sqrt(.00024);
-        const double crest=1-smooth(.015,1.18,edge);
-        const double saddle=mixHeight(d.reliefA,d.reliefB,t)*(.76-.34*arch);
+        const double edge=std::sqrt(crestOffset*crestOffset+.00016)-std::sqrt(.00016);
+        const double crest=(1-smooth(.008,.66,edge))*.56+(1-smooth(0,1.18,edge))*.44;
+        const double saddle=mixHeight(d.reliefA,d.reliefB,t)*(.80-.42*arch);
         const double ridge=saddle*crest*smooth(0,.12,t)*smooth(0,.12,1-t);
         const double overlap=std::max(0.0,78-std::abs(peaks-ridge))/78;
         if (ridge>0) peaks=std::max(peaks,ridge)+19.5*overlap*overlap;
@@ -113,16 +116,23 @@ AlpineSample alpineProfile(const AlpineRegion& region, double x, double y, doubl
     const double center=region.canyonCenter(y);
     const double side=x-center;
     const double shoulders=(1-smooth(6200,14700,std::abs(x))) * (1-smooth(11500,22500,std::abs(y)));
-    const double walls=(980+194*std::sin(y/1050+region.phase)) * shoulders;
-    const double rib=84*std::sin(y/690+.00082*side+1.11*std::sin(y/1300+region.phase)) +
-                     63*std::sin(y/219-.00112*side+.48*std::sin(y/370));
+    const double face=std::copysign(1.0,side);
+    const double walls=(920+255*std::sin(y/1050+region.phase+.62*face)) * shoulders;
+    const double ribPhase=y/690+.00082*side+1.11*std::sin(y/1300+region.phase);
+    const double ribShape=std::max(0.0,std::cos(ribPhase));
+    const double rib=190*ribShape*ribShape-60+63*std::sin(y/219-.00112*side+.48*std::sin(y/370));
     const double width=270+105*(.5+.5*std::cos(y/1700-region.phase));
     const double talus=smooth(width*.76,width+620,std::abs(side))*(1-smooth(width+1450,width+3200,std::abs(side)));
     const double erosion=std::max(.20+.80*smooth(400,4150,peaks+walls*.36),.85*talus);
     const double floor=region.canyonFloor(y);
     const double upland=floor+290+walls+peaks+rib*shoulders+detail*erosion;
     const double bank=std::abs(side)-width;
-    const double wall=.76*smooth(0,1080,bank)+.24*smooth(340,1640,bank);
+    // Offset the shelves on either wall and let them merge into the talus.
+    // The thin ramps form rock faces with traversable benches between them.
+    const double bedding=141*std::sin(y/730+face*1.13)+64*std::sin(y/273-region.phase);
+    const double shelf=bank+bedding*smooth(0,300,bank);
+    const double wall=.42*smooth(0,1080,bank)+.19*smooth(150,410,shelf)+
+                      .27*smooth(645,903,shelf)+.12*smooth(1090,1740,shelf);
     const double incision=1-(1-wall)*(1-smooth(15400,21200,std::abs(y)));
     const double bed=floor+detail*.095+33*smooth(70,width,std::abs(side));
     return {mixHeight(bed,upland,incision),blend,mixHeight(.095,erosion,incision)};
@@ -785,16 +795,30 @@ const AlpineRegion* Planet::alpineRegionNear(Vec direction,double range,bool wit
     return closest;
 }
 
-double Planet::alpineDetail(Vec center,double radius) const {
-    if (preset_!=TerrainPreset::Ecology) return 0;
+Planet::AlpineRelief Planet::alpineRelief(Vec center,double radius) const {
+    if (preset_!=TerrainPreset::Ecology) return {};
     const double radial=length(center);
-    if (radial<=0) return 0;
+    if (radial<=0) return {};
     const auto* r=alpineRegionNear(center/radial,alpineRadius*1.64+radius);
-    if (!r) return 0;
+    if (!r) return {};
     const double x=dot(center,r->across)/r->span,y=dot(center,r->along)/r->span;
     const double extent=radius/r->span;
     const double envelope=1-smooth(21900,alpineRadius,std::max(0.0,std::hypot(x,y)-extent));
-    return envelope*smooth(43,222,r->reliefError(x,y,extent));
+    return {r->reliefError(x,y,extent),envelope,2*alpineRadius*r->span/AlpineRegion::drainageCells};
+}
+
+double Planet::alpineDetail(Vec center,double radius) const {
+    const auto relief=alpineRelief(center,radius);
+    return relief.weight*smooth(43,222,relief.residual);
+}
+
+double Planet::alpineMeshError(Vec center,double radius,double spacing) const {
+    const auto [residual,weight,sampleSpacing]=alpineRelief(center,radius);
+    if (sampleSpacing<=0) return 0;
+    // The coarsest reconstruction measures relief at drainage-cell scale.
+    // A roughly linear falloff preserves sharper edges at finer spacings.
+    const double scale=std::min(1.0,spacing/sampleSpacing);
+    return weight*residual*scale*(1.55-.55*scale);
 }
 
 VegetationElevationBands vegetationElevationBands(EcologyClimate climate,double height) {

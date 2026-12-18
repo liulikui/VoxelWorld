@@ -22,6 +22,7 @@ struct AlpineAtmosphereRegion {
 };
 
 struct Camera {
+    static constexpr double projectionScale=1.92;
     Vec eye, right, up, forward;
     double nearPlane, farPlane;
     bool lodTint, wireframe;

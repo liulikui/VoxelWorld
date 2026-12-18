@@ -111,12 +111,14 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     const EcologyInstance item=ecologyInput[thread.x];
     const float life=ecologyLife(item);
     if (life<=.001) return;
+    const bool distantPine=ecologyDistantPine(item.kind,item.shade);
     const PlantRanges range=ecologyRanges(item.kind,item.shade);
+    const float cutoff=distantPine?distantPineCutoff:range.cutoff;
     const float3 rough=item.hi-cameraEyeHi.xyz;
-    if (dot(rough,rough)>(range.cutoff+2)*(range.cutoff+2)) return;
+    if (dot(rough,rough)>(cutoff+2)*(cutoff+2)) return;
     const float3 rel=ecologyRelative(item);
     const float d2=dot(rel,rel);
-    if (d2>range.cutoff*range.cutoff) return;
+    if (d2>cutoff*cutoff || (distantPine && d2<distantPineNear.x*distantPineNear.x)) return;
     const bool tree=ecologyTree(item.kind);
     const bool grass=ecologyGrass(item.kind);
     const bool plume=item.kind==15u;
@@ -142,6 +144,11 @@ void ecologyCullCS(uint3 thread : SV_DispatchThreadID) {
     record.index=thread.x;
     record.pad=asuint(widthBoost);
     record.sub=float4(0,0,0,1);
+    if (distantPine) {
+        const bool full=life>=.9999 && dist>=distantPineNear.y && dist<.85*distantPineCutoff;
+        ecologyAppend((full?3u:7u)*(uint)ecologyParams.w+item.kind,3,item,record,0);
+        return;
+    }
     const float windFade=grass ? (1-smoothstep(plume?55:38,plume?145:95,dist)) : (1-smoothstep(90,220,dist));
     if ((item.kind<12 || item.kind>=15) && ecologyWind.z>0 && windFade>.001) {
         float3 right,forward;

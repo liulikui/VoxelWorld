@@ -183,6 +183,36 @@ std::set<Key> balanceLayout(const Layout& ideal, Layout& balanced, const std::se
 }
 } // namespace
 
+bool RenderCameraHint::movedFrom(const RenderCameraHint& previous) const {
+    return length(eye-previous.eye)>64.0 || dot(forward,previous.forward)<.9903 ||
+           dot(up,previous.up)<.9903 || std::abs(horizontalTangent-previous.horizontalTangent)>.035 ||
+           std::abs(verticalTangent-previous.verticalTangent)>.025 || std::abs(focalPixels-previous.focalPixels)>32;
+}
+
+double projectedAlpineError(const Planet& planet,Box box,double spacing,const RenderCameraHint& camera) {
+    const Vec center=box.center(), offset=center-camera.eye, half=(box.hi-box.lo)*.5;
+    const double distance=length(max(abs(offset)-half,Vec{}));
+    if (distance>RenderCameraHint::alpineRange) return 0;
+    const auto outside=[&](Vec plane) { return dot(offset,plane)+dot(half,abs(plane))<=0; };
+    // The guard band gives the background planner time to prepare the next view as the camera turns.
+    const Vec horizontal=camera.forward*(1.22*camera.horizontalTangent);
+    const Vec vertical=camera.forward*(1.22*camera.verticalTangent);
+    if (outside(camera.forward) || outside(horizontal+camera.right) || outside(horizontal-camera.right) ||
+        outside(vertical+camera.up) || outside(vertical-camera.up)) return 0;
+    const double nearestDepth=dot(offset,camera.forward)-dot(half,abs(camera.forward));
+    const double depth=std::max({1.0,nearestDepth,.7*distance});
+    return planet.alpineMeshError(center,length(half),spacing)*camera.focalPixels/depth;
+}
+
+namespace {
+bool refineAlpine(const Planet& planet,Box box,Key key,const RenderCameraHint* camera) {
+    constexpr double pixelErrorBudget=2.0;
+    constexpr double minimumSpacing=4.0;
+    const double spacing=std::ldexp(gridSpacing(key.densityShift),key.level);
+    return camera && spacing>minimumSpacing && projectedAlpineError(planet,box,spacing,*camera)>pixelErrorBudget;
+}
+} // namespace
+
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
                                  TerrainElevationRange range, const Planet* planet, const RenderCameraHint* renderCamera) {
@@ -195,8 +225,6 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         fallbackLod = std::max(fallbackLod, window.lod + 1);
     }
     if (!fallbackLod) fallbackLod = gridRootLevel(densityShift);
-    const double baseSpacing = gridSpacing(densityShift);
-    const bool ecologyTerrain = planet && planet->preset() == TerrainPreset::Ecology;
     const auto requestedLod = [&](Box box, bool surface) {
         // Subdividing a uniformly solid or empty node adds no SDF information.
         if (!surface) return lodCount - 1;
@@ -204,29 +232,6 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         for (int l = 0; l < int(levels.size()); ++l) {
             for (Box window : levels[l]) if (overlaps(box, window)) { lod = l; break; }
             if (lod == l) break;
-        }
-        // Client-only visual refinement: omnidirectional (360-degree) alpine ridge refinement
-        // around the camera so turning the view never causes LOD popping, while keeping
-        // headless/server mode completely untouched.
-        if (renderCamera && ecologyTerrain && lod > 4) {
-            const Vec center = box.center();
-            const double dist = length(center - renderCamera->eye);
-            const double halfDiag = length(box.hi - box.lo) * 0.5;
-            if (dist > 1.0 && dist - halfDiag < 26000.0) {
-                const double relief = planet->alpineDetail(center, halfDiag);
-                if (relief > 0.25) {
-                    const double ridge = std::clamp((relief - 0.65) / 0.35, 0.0, 1.0);
-                    const double viewScale = 155.0 + 95.0 * relief + 85.0 * ridge;
-                    for (int candidate = 4; candidate < lod; ++candidate) {
-                        const double spacing = std::ldexp(baseSpacing, candidate);
-                        const double reach = std::min(26000.0, spacing * viewScale);
-                        if (dist - halfDiag <= reach) {
-                            lod = candidate;
-                            break;
-                        }
-                    }
-                }
-            }
         }
         return lod;
     };
@@ -248,7 +253,8 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
         const bool surface = intersectsPlanetShell(key, range) && (!planet || planet->mayContainSurface(box));
         const int requested = requestedLod(box, surface);
         const auto previous = ideal.find(key);
-        if (key.level && key.level > requested) {
+        if (key.level && (key.level > requested ||
+            (surface && planet && refineAlpine(*planet,box,key,renderCamera)))) {
             const bool wasLeaf = previous != ideal.end();
             if (wasLeaf) {
                 ideal.erase(previous);
@@ -356,7 +362,8 @@ std::array<int, 27> AdaptiveLayout::neighborhood(Key key) const {
 }
 
 AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource>& sources,
-                               int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling)
+                               int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling,
+                               const RenderCameraHint* renderCamera)
     : densityShift_(densityShift), rootLevel_(gridRootLevel(densityShift)), firstChild_(8) {
     const int top = rootLevel_;
     const int levels = lodWindowCount(lod0Cells, densityShift);
@@ -404,7 +411,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                 if (target < source.minimumLod) continue;
                 bool requested=overlaps(target == 0 ? centerBox : fineBox, footprints[i][target]);
                 if (!requested && terrainError && !source.centerOnly && spacing>=1 && spacing<=512 &&
-                    (source.lookDetail || spacing>=16)) {
+                    (!source.lookDetail || !renderCamera) && (source.lookDetail || spacing>=16)) {
                     const bool closeDetail=spacing<4;
                     const double distantBonus=spacing>=16?60:0;
                     const double viewReach=closeDetail?114:236+distantBonus;
@@ -414,7 +421,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                         if (terrainRelief<0) terrainRelief=planet.alpineDetail(box.center(),length(box.hi-box.lo)*.5);
                         const double relief=terrainRelief;
                         const double ridge=std::clamp((relief-.72)/.28,0.0,1.0);
-                    const double viewScale=closeDetail?86+28*relief:152+84*relief+distantBonus*ridge;
+                        const double viewScale=closeDetail?86+28*relief:152+84*relief+distantBonus*ridge;
                         const double reach=std::min(maxReach,spacing*(source.lookDetail?viewScale:104+50*relief));
                         const double minimumRelief=source.lookDetail?(spacing<16?.48:.13):.72;
                         requested=relief>minimumRelief && overlaps(box.expanded(splat(reach)),focus);
@@ -423,7 +430,7 @@ AdaptiveLayout::AdaptiveLayout(const Planet& planet, const std::vector<LodSource
                 if (requested)
                     nearer.push_back(i);
             }
-            if (!nearer.empty() || key.level > fallback) {
+            if (!nearer.empty() || key.level > fallback || refineAlpine(planet,box,key,renderCamera)) {
                 auto childIndex = split(index);
                 children(key, [&](Key child) { self(self, child, childIndex++); });
                 return;
