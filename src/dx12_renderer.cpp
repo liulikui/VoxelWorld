@@ -1248,13 +1248,14 @@ struct Dx12Renderer::Impl {
             for (UINT kind = 0; kind < plantKinds; ++kind) {
                 const UINT cmd = group * plantKinds + kind;
                 const auto range = ecologyRanges[tier * plantKinds + kind];
-                const UINT count = snapshot->counts[kind];
+                const UINT distant = kind==unsigned(PlantKind::Pine) ? snapshot->distantPines : 0;
+                const UINT count = snapshot->counts[kind]-distant;
                 const bool tree = ecologyTree(PlantKind(kind));
                 const bool grass = kind < 5 || (kind >= 15 && kind < 20) || kind == 22;
                 const bool carpetKind = kind == unsigned(PlantKind::Carpet);
                 const bool plumeKind = kind == unsigned(PlantKind::Silvergrass);
                 UINT cap = 0;
-                if (range.count > 0 && count > 0) {
+                if (range.count>0 && (count || (tier==3 && distant))) {
                     if (shadowGroup) {
                         const UINT shadowIdx = group - 2 * ecologyMeshTiers;
                         if (shadowIdx < 2) {
@@ -1264,7 +1265,7 @@ struct Dx12Renderer::Impl {
                             cap = shadowIdx == 2 ? capFor(count, 1, 5, 256) : capFor(count, 1, 7, 128);
                         }
                     } else if (tier == 3) {
-                        if (tree) cap = capFor(count, 2, 5, 256);
+                        if (tree) cap = capFor(count, 2, 5, 256) + distant;
                     } else if (!ditherGroup) {
                         // Reserve room in the fixed GPU compaction buffer for GPU CS sub-clump amplification
                         // on Carpet (3x near / 2x mid) and Silvergrass plumes (4x near-mid / 2x far hillside).
@@ -2113,7 +2114,7 @@ struct Dx12Renderer::Impl {
         const Vec sun = unit(camera.sunDirection);
         const auto ex = splitDouble(camera.eye.x), ey = splitDouble(camera.eye.y), ez = splitDouble(camera.eye.z);
         const auto px = splitDouble(planetEye.x), py = splitDouble(planetEye.y), pz = splitDouble(planetEye.z);
-        const float xScale = float(1.92 * double(height) / width), yScale = 1.92f;
+        const float xScale = float(Camera::projectionScale * double(height) / width), yScale = float(Camera::projectionScale);
         auto jitter = temporalJitter(temporalFrame, settings);
         if (settings.renderDebug!=RenderDebug::Off && settings.renderDebug!=RenderDebug::CloudSteps) jitter={};
         const std::array<float, 2> jitterNdc{float(2 * jitter[0] / renderWidth), float(-2 * jitter[1] / renderHeight)};

@@ -42,6 +42,9 @@ R"voxelshader(
 @VOXEL_MEADOW_SHADER@
 )voxelshader"
 R"voxelshader(
+@VOXEL_ALPINE_BEDDING_SHADER@
+)voxelshader"
+R"voxelshader(
 @VOXEL_ECOLOGY_SURFACE_SHADER@
 )voxelshader"
 R"voxelshader(

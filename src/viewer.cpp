@@ -117,6 +117,8 @@ struct Options {
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, snowCapture{}, invokerSnowCapture{}, ecologyPoseCapture{};
     bool alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
+    bool alpineLookoutCapture{};
+    bool alpineNativeCapture{};
     bool ecologyPickCaptures{};
     int clipmapCaptureCount{};
     double voxelDensity{1};
@@ -362,6 +364,11 @@ Options readOptions() {
             result.meadowCaptures = true;
         }
         else if (option == L"--capture-alpine") { result.captures=next(); result.alpineCaptures=true; }
+        else if (option == L"--capture-alpine-lookout" || option == L"--capture-alpine-native") {
+            result.captures=next();
+            result.alpineLookoutCapture=option==L"--capture-alpine-lookout";
+            result.alpineNativeCapture=option==L"--capture-alpine-native";
+        }
         else if (option == L"--capture-alpine-flight") { result.captures=next(); result.alpineFlightCaptures=true; }
         else if (option == L"--capture-alpine-cliff") { result.captures=next(); result.alpineCliffCapture=true; }
         else if (option == L"--no-ecology-objects") result.ecologyObjects = false;
@@ -492,10 +499,15 @@ Options readOptions() {
     }
     if (result.alpineCaptures || result.alpineFlightCaptures || result.alpineCliffCapture || !result.saveOrbitToCtrl6.empty())
         result.terrain=TerrainPreset::Ecology;
-    if (result.snowCapture || result.invokerSnowCapture || result.ecologyPoseCapture) {
+    if (result.snowCapture || result.invokerSnowCapture || result.ecologyPoseCapture || result.alpineLookoutCapture) {
         result.terrain=TerrainPreset::Ecology;
         result.warp=true;
         result.render.cloudsEnabled=false;
+    }
+    if (result.alpineNativeCapture) {
+        result.terrain=TerrainPreset::Ecology;
+        result.render.vsyncEnabled=false;
+        if (result.warp || result.d3dDebug) throw std::invalid_argument("Native alpine capture requires hardware DX12 without the debug layer");
     }
     if (!result.replayTrajectory.empty() && !terrainOverride) result.terrain=TerrainPreset::Ecology;
     if (result.flightExport.enabled && result.flightExport.route!=FlightRoute::Cloud) {
@@ -704,7 +716,10 @@ public:
         arrange();
         ShowWindow(window_, show);
         UpdateWindow(window_);
-        renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp, opts_.d3dDebug || !opts_.captures.empty());
+        renderer_ = std::make_unique<Dx12Renderer>(viewport_, opts_.warp,
+            opts_.d3dDebug || (!opts_.captures.empty() && !opts_.alpineNativeCapture));
+        if (opts_.alpineNativeCapture && renderer_->isWarp())
+            throw std::runtime_error("Native alpine capture could not initialize a hardware adapter");
 #if VOXEL_PROFILING
         gpuProfiler_ = std::make_unique<GpuProfilerWindow>(window_);
         cpuProfiler_ = std::make_unique<CpuProfilerWindow>(window_);
@@ -713,7 +728,7 @@ public:
             renderer_->prepareCloudWeather(opts_.terrain,opts_.cloudWeatherSeed.value_or(opts_.seed));
         renderer_->setShadowResolution(opts_.render.shadowResolution);
         showRanges_ = opts_.showRanges;
-        if (opts_.snowCapture || opts_.invokerSnowCapture || opts_.ecologyPoseCapture) return;
+        if (opts_.snowCapture || opts_.invokerSnowCapture || opts_.ecologyPoseCapture || opts_.alpineLookoutCapture) return;
         rebuild();
     }
 
@@ -763,6 +778,8 @@ private:
         if (opts_.flightExport.enabled) return exportFlight();
         if (opts_.alpineFlightCaptures) return captureAlpineFlight();
         if (opts_.alpineCliffCapture) return captureAlpineCliff();
+        if (opts_.alpineNativeCapture) return captureAlpineNative();
+        if (opts_.alpineLookoutCapture) return captureAlpineLookout();
         if (opts_.alpineCaptures) return captureAlpine();
         if (opts_.meadowCaptures) return captureMeadow();
         if (opts_.snowCapture) return captureSnow();
@@ -1359,6 +1376,10 @@ private:
         world_->setLod0Cells(lod0Cells_);
         world_->setProgressiveStreaming(true);
         if (!modelInstances_.empty()) world_->setModelInstances(modelInstances_);
+        if (opts_.alpineNativeCapture) {
+            const auto [view,ground]=alpineView(0);
+            moveEcologyView(view,ground);
+        }
         updateTerrain(true);
         for (int i = 0; i < opts_.invoker.count; ++i) spawn(i);
         updateFooter();
@@ -1493,7 +1514,14 @@ private:
         // Attaching a camera changes the view, never source admission/quality.
         forecast.minimumLod.assign(invokers_.size() + 1, 0);
         const auto view = camera();
-        forecast.renderCamera = RenderCameraHint{view.eye, view.forward, 0.45};
+        RECT client{};
+        if (opts_.terrain==TerrainPreset::Ecology && GetClientRect(viewport_,&client) && client.right>0 && client.bottom>0) {
+            const double tangent=1/Camera::projectionScale;
+            const double height=opts_.alpineNativeCapture ? opts_.flightExport.height : client.bottom;
+            const double width=opts_.alpineNativeCapture ? opts_.flightExport.width : client.right;
+            forecast.renderCamera=RenderCameraHint{view.eye,view.forward,view.right,view.up,
+                tangent*width/height,tangent,.5*height/tangent};
+        }
         return forecast;
     }
 
@@ -2144,7 +2172,16 @@ private:
     Vec sunlightAt(Vec point) const {
         if (opts_.terrain != TerrainPreset::Ecology) return {0.45, 0.25, 0.86};
         const auto axes = frameAt(unit(point));
-        const Vec base=unit(axes[2]*.78-axes[0]*.37+axes[1]*.41);
+        Vec base=unit(axes[2]*.78-axes[0]*.37+axes[1]*.41);
+        const auto& alpine=planet_.alpineRegion();
+        const Vec up=axes[2];
+        if (dot(up,alpine.up)>.9998) {
+            const double distance=length(up-alpine.up)*planetRadius/alpine.span;
+            const double t=std::clamp((distance-15800)/11000,0.0,1.0);
+            const double blend=1-t*t*(3-2*t);
+            const Vec sideLight=unit(alpine.up*.53-alpine.along*.52+alpine.across*.71);
+            base=unit(base*(1-blend)+sideLight*blend);
+        }
         if (!snowTrail_) return base;
         const double t=std::clamp((length(point-snowTrail_->origin)-180)/820,0.0,1.0);
         const double blend=t*t*(3-2*t);
@@ -2182,22 +2219,171 @@ private:
     std::pair<Camera,Vec> alpineView(int index) const {
         struct Look { double offset,y,height, pitch; };
         constexpr Look looks[]{
-            {180,-7900,19,.38}, {-1730,-8500,53,.49}, {-2800,-9800,5700,.57}
+            {1770,-11400,140,.43}, {-1730,-8500,53,.49}, {-2800,-9800,5700,.57}
         };
         const auto& r=planet_.alpineRegion();
         const auto& l=looks[index];
         const auto peak=alpineSummit(r);
-        const Vec dir=r.direction(r.canyonCenter(l.y)+l.offset,l.y);
+        const double offset=index==0 ? std::copysign(l.offset,-peak.x) : l.offset;
+        const Vec dir=r.direction(r.canyonCenter(l.y)+offset,l.y);
         const Vec ground=planet_.surface(dir);
-        auto view=camera();
+        auto view=world_ ? camera() : Camera{};
         view.eye=ground+dir*l.height;
-        const Vec target=r.direction(peak.x*.48,peak.y)*(planetRadius+r.floor+l.pitch*(peak.z-r.floor));
+        const Vec target=r.direction(peak.x*(index==0?.58:.48),peak.y)*(planetRadius+r.floor+l.pitch*(peak.z-r.floor));
         view.forward=unit(target-view.eye);
         view.right=unit(cross(view.forward,dir));
         view.up=cross(view.right,view.forward);
         view.nearPlane=.15;
         view.sunDirection=sunlightAt(view.eye);
         return {view,ground};
+    }
+
+    int captureAlpineNative() {
+        std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width,opts_.flightExport.height);
+        renderer_->setFramePipelining(true);
+        auto view=camera();
+        view.foliageTime=6.0f;
+        const auto warm=Clock::now();
+        float lastChange=ecologyTime();
+        const EcologySnapshot* last=nullptr;
+        do {
+            drawTerrain(view,{});
+            if (ecology_ && ecology_->snapshot()!=last) {
+                last=ecology_->snapshot();
+                lastChange=ecologyTime();
+            }
+            if (milliseconds(warm)>45000) throw std::runtime_error("Native alpine ecology did not settle");
+        } while (milliseconds(warm)<3800 || (ecology_ && (!last || ecologyTime()-lastChange<2.4f)));
+
+        std::ofstream frames(opts_.captures/"frames.csv");
+        frames << "frame,wall_ms,gpu_ms,csm_ms,terrain_ms,ecology_ms,material_ms,cloud_ms\n";
+        for (unsigned i=0;i<144;++i) {
+            const auto start=Clock::now();
+            drawTerrain(view,{});
+            const auto gpu=renderer_->materialGpuTiming();
+            frames << i << ',' << milliseconds(start) << ',' << gpu.totalMs << ',' << gpu.shadowMs << ','
+                   << gpu.terrainMs << ',' << gpu.ecologyMs << ',' << gpu.materialMs << ',' << gpu.cloudsMs << '\n';
+        }
+        frames.close();
+        renderer_->setFramePipelining(false);
+        const auto shot=[&](Camera camera,const char* name) {
+            renderer_->resetTemporalHistory();
+            for (int i=0;i<12;++i) drawTerrain(camera,{});
+            drawTerrain(camera,{},opts_.captures/name,true);
+            const auto report=renderer_->diagnostics();
+            if (report.debugLayer || !report.geometryPixels || report.invalidValues)
+                throw std::runtime_error("Native alpine capture failed its DX12 diagnostics");
+        };
+        shot(view,"ctrl6.png");
+        const auto counts=renderer_->ecologyDrawStats();
+        const auto* snapshot=ecology_ ? ecology_->snapshot() : nullptr;
+        std::ofstream scene(opts_.captures/"scene.txt");
+        scene << "renderer=hardware\n"
+              << "distant_pine_anchors=" << (snapshot ? snapshot->distantPines : 0) << '\n'
+              << "far_ecology_draw_instances=" << counts.farInstances << '\n'
+              << "near_ecology_draw_instances=" << counts.nearInstances << '\n';
+        scene.close();
+        auto [rock,ground]=alpineBeddingView(view,invokerLodSources_[selected_]);
+        moveEcologyView(rock,ground);
+        updateTerrain(false);
+        shot(rock,"rock.png");
+        return 0;
+    }
+
+    std::pair<Camera,Vec> alpineBeddingView(Camera view,Vec origin) const {
+        const auto& region=planet_.alpineRegion();
+        const double y=dot(origin,region.along)/region.span;
+        const double side=std::copysign(1.0,dot(origin,region.across)/region.span-region.canyonCenter(y));
+        Vec ground=origin, up=unit(origin), normal=up;
+        double best=-1e9;
+        for (int dy=-460;dy<=640;dy+=85) for (int bank=820;bank<=2150;bank+=55) {
+            const double along=y+dy;
+            const Vec d=region.direction(region.canyonCenter(along)+side*bank,along);
+            const auto surface=planet_.sampleSurface(d,2);
+            const double inclination=1-dot(surface.normal,d);
+            const Vec p=d*(planetRadius+surface.elevation);
+            const Vec outward=unit(surface.normal-d*dot(surface.normal,d),region.across*side);
+            const Vec eye=p+outward*58+d*28+region.along*19;
+            const double open=planet_.sdf((eye+p)*.5);
+            if (open<5 || planet_.sdf(eye)<18) continue;
+            const auto climate=planet_.climate(d,surface.elevation);
+            const double score=-3*std::abs(inclination-.32)+.65*dot(surface.normal,view.sunDirection)+.40*climate.rock;
+            if (score>best) { best=score; ground=p; up=d; normal=outward; view.eye=eye; }
+        }
+        if (best<=-1e9) view.eye=ground+up*130-normal*30;
+        view.forward=unit(ground+up*6-view.eye);
+        view.right=unit(cross(view.forward,up),region.across);
+        view.up=cross(view.right,view.forward);
+        view.nearPlane=.35;
+        return {view,ground};
+    }
+
+    int captureAlpineLookout() {
+        renderer_->setCaptureResolution(std::min(960u,opts_.flightExport.width),std::min(540u,opts_.flightExport.height));
+        renderer_->setShadowResolution(1024);
+        auto [view,ground]=alpineView(0);
+        view.settings=opts_.render;
+        view.settings.cloudsEnabled=false;
+        view.settings.taaEnabled=false;
+        view.settings.shadowResolution=1024;
+        view.settings.shadowDistanceKm=8;
+        view.terrain=TerrainPreset::Ecology;
+        view.terrainSeed=std::uint32_t((opts_.seed^(opts_.seed>>32))%1021);
+        view.meadowSeed=meadowCommunitySeed(opts_.seed);
+        view.farPlane=70000;
+        const auto& r=planet_.alpineRegion();
+        view.alpineRegion=AlpineAtmosphereRegion{r.up,r.across,r.along,r.phase,r.span,r.floor,r.bend};
+        // A bounded mesh samples the actual planet on both sides of the camera.
+        // Software rendering does not need to stream all the planetary pages.
+        const auto coordinates=[](double center,double lo,double hi) {
+            std::vector<double> values;
+            const auto sample=[&](double limit,double sign) {
+                double step=4;
+                for (double offset=step;offset<std::abs(limit-center);offset+=step) {
+                    values.push_back(center+sign*offset);
+                    step=std::min(230.0,step*1.12);
+                }
+                values.push_back(limit);
+            };
+            sample(lo,-1);
+            std::reverse(values.begin(),values.end());
+            values.push_back(center);
+            sample(hi,1);
+            return values;
+        };
+        const double x=dot(ground,r.across)/r.span,y=dot(ground,r.along)/r.span;
+        const auto across=coordinates(x,-27000,27000);
+        const auto along=coordinates(y,y-1800,32000);
+        std::vector<GpuVertex> grid;
+        grid.reserve(across.size()*along.size());
+        Box bounds{ground,ground};
+        for (std::size_t j=0;j<along.size();++j) for (std::size_t i=0;i<across.size();++i) {
+            const auto d=r.direction(across[i],along[j]);
+            const double dx=across[std::min(i+1,across.size()-1)]-across[i ? i-1 : 0];
+            const double dy=along[std::min(j+1,along.size()-1)]-along[j ? j-1 : 0];
+            const auto surface=planet_.sampleSurface(d,.5*r.span*std::max(dx,dy));
+            const auto climate=planet_.climate(d,surface.elevation);
+            const Vec p=d*(planetRadius+surface.elevation);
+            grid.push_back(packVertex(vertex(p,surface.normal,
+                color({(climate.temperature+25)/55,climate.moisture,climate.rock},0))));
+            bounds.lo=min(bounds.lo,p);
+            bounds.hi=max(bounds.hi,p);
+        }
+        std::vector<GpuVertex> mesh;
+        const auto cols=across.size();
+        mesh.reserve(6*(cols-1)*(along.size()-1));
+        for (std::size_t j=0;j+1<along.size();++j) for (std::size_t i=0;i+1<cols;++i) {
+            const auto p=j*cols+i;
+            mesh.insert(mesh.end(),{grid[p],grid[p+1],grid[p+cols],grid[p+1],grid[p+cols+1],grid[p+cols]});
+        }
+        renderer_->stageTerrainPage({0,0,0,1,-1},bounds.expanded(splat(.3)),mesh);
+        renderer_->publishTerrainPages({},false);
+        renderer_->draw(view,{},opts_.captures/"ctrl6.png",true);
+        const auto diagnostics=renderer_->diagnostics();
+        if (!diagnostics.geometryPixels || diagnostics.invalidValues)
+            throw std::runtime_error("Alpine lookout capture failed DX12 diagnostics");
+        return 0;
     }
 
     Vec alpineSummit(const AlpineRegion& region) const {
@@ -5510,8 +5696,8 @@ private:
             GetClientRect(viewport_, &rect);
             const double w = std::max(1.0, double(rect.right - rect.left));
             const double h = std::max(1.0, double(rect.bottom - rect.top));
-            const double yScale = 1.92;
-            const double xScale = 1.92 * h / w;
+            const double yScale = Camera::projectionScale;
+            const double xScale = Camera::projectionScale * h / w;
             const double ndcX = (2.0 * (double(point.x) + 0.5) / w) - 1.0;
             const double ndcY = 1.0 - (2.0 * (double(point.y) + 0.5) / h);
             const Camera view = camera();
@@ -6701,7 +6887,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             errorPath += L".error.txt";
 #endif
         }
-        const bool offline=options.flightExport.enabled || options.snowCapture || options.invokerSnowCapture || options.ecologyPoseCapture;
+        const bool offline=options.flightExport.enabled || options.snowCapture || options.invokerSnowCapture ||
+            options.ecologyPoseCapture || options.alpineLookoutCapture || options.alpineNativeCapture;
         voxel::App app(std::move(options));
         app.create(instance, offline ? SW_HIDE : show==SW_HIDE ? SW_SHOWNORMAL : show);
         return app.run();

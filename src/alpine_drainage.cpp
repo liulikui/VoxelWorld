@@ -24,8 +24,8 @@ double jitter(std::uint32_t seed) {
 
 struct JointBand { double pitch, relief, axisX, axisY, aspect; };
 constexpr std::array jointBands{
-    JointBand{385,49,.8,.6,.76}, JointBand{89,14,-.28,.96,.68},
-    JointBand{17,3.4,.96,.28,.82}, JointBand{3.4,.67,.6,-.8,.72}
+    JointBand{442,69,.8,.6,.67}, JointBand{91,24,-.28,.96,.48},
+    JointBand{17,4.2,.96,.28,.68}, JointBand{3.4,.67,.6,-.8,.72}
 };
 
 struct Wave { double value, derivative; };
@@ -56,7 +56,7 @@ Vec AlpineRegion::drainagePoint(int x, int y) const {
 }
 
 void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights,const ReliefSamples* subcellRelief) {
-    struct Node { Vec position; int receiver{-1}; double slope{}, area{1}; };
+    struct Node { Vec position; int receiver{-1}; double slope{}, area{1}, incision{}; };
     std::vector<Node> graph(heights.size());
     std::vector<int> order(heights.size());
     std::iota(order.begin(), order.end(), 0);
@@ -75,11 +75,12 @@ void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights,cons
     std::sort(order.begin(), order.end(), [&](int a, int b) { return heights[a] > heights[b]; });
     for (int i : order) if (graph[i].receiver >= 0) graph[graph[i].receiver].area += graph[i].area;
 
-    // Drainage area grows downstream. Slope controls where the filled channel
-    // incises the source rock. The continuous cross section is baked once.
-    const auto strength = [](const Node& node) {
-        return std::min(312.0, (37 + 51*std::log2(node.area)) * smooth(.042,.32,node.slope));
-    };
+    // Stream power couples upstream catchment area with the local bed slope.
+    // Broad flat reaches barely incise. Steeper tributaries cut into the rock.
+    for (auto& node : graph) if (node.receiver>=0) {
+        const double power=136*std::pow(node.area,.28)*std::pow(std::min(.9,node.slope),1.07);
+        node.incision=std::min(312.0,power*smooth(.025,.12,node.slope));
+    }
     incision.assign((field+1)*(field+1), 0);
     drainageFlow.assign(graph.size(),{});
     for (std::size_t i=0;i<graph.size();++i) {
@@ -91,10 +92,10 @@ void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights,cons
         drainageFlow[i]={static_cast<std::int8_t>(std::round(127*flow.x)),
                          static_cast<std::int8_t>(std::round(127*flow.y)),
                          static_cast<std::int8_t>(std::round(127*smooth(.14,.83,node.slope)))};
-        const double depth = strength(node);
+        const double depth = node.incision;
         if (depth < 1) continue;
-        const double endDepth = std::min(depth*1.42, strength(next));
-        const double width = std::min(980.0, 345 + 55*std::sqrt(node.area));
+        const double endDepth = std::min(depth*1.42, next.incision);
+        const double width = std::min(920.0, 295 + 49*std::sqrt(node.area));
         const double inverseLength2 = 1/dot(segment,segment);
         const auto index = [](double p) { return std::clamp(int((p+reach)/fieldPitch),0,field); };
         const int x0=index(std::min(node.position.x,next.position.x)-width);
@@ -126,7 +127,7 @@ void AlpineRegion::routeDrainage(const std::array<double, row*row>& heights,cons
                 residual=std::max(residual,std::abs(heights[corner]-.5*(heights[corner-1]+heights[corner+1])));
             if (corner/row>0 && corner/row<cells)
                 residual=std::max(residual,std::abs(heights[corner]-.5*(heights[corner-row]+heights[corner+row])));
-            residual=std::max(residual,strength(graph[corner]));
+            residual=std::max(residual,graph[corner].incision);
         }
         reliefErrors[y*cells+x]=static_cast<std::uint8_t>(std::min(255.0,std::ceil(residual*.5)));
     }

@@ -62,6 +62,9 @@ float3 meadowFlow(float3 radial, float3 relative, float time) {
 struct PlantRanges { float2 nearBand, farBand; float cutoff; };
 bool ecologyGrass(uint kind) { return kind<5 || (kind>=15 && kind<20) || kind==22; }
 bool ecologyTree(uint kind) { return (kind>=9 && kind<12) || kind==20 || kind==21; }
+bool ecologyDistantPine(uint kind,float shade) { return kind==11u && shade<0; }
+static const float distantPineCutoff=10500;
+static const float2 distantPineNear=float2(1460,2050);
 float ecologyHerbTone(float shade) { return shade>=65536?.78+.38*float(uint(shade)&255u)/255:shade; }
 PlantRanges ecologyRanges(uint kind,float shade) {
     PlantRanges range;

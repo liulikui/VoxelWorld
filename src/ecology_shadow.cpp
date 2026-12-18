@@ -15,6 +15,7 @@ int binCoordinate(double value) {
 }
 
 bool ecologyDistanceCaster(const EcologyGpuInstance& item) {
+    if (ecologyDistantPine(item)) return false;
     const auto kind = PlantKind(item.kind);
     return (kind >= PlantKind::Shrub && kind <= PlantKind::BerryShrub) || ecologyTree(kind) ||
            (kind == PlantKind::Boulder && item.scale > .98f);

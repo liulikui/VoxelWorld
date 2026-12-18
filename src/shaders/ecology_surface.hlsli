@@ -10,38 +10,6 @@ float ecologyCoverageNoise(float3 relative,float scale,float footprint) {
     return lerp(.5,surfaceNoise3(relative,scale),resolved);
 }
 
-float rockFaultNoise(float3 relative,float scale) {
-    const int divisor=(int)scale;
-    const int3 base=int3(floor(float3(detailCell.xyz)/scale));
-    const float3 p=(float3(detailCell.xyz-base*divisor)+(materialOrigin.xyz+relative)/materialDetail.x)/scale;
-    const int3 cell=base+int3(floor(p));
-    float3 f=frac(p);
-    f=f*f*(3-2*f);
-    float result=0;
-    [unroll] for(uint j=0;j<8;++j) {
-        const int3 k=int3(j&1,(j>>1)&1,(j>>2)&1);
-        const float3 weight=lerp(1-f,f,k);
-        result+=weight.x*weight.y*weight.z*surfaceRandom(cell+k+int3(113,37,(int)terrainParams.y));
-    }
-    return result;
-}
-
-float2 rockBedding(float phase,int salt) {
-    const int layer=(int)floor(phase);
-    const float t=frac(phase);
-    const float a=surfaceRandom(int3(layer,salt,(int)terrainParams.y));
-    const float b=surfaceRandom(int3(layer+1,salt,(int)terrainParams.y));
-    const float slope=b-a;
-    return float2(a+slope*t*t*(3-2*t),slope*6*t*(1-t));
-}
-
-float alpineFracture(float3 relative,int band,uint salt,out float3 gradient) {
-    // Rebase before scaling to keep large seams stable at planetary coordinates.
-    const int3 cell=int3(floor(float3(detailCell.xyz)/band));
-    const float3 within=(float3(detailCell.xyz-cell*band)+(materialOrigin.xyz+relative)/materialDetail.x)/band;
-    return terrainNoise(within+float3(cell&4095),4095,(uint)terrainParams.y+salt,gradient);
-}
-
 // Four exposed surfaces share continuous climate and topographic weights.
 // Small texture heights perturb those weights without creating a hard contour.
 float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,float2 pixel,
@@ -58,9 +26,15 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float2 strata=rockBedding(depth*.009,113);
     const float2 laminations=rockBedding(depth*.031,187);
     const float beddingDetail=1-smoothstep(3,37,footprint);
-    const float bedding=lerp(.52,.20+.53*strata.x+.19*laminations.x,beddingDetail);
+    const float bedding=lerp(.52,.23+.56*strata.x,1-smoothstep(18,86,footprint))+
+                        (laminations.x-.5)*.17*beddingDetail;
     const float escarpment=smoothstep(.115,.48,slope+(bench-.5)*.12+(patch-.5)*.071);
     const float mountain=smoothstep(325,2600,altitude);
+    AlpineBedding beds=(AlpineBedding)0;
+    [branch] if (alpineFog.w>0 && footprint<24 && packedSnow<.65 && dot(relative,relative)<1900*1900) {
+        const float closeWeight=1-smoothstep(450,1900,length(relative));
+        beds=alpineBedding(relative,radial,slope,footprint,closeWeight,mountain,province,bench,patch);
+    }
     const float latitude=asin(saturate(abs(radial.z)))*.636619772;
     const float snowline=max(1180,5050-4780*pow(latitude,1.22)-300*(wet-.5));
     const float shadedFace=saturate(.5-.5*dot(normal,normalize(float3(.42,.24,.87)-radial*.38)));
@@ -72,14 +46,14 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     // Exposed crests lose cover early. Leeward shoulders and sheltered
     // chutes retain a continuous apron below the perennial upper field.
     const float glacial=smoothstep(snowline-380,snowline+680,altitude)*smoothstep(1190,2210,altitude);
-    const float windScour=smoothstep(.13,.49,slope+.21*(1-lee)+.18*(bench-.5)+.09*(patch-.5));
+    const float windScour=smoothstep(.075,.340,slope+.26*(1-lee)+.21*(bench-.5)+.10*(patch-.5));
     const float chute=smoothstep(.29,.72,lee+.37*(patch-.5))*(1-smoothstep(.43,.65,slope));
-    const float glacialSnow=saturate((1-windScour)*(.84+.17*patch)+.23*chute*(.5+.5*shadedFace));
+    const float glacialSnow=saturate((1-windScour)*(.79+.22*patch)+.16*chute*(.5+.5*shadedFace));
     const float deposit=snowEntry*lerp(1-escarpment*(.69+.24*patch),glacialSnow,glacial);
     const float snow=max(.98*packedSnow,lerp(deposit,smoothstep(.025,.88,deposit),.48));
-    const float exposed=saturate(escarpment*(.55+.43*mountain)+smoothstep(.56,.91,climate.b+.35*(bench-.5))*.34);
+    const float exposed=saturate(escarpment*(.55+.43*mountain)+smoothstep(.56,.91,climate.b+.35*(bench-.5))*.34+.71*beds.exposure);
     const float turf=saturate(ecologyCanopy(climate,slope)*(.92+.39*(patch-.5)+.18*(province-.5)))*
-                     (1-exposed*.89)*(1-snowEntry);
+                     (1-exposed*.89)*(1-snowEntry)*(1-.84*beds.exposure);
     const float cover=saturate((1-.75*escarpment)*smoothstep(.31,.71,climate.b+.35*(patch-.5))+.14*mountain);
     float4 weights=float4(turf,(1-turf)*(1-exposed*.78)*cover,
                           (1-turf)*(.21+.77*exposed),snow*(.7+.3*shadedFace));
@@ -117,6 +91,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float3 glacialRock=lerp(float3(.043,.060,.084),float3(.152,.151,.145),smoothstep(.19,.82,province+.15*(bench-.5)));
     float3 stone=lerp(basalt,glacialRock,glacial)*(.55+.52*bedding+.24*patch)+
                  float3(.074,.040,.016)*smoothstep(.48,.83,bench)*(.41+.59*bedding)*(1-.75*glacial);
+    stone=stone*(1-.34*beds.seamShadow+.55*beds.mineralTone)+beds.exposure*float3(.064,.057,.047);
     [branch] if (weights.z>.10 && footprint<4) {
         const float joint=rockFaultNoise(relative,7);
         const float crevice=(1-smoothstep(.021,.112,abs(joint-.47)))*(1-smoothstep(.26,4,footprint));
@@ -249,7 +224,8 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
         color=lerp(color,compactIce,iceCover);
         roughness=lerp(roughness,.265+.29*fractured,iceCover);
     }
-    gradient+=(1-iceCover*.78)*(cliffNormal+radial*((.063*strata.y+.035*laminations.y)*weights.z*beddingDetail));
+    gradient+=(1-iceCover*.78)*(cliffNormal+beds.normal*(beds.slope*weights.z)+
+                               radial*((.063*strata.y+.035*laminations.y)*weights.z*beddingDetail));
     normal=normalize(normal-(gradient-normal*dot(gradient,normal)));
     roughness=saturate(roughness+.37*variance*materialMode.z);
     return color;

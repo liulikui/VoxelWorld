@@ -195,12 +195,15 @@ public:
     const std::vector<AlpineRegion>& alpineRegions() const { return alpineRegions_; }
     const AlpineRegion* alpineRegionNear(Vec direction, double range, bool withinProvince = false) const;
     double alpineDetail(Vec center, double radius) const;
+    double alpineMeshError(Vec center, double radius, double spacing) const;
     double sdfVariation(Vec center, double radius) const;
     float sdf(Vec p,double fieldSpacing=0) const;
     bool mayContainSurface(Box box) const;
     Vec surface(Vec direction) const { return direction * (planetRadius + elevation(direction)); }
     Vec invokerDirection(int index, double frame) const;
 private:
+    struct AlpineRelief { double residual{}, weight{}, spacing{}; };
+    AlpineRelief alpineRelief(Vec center, double radius) const;
     struct Crater { Vec axis; double width, depth, rim; };
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
@@ -379,10 +382,12 @@ inline int layoutDensityShift(const Layout& layout) { return layout.empty() ? 0 
 Layout planetLayout(const std::vector<Vec>& invokers, std::size_t* visits = nullptr, int densityShift = 0,
                     std::uint32_t lod0Cells = defaultLod0Cells);
 struct RenderCameraHint {
-    Vec eye{};
-    Vec forward{};
-    double cosHalfFov{0.45};
+    Vec eye, forward, right, up;
+    double horizontalTangent, verticalTangent, focalPixels;
+    static constexpr double alpineRange = 30000.0;
+    bool movedFrom(const RenderCameraHint& previous) const;
 };
+double projectedAlpineError(const Planet& planet, Box box, double spacing, const RenderCameraHint& camera);
 std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vector<ClipmapWindow>& windows,
                                  const std::vector<ClipmapSlab>& dirty, int densityShift, bool rebuild, std::size_t& visits,
                                  TerrainElevationRange range = elevationRange(TerrainPreset::Classic), const Planet* planet = nullptr,
@@ -390,7 +395,8 @@ std::set<Key> updatePlanetLayout(Layout& ideal, Layout& balanced, const std::vec
 class AdaptiveLayout {
 public:
     AdaptiveLayout(const Planet& planet, const std::vector<LodSource>& sources,
-                   int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling = false);
+                   int densityShift, std::uint32_t lod0Cells, std::size_t& visits, bool rolling = false,
+                   const RenderCameraHint* renderCamera = nullptr);
     const Layout& leaves() const { return leaves_; }
     std::optional<Key> leafAt(Vec point) const;
     std::array<int, 27> neighborhood(Key key) const;

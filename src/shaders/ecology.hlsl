@@ -104,13 +104,14 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
     const float sheen=grass ? lerp(.74, 1.32, smoothstep(.08, 1.25, windMag)) : 1;
     const bool solidLeaf=grass || ((item.kind>=5 && item.kind<=8 || ecologyTree(item.kind)) && input.keys>>16==0);
     const bool rock=item.kind>=12 && item.kind<=14;
-    result.identity = rock || ecologyTree(item.kind) ? ecologyPixelTag | record.index : 0;
+    const bool distantPine=ecologyDistantPine(item.kind,item.shade);
+    result.identity = rock || (ecologyTree(item.kind) && !distantPine) ? ecologyPixelTag | record.index : 0;
     const uint climate=rock?uint(item.shade):0;
     const float3 substrate=float3(climate&255u,(climate>>8)&255u,(climate>>16)&255u)/255;
     const float colony=item.kind<5 && item.shade>=65536?float((uint(item.shade)>>8)&255u)/255:0;
     const float3 undertone=lerp(float3(1,1,1),float3(1.26,.98,.74),colony);
     const bool snowyPine=item.kind==11u && item.shade>=131072;
-    const float tone=grass || snowyPine?ecologyHerbTone(item.shade):item.shade;
+    const float tone=grass || snowyPine?ecologyHerbTone(item.shade):abs(item.shade);
     // Deep shadowed canopy base -> sunlit blade crests & luminous silvergrass plumes
     const float rootTone=grass?lerp(.13,1.14,pow(saturate((input.position.z+.05)/.94),1.6)):1;
     result.material=rock?float4(substrate,251.0/255):
@@ -129,6 +130,11 @@ EcoSurface ecologyVS(PlantInput input,uint instanceId : SV_InstanceID) {
         result.blend.x=ecologyLife(item);
         result.blend.y=ecologySelection.y==2?0:1;
         result.blend.z=ecologySelection.y==3?0:1;
+    }
+    if (distantPine) {
+        result.blend.x=ecologyLife(item)*smoothstep(distantPineNear.x,distantPineNear.y,distance)*
+                       (1-smoothstep(.85*distantPineCutoff,distantPineCutoff,distance));
+        result.blend.y=0;
     }
     result.uv=input.uv;
     result.surface=input.keys>>16;
