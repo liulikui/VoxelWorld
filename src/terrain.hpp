@@ -131,7 +131,7 @@ Key keyAt(Vec p, int densityShift = 0);
 Box bounds(Key key);
 bool intersectsPlanetShell(Key key, TerrainElevationRange range = elevationRange(TerrainPreset::Classic));
 
-struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial; };
+struct PlanetSurfaceSample { double elevation; Vec normal; double craterMaterial, snowThickness{}; };
 enum class Biome { Grassland, Forest, Snow, Desert, Gobi };
 constexpr std::array biomes{Biome::Grassland, Biome::Forest, Biome::Snow, Biome::Desert, Biome::Gobi};
 constexpr double snowBasinRadius = 4500.0;
@@ -194,6 +194,7 @@ public:
     PlanetSurfaceSample sampleSurface(Vec direction, double spacing = 0, bool sampleNormal = true) const;
     EcologyClimate climate(Vec direction, double elevation) const;
     SnowpackSample snowpack(Vec direction, double surfaceElevation) const;
+    bool mayHaveSnow(Box box) const;
     double vegetationClustering(Vec direction) const;
     Vec ecologySite(Biome biome) const { return ecologySites_[std::size_t(biome)]; }
     const AlpineRegion& alpineRegion() const { return alpineRegions_.at(alpineLookout_); }
@@ -213,8 +214,10 @@ private:
     struct Impact { Vec axis, along; double width, depth, rim, peak; };
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
     template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing,
-                                                     double fieldSpacing=0) const;
+                                                     double fieldSpacing=0, double* snowThickness=nullptr) const;
     template<bool withGradient> SnowpackSample sampleSnowpack(Vec direction, double elevation, Vec& gradient) const;
+    template<bool withGradient> SnowpackSample sampleRegionalSnowpack(Vec direction, double elevation, Vec& gradient) const;
+    template<bool withGradient> SnowpackSample sampleBasinSnowpack(Vec direction, double elevation, Vec& gradient) const;
     struct SnowSlopeGrid {
         double step{};
         int half{};
@@ -235,6 +238,7 @@ private:
     std::uint64_t geologyGeneration_{};
     std::array<Vec, biomes.size()> ecologySites_{};
     Vec snowBasinDirection_{};
+    bool snowpackReady_{};
     Vec snowWind_{};
     Vec snowCrossWind_{};
     EcologyClimate snowBasinClimate_{};

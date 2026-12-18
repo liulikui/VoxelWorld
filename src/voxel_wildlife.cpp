@@ -2141,7 +2141,7 @@ WildlifeStats WildlifeManager::updateGpu(const std::vector<Vec>& spawnSources, c
         if (skins.size() != jCount) continue;
 
         const bool nearSnow=snow && !w.dormant && length(w.position-snowFocus)<32 &&
-                            snow->contactSnowpack(planet_,w.position).thickness>0;
+                            SnowTracks::contactSnowpack(planet_,w.position).thickness>0;
         if (nearSnow && clampedDt>0) updateSnowPaws(*snow,w,inst,clampedDt);
         if (!nearSnow && w.snowActive) w.snowPaws={};
         w.snowActive=nearSnow;
@@ -2237,7 +2237,7 @@ void WildlifeManager::updateSnowPaws(SnowTracks& snow, WolfAgent& wolf, const An
         const Vec up=unit(foot);
         const Vec ground=planet_.surface(up);
         snow.stepPaw(wolf.snowPaws[paw],ground,up,pose.worldForward,dot(foot-ground,up),pose.worldScale,
-                     snow.contactSnowpack(planet_,ground),dt);
+                     SnowTracks::contactSnowpack(planet_,ground),dt);
     }
 }
 

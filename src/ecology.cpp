@@ -103,19 +103,18 @@ double rockBurial(const Planet& planet, Vec ground, Vec normal, PlantKind kind, 
     return std::min(.42,.028+buried-low*.68);
 }
 
-double treeBurial(const Planet& planet,Vec ground,Vec up,double size) {
+double treeBurial(const Planet& planet,Vec ground,Vec up,double size,double snowDepth) {
     const double elevation=length(ground)-planetRadius;
-    const auto cover=planet.snowpack(up,elevation);
-    if (cover.thickness<=.03) return .36;
-    double lowest=elevation-cover.thickness;
+    if (snowDepth<=.03) return .36;
+    double lowest=elevation-snowDepth;
     const Vec right=unit(cross(up,std::abs(up.z)<.9 ? Vec{0,0,1} : Vec{0,1,0}));
     const Vec forward=cross(up,right);
     const double reach=1.23*size;
     for (int i=0;i<8;++i) {
         const double yaw=tau*i/8;
         const Vec d=unit(ground+(right*std::cos(yaw)+forward*std::sin(yaw))*reach);
-        const double height=planet.elevation(d);
-        lowest=std::min(lowest,height-planet.snowpack(d,height).thickness);
+        const auto groundSample=planet.sampleSurface(d,0,false);
+        lowest=std::min(lowest,groundSample.elevation-groundSample.snowThickness);
     }
     return std::max(.36,elevation-lowest+.12);
 }
@@ -255,7 +254,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                 probability *= elevation.tree;
                 const double snowHeight=surface.elevation-climate.snowline;
                 if (snowHeight>35 && snowHeight<540 && climate.temperature<2 && climate.temperature>-18 &&
-                    length(dir-planet.ecologySite(Biome::Snow))*planetRadius<snowBasinRadius) {
+                    surface.snowThickness>.08) {
                     const double shelter=smooth(.40,.73,patch)*smooth(.19,.46,climate.moisture);
                     const double winterGrove=.53*shelter*(1-smooth(310,540,snowHeight));
                     if (winterGrove>probability) {
@@ -288,6 +287,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
                 kind = r < 0.12 ? PlantKind::Boulder : r < .41-.17*elevation.scree ? PlantKind::Shale : PlantKind::Pebbles;
                 size = 0.48 + 1.10 * r;
             }
+            if (family==1 || family==2 || carpet) probability*=1-smooth(.11,.48,surface.snowThickness);
             if (rand01(hash ^ 12457) > probability) continue;
             if (family==2 || carpet) {
                 const auto community=meadowCommunity(dir*planetRadius,communitySeed);
@@ -331,7 +331,8 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
             const Vec up=family==0?dir:rock?normal:unit(dir*.54+normal*.46,dir);
             const Vec ground=dir*(planetRadius+surface.elevation);
             const double angle=tau*rand01(hash^7719);
-            const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?treeBurial(planet,ground,dir,size):.085;
+            const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):
+                family==0?treeBurial(planet,ground,dir,size,surface.snowThickness):.085;
             const Vec anchor=ground-(rock?normal:dir)*sink;
             result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):shade));
             if (ids) {
@@ -378,7 +379,7 @@ static std::vector<EcologyGpuInstance> generateAlpineForest(const Planet& planet
         const double grade=dot(surface.normal,d);
         if (keep>areaScale*habitat*smooth(.62,.88,grade)) continue;
         const double size=.94+1.32*rand01(hash^919);
-        const double burial=.45+planet.snowpack(d,height).thickness;
+        const double burial=.45+surface.snowThickness;
         trees.push_back(pack(d*(planetRadius+height-burial),d,PlantKind::Pine,size,
                              tau*rand01(hash^373),-(.80+.32*rand01(hash^724))));
     }

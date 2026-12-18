@@ -11,8 +11,6 @@ namespace voxel {
 class SnowTracks {
 public:
     static constexpr double recoverySeconds = 100;
-    static constexpr double areaRadius = snowBasinRadius;
-    static constexpr double compressionRadius = 2400;
 
     struct Stamp {
         Vec position, forward;
@@ -41,8 +39,7 @@ public:
         std::uint32_t seed;
     };
 
-    void reset(Vec center = {}) {
-        center_ = center;
+    void reset() {
         time_=0;
         nextStamp_=0;
         nextLift_=0;
@@ -50,21 +47,11 @@ public:
         lifts_.clear();
     }
 
-    bool contains(Vec position) const {
-        const Vec offset=position-center_;
-        return dot(center_,center_)>0 && dot(offset,offset)<areaRadius*areaRadius;
-    }
-
-    SnowpackSample contactSnowpack(const Planet& planet, Vec position) const {
-        const Vec offset=position-center_;
-        if (dot(center_,center_)==0 || dot(offset,offset)>compressionRadius*compressionRadius) return {};
-        const auto pack=planet.snowpack(unit(position),length(position)-planetRadius);
+    static SnowpackSample contactSnowpack(const Planet& planet, Vec position) {
+        const double radius=length(position);
+        if (radius<planetRadius*.5) return {};
+        const auto pack=planet.snowpack(position/radius,radius-planetRadius);
         return pack.thickness>=.055 ? pack : SnowpackSample{};
-    }
-
-    bool overlapsCompression(Box box) const {
-        const Vec offset=box.clamp(center_)-center_;
-        return dot(center_,center_)>0 && dot(offset,offset)<=compressionRadius*compressionRadius;
     }
 
     std::uint64_t stamp(Vec position, Vec forward, double width, double length, double depth,
@@ -206,7 +193,6 @@ public:
         while (!lifts_.empty() && time_-lifts_.front().time>=.72) lifts_.pop_front();
     }
 
-    Vec center() const { return center_; }
     double time() const { return time_; }
     const std::deque<Stamp>& stamps() const { return stamps_; }
     const std::deque<Lift>& lifts() const { return lifts_; }
@@ -222,7 +208,6 @@ private:
         return &stamps_[std::size_t(id-stamps_.front().id)];
     }
 
-    Vec center_{};
     double time_{};
     std::uint64_t nextStamp_{};
     std::uint32_t nextLift_{};

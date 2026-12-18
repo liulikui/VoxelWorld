@@ -125,6 +125,7 @@ struct Options {
     bool invokerLod0Captures{};
     bool ecologyCaptures{}, meadowCaptures{}, snowCapture{}, invokerSnowCapture{}, ecologyPoseCapture{};
     bool liveSnowCapture{};
+    std::optional<Vec> snowCaptureDirection;
     bool alpineCaptures{}, alpineFlightCaptures{}, alpineCliffCapture{}, ecologyObjects{true};
     bool alpineLookoutCapture{};
     bool alpineNativeCapture{};
@@ -237,6 +238,13 @@ Options readOptions() {
         }
         if (option == L"--no-cloud-short-ray-sampling") {
             result.render.cloudShortRaySampling=false;
+            continue;
+        }
+        if (option == L"--snow-capture-location") {
+            const double latitude=flightNumber(-90,90)*pi/180;
+            const double longitude=flightNumber(-180,180)*pi/180;
+            result.snowCaptureDirection=Vec{std::cos(latitude)*std::cos(longitude),
+                                             std::cos(latitude)*std::sin(longitude),std::sin(latitude)};
             continue;
         }
         if (option == L"--warp") result.warp = true;
@@ -537,6 +545,8 @@ Options readOptions() {
         result.terrain=TerrainPreset::Ecology;
         result.render.vsyncEnabled=false;
     }
+    if (result.snowCaptureDirection && !result.liveSnowCapture && !result.snowCapture)
+        throw std::invalid_argument("--snow-capture-location requires --capture-snow or --capture-live-snow");
     if (!result.replayTrajectory.empty() && !terrainOverride) result.terrain=TerrainPreset::Ecology;
     if (result.flightExport.enabled && result.flightExport.route!=FlightRoute::Cloud) {
         if (terrainOverride && result.terrain!=TerrainPreset::Ecology)
@@ -1367,7 +1377,7 @@ private:
             snowTrail_.emplace(planet_);
             snowScenery_=snowTrailScenery(planet_,*snowTrail_);
         }
-        snowTracks_.reset(snowTrail_ ? snowTrail_->origin : Vec{});
+        snowTracks_.reset();
         invokerWakePos_.clear();
         grassInteractors_.clear();
         ecology_.reset();
@@ -1420,8 +1430,21 @@ private:
             moveEcologyView(view,ground);
         }
         if (opts_.liveSnowCapture) {
-            moveEcologyView(ecologyView(Biome::Snow),snowTrail_->origin);
-            attachSnowInvoker();
+            if (opts_.snowCaptureDirection) {
+                const Vec up=*opts_.snowCaptureDirection;
+                auto view=camera();
+                const Vec ground=planet_.surface(up);
+                const auto axes=frameAt(up);
+                view.eye=ground+up*3.3;
+                view.forward=axes[0];
+                view.right=unit(cross(view.forward,up));
+                view.up=up;
+                moveEcologyView(view,ground);
+                attachGroundInvoker(view.forward);
+            } else {
+                moveEcologyView(ecologyView(Biome::Snow),snowTrail_->origin);
+                attachGroundInvoker(snowTrail_->forward);
+            }
         }
         updateTerrain(true);
         for (int i = 0; i < opts_.invoker.count; ++i) spawn(i);
@@ -1629,7 +1652,7 @@ private:
 
     Key renderPage(Key chunk) const {
         const bool trackSnow=opts_.terrain==TerrainPreset::Ecology && snowSupportsLod(chunk) &&
-                             snowTracks_.overlapsCompression(bounds(chunk));
+                             planet_.mayHaveSnow(bounds(chunk));
         return terrainPage(chunk,trackSnow);
     }
 
@@ -1667,9 +1690,9 @@ private:
     void drawTerrain(const Camera& view, const std::vector<Vertex>& objects,
                      const std::filesystem::path& capture = {}, bool inspectPipeline = false) {
         Camera scene=view;
-        scene.snowTracks=&snowTracks_;
+        if (view.terrain==TerrainPreset::Ecology) scene.snowTracks=&snowTracks_;
         if (controlling_ && selected_<invokers_.size()) scene.snowFocus=invokers_[selected_];
-        if (controllingWolf_ && wildlife_ && snowTracks_.contains(view.eye)) {
+        if (controllingWolf_ && wildlife_) {
             if (const auto wolf=wildlife_->findWolf(selectedWolf_)) scene.snowFocus=wolf->position;
         }
         if (snowTrail_) {
@@ -2013,7 +2036,7 @@ private:
                 const double wStep = (paused_ && !controllingWolf_) ? 0.0 : wildlifeDt;
                 wildlifeStats_ = wildlife_->updateGpu(spawnSources, invokers_, wStep,
                                                       skinnedInstances_, skinnedBones_,
-                                                      snowTracks_.contains(snowFocus) ? &snowTracks_ : nullptr,snowFocus);
+                                                      &snowTracks_,snowFocus);
 #if VOXEL_PROFILING
                 PERF_STAMP(cpu[perf::Wildlife].end);
                 lastWildlifeMs_ = milliseconds(wStart);
@@ -2138,7 +2161,7 @@ private:
                 continue;
             }
             const Vec up=unit(now),ground=now-up*invokerGroundClearance;
-            const auto pack=snowTracks_.contactSnowpack(planet_,ground);
+            const auto pack=SnowTracks::contactSnowpack(planet_,ground);
             const double spacing=std::ldexp(gridSpacing(support.owner.densityShift),support.owner.level);
             const double grade=pack.thickness>0 ? dot(up,planet_.sampleSurface(up,spacing).normal) : 0;
             snowTracks_.stepInvoker(contact,ground,invokerRoutes_[i].heading(opts_.invoker),
@@ -2514,15 +2537,17 @@ private:
         renderer_->resetTemporalHistory();
     }
 
-    void attachSnowInvoker() {
-        const auto basis=frameAt(snowTrail_->up);
-        const Vec behind=snowTrail_->forward*-1;
+    void attachGroundInvoker(Vec heading) {
+        const Vec up=unit(invokers_[selected_]);
+        const auto basis=frameAt(up);
+        heading=unit(heading-up*dot(heading,up),basis[0]);
+        const Vec behind=heading*-1;
         bearing_=std::atan2(dot(behind,basis[1]),dot(behind,basis[0]));
         elevation_=.25;
         followDistance_=4.8;
         surface_=controlling_=manualControl_=true;
         freeView_=false;
-        invokerRoutes_[selected_].reset(invokers_[selected_],int(selected_),snowTrail_->forward);
+        invokerRoutes_[selected_].reset(invokers_[selected_],int(selected_),heading);
         if (selected_<invokerSnow_.size()) invokerSnow_[selected_]={};
         syncCameraTarget();
         SetFocus(viewport_);
@@ -2545,6 +2570,8 @@ private:
         shapes_.clear();
         std::ofstream report(opts_.captures/"live-snow.txt");
         report << "hardware=" << !renderer_->isWarp() << '\n';
+        const double distanceToBasin=length(invokers_[selected_]-snowTrail_->origin);
+        report << "distance_to_ctrl3_m=" << distanceToBasin << '\n';
         const auto support=invokerGround_[selected_].owner;
         const auto page=terrainPages_.find(renderPage(support));
         if (page!=terrainPages_.end()) report << "support_page_base_vertices=" << page->second.triangles*3 << '\n';
@@ -2609,13 +2636,16 @@ private:
         drawTerrain(camera(),objects_,opts_.captures/"wide.png");
         const auto wideVertices=renderer_->snowDrawVertices();
         const auto& contact=invokerSnow_.at(selected_);
-        const auto pack=snowTracks_.contactSnowpack(planet_,contact.ground);
-        const Box rock=snowScenery_->rocks.front().bounds;
-        const Vec center=rock.center(), edge=snowTrail_->right*(length(rock.hi-rock.lo)+1);
-        const double rockFraction=snowScenery_->hitFraction(center-edge,center+edge);
+        const auto pack=SnowTracks::contactSnowpack(planet_,contact.ground);
+        if (distanceToBasin<185) {
+            const Box rock=snowScenery_->rocks.front().bounds;
+            const Vec center=rock.center(), edge=snowTrail_->right*(length(rock.hi-rock.lo)+1);
+            const double rockFraction=snowScenery_->hitFraction(center-edge,center+edge);
+            report << "rock_trace_fraction=" << rockFraction << '\n';
+            if (rockFraction>=1) throw std::runtime_error("Live snow did not block a ray through an authored rock");
+        }
         report << "stamps=" << snowTracks_.stamps().size() << "\nsink_m=" << contact.sink
                << "\nsnowpack_m=" << pack.thickness << "\npowder_fraction=" << pack.powder
-               << "\nrock_trace_fraction=" << rockFraction
                << "\nsettled_vertices=" << settledVertices << "\nfollow_vertices=" << followVertices
                << "\nwide_vertices=" << wideVertices << "\npeak_powder_quads=" << peakPowder
                << "\nd3d12_debug_layer=" << reportAfter.debugLayer << "\ninvalid_gpu_values=" << reportAfter.invalidValues << std::endl;
@@ -2644,7 +2674,7 @@ private:
             else bank=std::max(bank,-difference);
         }
         report << "groove_m=" << groove << "\nraised_bank_m=" << bank << '\n';
-        if (rockFraction>=1 || !settledVertices || !followVertices || !wideVertices || groove<.72*contact.sink || groove>pack.thickness ||
+        if (!settledVertices || !followVertices || !wideVertices || groove<.72*contact.sink || groove>pack.thickness ||
             bank<.08*groove || !peakPowder || reportAfter.invalidValues)
             throw std::runtime_error("Live snow did not draw a continuous recess, bank and powder at both camera distances");
         return 0;
@@ -2986,11 +3016,11 @@ private:
     int captureSnow() {
         std::filesystem::create_directories(opts_.captures);
         renderer_->setCaptureResolution(std::min(opts_.flightExport.width,640u),std::min(opts_.flightExport.height,360u));
-        const Vec ground=planet_.surface(planet_.ecologySite(Biome::Snow));
+        const Vec ground=planet_.surface(opts_.snowCaptureDirection.value_or(planet_.ecologySite(Biome::Snow)));
         const Vec up=unit(ground);
         const auto axes=frameAt(up);
         const Vec along=axes[1];
-        // Use the actual Ctrl+3 snowpack and normals in a bounded software
+        // Use the planet's actual snowpack and normals in a bounded software
         // rendering fixture so device validation stays independent of large
         // clipmap builds and the operator's installed display driver.
         constexpr int side=40;
@@ -3017,7 +3047,7 @@ private:
         for (int i=0;i<2;++i)
             renderer_->stageTerrainPage({0,i*2,0,1,-1},bounds.expanded(splat(.3)),meshes[i],true);
         renderer_->publishTerrainPages({},false);
-        snowTracks_.reset(ground);
+        snowTracks_.reset();
         Camera close{};
         close.settings=opts_.render;
         close.settings.taaEnabled=false;
@@ -3112,7 +3142,7 @@ private:
         report << "restored_camera_depth_m=" << close.nearPlane/restored << '\n';
         if (std::abs(restored-before)>1e-5) throw std::runtime_error("Snow surface did not recover after expiration.");
 
-        snowTracks_.reset(ground);
+        snowTracks_.reset();
         std::array<SnowTracks::Invoker,2> contacts{};
         constexpr std::array grooveOffsets{0.,.37,.43,.49};
         std::array<double,grooveOffsets.size()> flatDepth{};
@@ -3136,7 +3166,7 @@ private:
                 const double lateral=i==0 ? -.85 : .85;
                 const Vec target=ground+axes[0]*lateral+along*(-1.55+frame*.041);
                 const Vec p=planet_.surface(unit(target));
-                snowTracks_.stepInvoker(contacts[i],p,along,snowTracks_.contactSnowpack(planet_,p),1.0/60);
+                snowTracks_.stepInvoker(contacts[i],p,along,SnowTracks::contactSnowpack(planet_,p),1.0/60);
             }
         }
         auto invokerView=close;
@@ -3178,7 +3208,7 @@ private:
         const SnowTrail trail(planet_);
         const auto scenery=snowTrailScenery(planet_,trail);
         renderer_->setResidentModel(SnowTrailScenery::id,scenery.bounds,scenery.vertices);
-        snowTracks_.reset(trail.origin);
+        snowTracks_.reset();
 
         // Match the live basin's height and material. Grade the sample spacing
         // away from the action to keep the WARP fixture small.
@@ -3248,7 +3278,7 @@ private:
                 const Vec p=motion(simTime);
                 snowTracks_.expire(simTime);
                 const Vec ground=trail.position(planet_,p.x,p.y);
-                snowTracks_.stepInvoker(contact,ground,trail.forward,snowTracks_.contactSnowpack(planet_,ground),1.0/simHz);
+                snowTracks_.stepInvoker(contact,ground,trail.forward,SnowTracks::contactSnowpack(planet_,ground),1.0/simHz);
             }
             const Vec p=motion(t);
             const double angle=.18+.16*std::sin(t*.58);
@@ -6099,6 +6129,15 @@ private:
     }
 
     bool key(WPARAM code, bool first) {
+        if (first && code==VK_RETURN && freeView_ && opts_.terrain==TerrainPreset::Ecology &&
+            (GetKeyState(VK_CONTROL)&0x8000)) {
+            const auto view=camera();
+            trajectory_.active=false;
+            moveEcologyView(view,planet_.surface(unit(view.eye)));
+            attachGroundInvoker(view.forward);
+            requestTerrainUpdate(camera().eye);
+            return true;
+        }
 #if VOXEL_PROFILING
         if (code=='P' && (GetKeyState(VK_CONTROL)&0x8000) && (GetKeyState(VK_SHIFT)&0x8000)) {
             if (first) togglePerf();
@@ -6118,7 +6157,7 @@ private:
                 return std::pair{ecologyView(biome),planet_.surface(planet_.ecologySite(biome))};
             }() : alpineView(int(code-'6'));
             moveEcologyView(view,ground);
-            if (code=='3' && snowTrail_) attachSnowInvoker();
+            if (code=='3' && snowTrail_) attachGroundInvoker(snowTrail_->forward);
             requestTerrainUpdate(camera().eye);
             return true;
         }
@@ -6704,6 +6743,7 @@ private:
                      << L"WASD: move | Drag: look | Wheel: zoom | Left click: select wolf | G: control wolf | Tab: next Invoker";
         else controls << L"Drag: orbit | Wheel: zoom | Tab: next Invoker | Space: pause | B: drop | C: free camera | G: control wolf";
         if (opts_.terrain == TerrainPreset::Ecology) controls << L"\r\nCtrl+1 to Ctrl+5: grassland, forest, snow, desert, Gobi"
+            << L" | Ctrl+Enter in free view: place Invoker on terrain below camera"
             << L"\r\nCtrl+6 to Ctrl+8: gorge, overlook, summits | Ctrl+0: Orbit -> Ctrl+6 (60s descent)";
         controls << L"\r\nTrajectories: Ctrl+T manager UI | Ctrl+R start/stop & save recording | Space pause | Esc stop";
         controls << L"\r\nF11: fullscreen (hide UI & taskbar) | F2: wireframe | F3: VSync | H/J/V: atmosphere/shadows/clouds | [ / ]: exposure"

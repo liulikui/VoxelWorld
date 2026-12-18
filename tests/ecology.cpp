@@ -72,8 +72,8 @@ int main() {
             for (const auto& p : points) {
                 const Vec point=position(p), up=unit(point);
                 const double depth=-double(first.sdf(point));
-                const bool buriedTree=biome==Biome::Snow && ecologyTree(PlantKind(p.kind));
-                check(ecologyTileAt(up)==tile && (buriedTree ? depth>=first.snowpack(up,first.elevation(up)).thickness : std::abs(depth)<.5),
+                const double snow=ecologyTree(PlantKind(p.kind)) ? first.sampleSurface(up,0,false).snowThickness : 0;
+                check(ecologyTileAt(up)==tile && (snow>.03 ? depth>=snow : std::abs(depth)<.5),
                       "unique tile ownership and radial ground placement");
             }
         }
@@ -106,7 +106,6 @@ int main() {
 
             const Vec ground=first.surface(up);
             SnowTracks tracks;
-            tracks.reset(ground);
             SnowTracks::Invoker thin, thick;
             constexpr SnowpackSample thinPack{.17,.30}, thickPack{1.06,.82};
             for (int tick=0;tick<=30;++tick) {
@@ -133,6 +132,53 @@ int main() {
             check(rooted>0,"the snow scene has buried trees to verify");
             std::cout << "Winter basin snow depth " << thinnest << " to " << deepest << " m, snow scene origin "
                       << here.thickness << " m.\n";
+        }
+        {
+            const Vec basin=first.ecologySite(Biome::Snow);
+            const auto site=[&](double hemisphere) {
+                constexpr double radians=.017453292519943295;
+                for (int latitude=66;latitude<=84;latitude+=2) for (int longitude=-174;longitude<180;longitude+=6) {
+                    const double phi=hemisphere*latitude*radians, lambda=longitude*radians;
+                    const Vec direction{std::cos(phi)*std::cos(lambda),std::cos(phi)*std::sin(lambda),std::sin(phi)};
+                    if (length(direction-basin)*planetRadius<50000) continue;
+                    const auto surface=first.sampleSurface(direction,1);
+                    if (surface.snowThickness<.52 || dot(direction,surface.normal)<.98) continue;
+                    const Vec east=unit(cross(Vec{0,0,1},direction));
+                    const Vec westProbe=unit(direction-east*(8/planetRadius));
+                    const auto nearby=first.sampleSurface(westProbe,1);
+                    if (nearby.snowThickness<.38 || dot(westProbe,nearby.normal)<.94) continue;
+                    std::cout << "Remote snow test location " << hemisphere*latitude << ' ' << longitude << '\n';
+                    return direction;
+                }
+                throw std::runtime_error("No traversable remote snow site found in the hemisphere");
+            };
+            SnowTracks tracks;
+            std::array<SnowTracks::Invoker,2> invokers;
+            std::array<Vec,2> ground;
+            const std::array directions{site(1),site(-1)};
+            for (std::size_t i=0;i<directions.size();++i) {
+                const Vec up=directions[i];
+                const auto surface=first.sampleSurface(up,1);
+                ground[i]=up*(planetRadius+surface.elevation);
+                const auto pack=SnowTracks::contactSnowpack(first,ground[i]);
+                check(pack.thickness>.50 && std::abs(pack.thickness-surface.snowThickness)<.005 &&
+                      std::abs(first.sdf(ground[i]))<.005 && first.sdf(ground[i]-up*(.5*pack.thickness))<-.2,
+                      "remote snow has geometric thickness and a matching contact depth");
+                const auto neighbor=keyAt(ground[i]);
+                check(first.mayHaveSnow(bounds(neighbor)),"remote snow chunks are eligible for deformation");
+                const Vec heading=unit(cross(Vec{0,0,1},up));
+                tracks.stepInvoker(invokers[i],ground[i],heading,pack,1.0/60);
+            }
+            tracks.expire(.45);
+            for (std::size_t i=0;i<ground.size();++i) {
+                const Vec up=unit(ground[i]), heading=unit(cross(Vec{0,0,1},up));
+                tracks.stepInvoker(invokers[i],ground[i],heading,SnowTracks::contactSnowpack(first,ground[i]),1.0/60);
+                check(invokers[i].sink>.20 && length(tracks.stamps()[i].position-ground[i])<.001,
+                      "both hemispheres retain independent world-space snow contacts");
+            }
+            const Vec meadow=first.surface(first.ecologySite(Biome::Grassland));
+            check(!SnowTracks::contactSnowpack(first,meadow).thickness && !first.mayHaveSnow(bounds(keyAt(meadow))),
+                  "warm grassland does not acquire snow contacts or deformation pages");
         }
         const auto verifyAlpine=[](const Planet& planet) {
             const auto& region=planet.alpineRegion();

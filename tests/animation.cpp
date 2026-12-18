@@ -891,7 +891,7 @@ int main(int argc, char** argv) {
                 const Vec snowSite=ecologyPlanet.surface(snowDir);
                 WildlifeManager winterWolves(ecologyPlanet,42,4);
                 SnowTracks winterTracks;
-                winterTracks.reset(snowSite);
+                winterTracks.reset();
                 winterWolves.updateGpu({snowSite},{snowSite},1.0/60,gpuInst,gpuBones);
                 const auto snowWolf=winterWolves.nearestWolf(snowSite);
                 check(snowWolf.has_value(),"wolves spawn in the Ctrl+3 snow basin");
@@ -913,7 +913,7 @@ int main(int argc, char** argv) {
                 SnowTracks::Paw standingPaw;
                 const auto snowForward=frameAt(snowDir)[0];
                 constexpr SnowpackSample shallowSnow{.39,.50};
-                winterTracks.reset(snowSite);
+                winterTracks.reset();
                 winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,shallowSnow,1.0/60);
                 winterTracks.expire(SnowTracks::recoverySeconds-.5);
                 winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,shallowSnow,1.0/60);
@@ -923,7 +923,7 @@ int main(int argc, char** argv) {
                 winterTracks.stepPaw(standingPaw,snowSite+snowForward*3,snowDir,snowForward,.2,1,shallowSnow,1.0/60);
                 check(winterTracks.lifts().empty(),"a teleported paw does not kick up powder");
                 std::array<SnowTracks::Invoker,2> invokersInSnow{};
-                winterTracks.reset(snowSite);
+                winterTracks.reset();
                 for (int frame=0; frame<=40; ++frame) {
                     winterTracks.expire(double(frame)/60);
                     for (std::size_t i=0; i<invokersInSnow.size(); ++i) {

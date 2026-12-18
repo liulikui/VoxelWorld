@@ -8,6 +8,8 @@
         std::array<int,2> origin{};
         std::array<bool,blocks*blocks> occupied{};
         std::vector<float> height;
+        std::array<std::array<double,4>,edge> bankX{},bankY{};
+        std::optional<std::array<int,2>> bankOrigin;
         Vec minimum{},maximum{};
         int tick{-1};
         bool active{};
@@ -19,11 +21,33 @@
                     dot(offset,axes[2])};
         }
 
-        bool update(const SnowTracks& tracks,Vec eye,double time) {
-            const bool newCenter=length(center-tracks.center())>1e-5;
-            center=tracks.center();
-            axes=frameAt(unit(center));
-            const Vec offset=eye-center;
+        void prepareBankNoise() {
+            if (bankOrigin==origin) return;
+            bankOrigin=origin;
+            constexpr Vec fineWave{1.31,-1.16,.49}, coarseWave{.23,.75,.29};
+            const double finePhase=dot(center,fineWave)/cell, coarsePhase=dot(center,coarseWave)/cell;
+            const double fineX=dot(axes[0],fineWave), fineY=dot(axes[1],fineWave);
+            const double coarseX=dot(axes[0],coarseWave), coarseY=dot(axes[1],coarseWave);
+            for (int i=0;i<edge;++i) {
+                const double x=origin[0]+i+.5,y=origin[1]+i+.5;
+                const double a=coarsePhase+x*coarseX,b=finePhase+x*fineX,c=y*coarseY,d=y*fineY;
+                bankX[i]={std::sin(a),std::cos(a),std::sin(b),std::cos(b)};
+                bankY[i]={std::sin(c),std::cos(c),std::sin(d),std::cos(d)};
+            }
+        }
+
+        bool update(const SnowTracks& tracks,Vec focus,double time) {
+            // The field covers the current view; stamps keep their planet-space
+            // positions when the camera follows a different Invoker or teleports.
+            const Vec radial=unit(focus);
+            const Vec reference=radial*planetRadius;
+            const bool newCenter=length(center-reference)>512;
+            if (newCenter) {
+                center=reference;
+                axes=frameAt(radial);
+                bankOrigin.reset();
+            }
+            const Vec offset=focus-center;
             const std::array nextOrigin{
                 blockSize*int(std::floor(dot(offset,axes[0])/(cell*blockSize)))-edge/2,
                 blockSize*int(std::floor(dot(offset,axes[1])/(cell*blockSize)))-edge/2};
@@ -33,11 +57,11 @@
             origin=nextOrigin;
             tick=nextTick;
             active=false;
-            height.assign(edge*edge,0);
-            occupied.fill(false);
             minimum={edge,edge,1e20};
             maximum={0,0,-1e20};
             for (const auto& stamp:tracks.stamps()) {
+                const Vec delta=stamp.position-focus;
+                if (dot(delta,delta)>20*20) continue;
                 const Vec p=toField(stamp.position);
                 const double radius=(stamp.swept ? 1.96 : 1.72)*std::max(stamp.halfWidth,stamp.halfLength)/cell;
                 const int x0=std::max(1,int(std::floor(p.x-radius)));
@@ -53,9 +77,14 @@
                 const double fx=dot(forward,axes[0]), fy=dot(forward,axes[1]);
                 minimum=min(minimum,{double(x0-1),double(y0-1),p.z-.7});
                 maximum=max(maximum,{double(x1+1),double(y1+1),p.z+.7});
-                active=true;
+                if (!active) {
+                    height.assign(edge*edge,0);
+                    occupied.fill(false);
+                    active=true;
+                }
                 for (int by=(y0-1)/blockSize; by<=(y1+1)/blockSize; ++by)
                     for (int bx=(x0-1)/blockSize; bx<=(x1+1)/blockSize; ++bx) occupied[by*blocks+bx]=true;
+                if (stamp.swept) prepareBankNoise();
                 for (int y=y0; y<=y1; ++y) for (int x=x0; x<=x1; ++x) {
                     const double dx=(x-p.x)*cell, dy=(y-p.y)*cell;
                     const double lateral=(dx*fy-dy*fx)/stamp.halfWidth;
@@ -65,8 +94,10 @@
                     if (stamp.swept) {
                         // Form a broad slot with a continuous floor. World-fixed
                         // variation in each bank avoids a repeat at stamp spacing.
-                        const double u=origin[0]+x,v=origin[1]+y;
-                        const double variation=.63*std::sin(v*.81+u*.19)+.37*std::sin(u*1.67-v*1.27);
+                        // Reuse the two world-space sine sums across overlapping stamps.
+                        const auto& a=bankX[x];
+                        const auto& b=bankY[y];
+                        const double variation=.63*(a[0]*b[1]+a[1]*b[0])+.37*(a[2]*b[3]+a[3]*b[2]);
                         const double across=std::abs(lateral);
                         const double run=smooth((1.31-std::abs(along))/.63);
                         const double base=smooth((.97-across)/.70);
@@ -135,12 +166,12 @@
     bool prepareSnowField(const Camera& camera) {
         const auto* tracks=camera.snowTracks;
         const Vec eye=camera.eye-camera.planetCenter;
-        if (!tracks || tracks->stamps().empty() || !tracks->contains(eye)) {
+        if (!tracks || tracks->stamps().empty()) {
             snowField.tick=-1;
             return false;
         }
         Vec focus=eye;
-        if (camera.snowFocus && tracks->contains(*camera.snowFocus)) {
+        if (camera.snowFocus) {
             const Vec up=unit(*camera.snowFocus);
             const Vec offset=eye-*camera.snowFocus;
             const Vec tangent=offset-up*dot(offset,up);
@@ -153,7 +184,8 @@
     void uploadSnowPowder(const Camera& camera) {
         snowPowderMesh.count=0;
         const auto* snow=camera.snowTracks;
-        if (!snow || snow->lifts().empty() || !snow->contains(camera.eye)) return;
+        if (!snow || snow->lifts().empty()) return;
+        const Vec eye=camera.eye-camera.planetCenter;
         struct Puff {
             Vec position;
             double depth, width, height, angle, shape;
@@ -163,7 +195,7 @@
         std::vector<Puff> puffs;
         puffs.reserve(maxPuffs);
         for (auto lift=snow->lifts().rbegin(); lift!=snow->lifts().rend() && puffs.size()<maxPuffs; ++lift) {
-            if (length(lift->position-camera.eye)>27) continue;
+            if (length(lift->position-eye)>27) continue;
             const double age=snow->time()-lift->time;
             if (age<=0) continue;
             const Vec forward=unit(lift->forward-lift->up*dot(lift->forward,lift->up));
@@ -198,7 +230,7 @@
                                     (thrown ? lift->side*(.025+flight*(.50+.82*phase+.064*lift->momentum)) : 0);
                 const Vec pos=lift->position+side*(spread*scale)-
                               forward*((.012+flight*(.14+.43*phase+.045*lift->momentum))*scale)+lift->up*(plumeHeight*scale);
-                const double viewDepth=dot(pos-camera.eye,camera.forward);
+                const double viewDepth=dot(pos-eye,camera.forward);
                 if (viewDepth<=camera.nearPlane+.03) continue;
                 const double halfWidth=(dust ? .064+(.19+.13*phase)*progress : .009+.025*phase)*scale;
                 const double halfHeight=halfWidth*(dust ? .78+.3*phase : .48+.34*phase);
@@ -208,7 +240,7 @@
                 const auto channel=[](double value) { return std::uint32_t(std::lround(255*std::clamp(value,0.0,1.0))); };
                 const std::uint32_t tint=channel(day*.91) | (channel(day*.96)<<8) |
                                          (channel(day)<<16) | (channel(opacity)<<24);
-                puffs.push_back({pos,viewDepth,halfWidth,halfHeight,(phase-.5)*1.5+age*lateral,dust ? .5+phase : -phase-.01,tint});
+                puffs.push_back({pos+camera.planetCenter,viewDepth,halfWidth,halfHeight,(phase-.5)*1.5+age*lateral,dust ? .5+phase : -phase-.01,tint});
             }
         }
         if (puffs.empty()) return;

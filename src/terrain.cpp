@@ -266,13 +266,13 @@ double Planet::elevation(Vec direction) const {
 
 PlanetSurfaceSample Planet::sampleSurface(Vec direction, double spacing, bool sampleNormal) const {
     Vec gradient;
-    double craterMaterial = 0;
+    double craterMaterial = 0, snowThickness = 0;
     double height;
     if (preset_ == TerrainPreset::Classic) height = sampleElevation<true>(direction, gradient);
-    else if (sampleNormal) height = sampleGeology<true>(direction, gradient, &craterMaterial, spacing);
-    else height = sampleGeology<false>(direction, gradient, &craterMaterial, spacing);
+    else if (sampleNormal) height = sampleGeology<true>(direction, gradient, &craterMaterial, spacing, 0, &snowThickness);
+    else height = sampleGeology<false>(direction, gradient, &craterMaterial, spacing, 0, &snowThickness);
     const Vec tangent = gradient - direction * dot(gradient, direction);
-    return {height, unit(direction - tangent / (planetRadius + height), direction), craterMaterial};
+    return {height, unit(direction - tangent / (planetRadius + height), direction), craterMaterial, snowThickness};
 }
 
 static double alpineSampleScale(double spacing) {

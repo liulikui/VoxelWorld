@@ -49,11 +49,11 @@ GPU 测试包含 166 组数据，覆盖 df64 运算、毫米高度、地平线�
 
 **离线性能分析**　Release 下按 Ctrl+Shift+P 录制或停止，拷贝生成的 `.vperf` 和 `VoxelPerfViewer.exe` 即可异机分析。采集机安装 Nsight Graphics 后，在 `VoxelPerfViewer.exe` 按 Ctrl+N 即可采集 Ecology 的 NVIDIA 硬件吞吐率。发行时用 `-Configuration Publish` 在编译期移除分析钩子。详见[性能采集、队列依赖和硬件指标说明](docs/performance.md)。
 
-**Ecology 雪地**　按 Ctrl+3 进入雪谷并接管当前菱形 Invoker，WASD 移动，Shift 加速。停留时 Invoker 会压入雪面。起步、转向和移动会挤高雪槽边沿并向侧面抛起短促的雪粉。地表的凹陷与隆起通过近处局部细分生成，雪槽会逐渐回填。可用 `--capture-snow <输出目录>` 验证几何压痕和两个 Invoker 的交互，也可用 `--capture-invoker-snow <输出目录> --flight-fps 15` 通过 WARP 导出一段包含起步、转弯和停车的 BMP 序列与逐帧 CSV。
+**Ecology 雪地**　各地根据海拔、纬度、温度、湿度和风积生成有厚度的积雪。Ctrl+3 可进入预设雪谷并接管当前菱形 Invoker。也可按 C 进入自由视角，飞到任意雪地上方后按 Ctrl+Enter，把当前 Invoker 放到镜头正下方的地面。WASD 移动，Shift 加速。停留时 Invoker 会压入雪面，起步和转向会挤高雪槽边沿并扬起雪粉。凹陷与隆起通过近处局部细分生成，离开后雪槽会逐渐回填。可用 `--capture-snow <输出目录>` 验证几何压痕和两个 Invoker 的交互，也可用 `--capture-invoker-snow <输出目录> --flight-fps 15` 通过 WARP 导出包含起步、转弯和停车的 BMP 序列与逐帧 CSV。
 
 雪谷的静止积雪写入地形 SDF。雪线、海拔、湿度、低温与风吹形成的雪堆共同决定积雪厚度和松软程度。Invoker 从同一份积雪数据取得下沉量，深雪里移动会变慢。雪槽的压实表面略偏冷色，槽边保留松雪，雪粉和甩出的雪粒会随速度和松软程度变化。
 
-`--capture-live-snow <输出目录> --invokers 1 --flight-resolution 768x432` 走 Ctrl+3 使用的真实体素地形和跟随相机路径，记录停留、移动和拉远相机时的细分顶点、雪槽深度、隆起高度和雪粉。[厚雪改动前后的真机对比](docs/benchmarks/snowpack/README.md)
+`--capture-live-snow <输出目录> --invokers 1 --flight-resolution 768x432` 在真实体素地形上记录停留、移动和拉远相机时的细分顶点、雪槽深度、隆起高度和雪粉。可加 `--snow-capture-location <纬度> <经度>` 指定其他有积雪的测试地点，单位为度。默认种子 42 可用 `66 18` 和 `-66 162` 复测南北两处雪地。[厚雪改动前后的真机对比](docs/benchmarks/snowpack/README.md)
 
 ### 延迟着色、HDR 与 CSM
 
