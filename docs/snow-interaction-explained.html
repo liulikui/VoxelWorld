@@ -106,7 +106,7 @@
     脚掌与 Invoker 怎么把雪压出坑和雪埂、压痕怎么变成真正被细分的三角面、雪粉怎么抛起来、
     雪面又怎么在延迟着色里被认出“这是雪”。中间有一节专门讲<b>雪地交互上线后紧接着的那次修复</b>——
     同一份交互计算原来在顶点着色器里被算了 N 遍，最后被搬到了 Compute 队列。
-    所有数字均取自 <code>a70905c</code> 的代码，未做估算（其后三个提交的改动见正文开头的版本说明）。
+    所有公式与系数都逐条对应到源码函数，未做估算；基线是雪地代码的最新一次提交 <code>2446063</code>（其后若再有改动，见文末“两次提交”表与仓库历史）。
   </p>
 </header>
 
@@ -128,16 +128,21 @@
 
   <div class="callout">
     <p>
-      <b>版本说明（维护前必读）</b>：本文档描述的是提交 <code>a70905c</code> 时的实现，覆盖
-      <code>0add183</code>（雪地交互 + 雪粉）与 <code>5446cd8</code>（把草/树交互姿态搬到 Compute 队列，即第 7 节那次修复）。
-      其后的 <code>0bb06c8</code> / <code>38ac128</code> / <code>2446063</code> 三个提交又迭代了这块，主要差异：
-      雪层厚度从“基厚 0.385 m + 风积 ±0.095 m”换成了
-      <code>thickness = base(0.40 + .19·moisture + .30·elevation + .14·cold) × shape(.44 + .94·deposit + .095·ripple) × coverage × edge × retention</code>，
-      并新增了一条 <code>powder</code>（松软度）通道；压痕深度也改成由 <code>pack.thickness</code> 和 <code>pack.powder</code> 共同决定
-      （脚掌 <code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code>），
-      <code>loadedFraction</code> 的加载时长从固定 115 ms 变成 <code>0.065 + 0.37·depth</code> 秒。
-      第 1～6 节讲的是结构与数据流，这些结论没有变；具体系数以文末“常量表”和仓库最新代码为准。
+      <b>版本说明（维护前必读）</b>：本文档描述的代码基线是雪地最后三次迭代之后的实现——
+      <code>0bb06c8</code>（恢复 Invoker 的实时体素变形）、<code>38ac128</code>（更厚的雪层模型 + 细化接触）、
+      <code>2446063</code>（修地形边界处的变形、把树根埋进雪里）；更早的
+      <code>0add183</code>（雪地交互 + 雪粉）与 <code>5446cd8</code>（把草/树交互姿态搬到 Compute 队列，即第 7 节那次修复）仍是本文两条主线。
+      相比 <code>0add183</code> 的初版，雪地这一块有四处口径已经变了，读旧代码或旧截图时最容易对不上：
     </p>
+    <ul>
+      <li><b>厚度</b>：从“基厚 0.385 m + 风积 ±0.095 m”换成五项相乘
+        <code>thickness = base × shape × coverage × edge × retention</code>，并多出一条 <code>powder</code>（松软度）通道（第 1.3 节）。</li>
+      <li><b>压痕深度</b>：不再是一个常数上限，而是由雪层厚度与松软度共同封顶
+        <code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code>（第 2.2 节）。</li>
+      <li><b>加载时长</b>：从固定 115 ms 变成 <code>0.065 + 0.37·depth</code> 秒——深坑压得慢，浅印压得快（第 2.2 节）。</li>
+      <li><b>顶点色 alpha</b>：从一个“覆盖度”通道变成<b>两个</b>：32…104 表示松散堆雪，111…208 表示被压实的雪；着色端因此多解出一个 <code>snowCompression</code>（第 4.2、6.1 节）。</li>
+    </ul>
+    <p>第 1～6 节的结构与数据流没有变，变化的只是这几处系数与通道划分；具体数值以第 10.1 节常量表和仓库代码为准。</p>
   </div>
 
 <section id="s0">
@@ -166,8 +171,8 @@
 
         <rect x="248" y="22" width="200" height="66" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="262" y="46" fill="#8fc4e8">withSnowpack</text>
-        <text x="262" y="66" font-size="11.5" fill="#9fb2c2">雪层 0.385 m ± 0.095（drift）</text>
-        <text x="262" y="82" font-size="11.5" fill="#9fb2c2">叠加到高度场并解析求导</text>
+        <text x="262" y="66" font-size="11.5" fill="#9fb2c2">厚度 = base×shape×edge×留存</text>
+        <text x="262" y="82" font-size="11.5" fill="#9fb2c2">另出 powder（松软度）通道</text>
 
         <rect x="484" y="22" width="196" height="66" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="498" y="46" fill="#8fc4e8">SnowTracks（CPU）</text>
@@ -187,13 +192,13 @@
         <!-- row 2 -->
         <rect x="16" y="132" width="196" height="64" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="30" y="156" fill="#8fc4e8">顶点色 Alpha = 覆盖度</text>
-        <text x="30" y="176" font-size="11.5" fill="#9fb2c2">32…224 重新定义为积雪比例</text>
-        <text x="30" y="192" font-size="11.5" fill="#9fb2c2">deform 时按位移量抬高</text>
+        <text x="30" y="176" font-size="11.5" fill="#9fb2c2">32…104 松散堆雪 / 111…208 压实</text>
+        <text x="30" y="192" font-size="11.5" fill="#9fb2c2">deform 时按位移与挤压量分别抬高</text>
 
         <rect x="248" y="132" width="200" height="64" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="262" y="156" fill="#8fc4e8">deferred.hlsl</text>
-        <text x="262" y="176" font-size="11.5" fill="#9fb2c2">packedSnow=(code-32)/192</text>
-        <text x="262" y="192" font-size="11.5" fill="#9fb2c2">修正坡度、雪权重、粗糙度</text>
+        <text x="262" y="176" font-size="11.5" fill="#9fb2c2">packedSnow = smoothstep(32,104)</text>
+        <text x="262" y="192" font-size="11.5" fill="#9fb2c2">snowCompression = smoothstep(111,208)</text>
 
         <rect x="484" y="132" width="196" height="64" rx="9" fill="#121c25" stroke="#2b3f4f"/>
         <text x="498" y="156" fill="#8fc4e8">snowFill（sky_lighting）</text>
@@ -225,7 +230,7 @@
         <g stroke="#4f6a80" stroke-width="1.5" fill="none" stroke-dasharray="4 5">
           <path d="M828 88 V110 H210 V128" marker-end="url(#ar)"/>
         </g>
-        <text x="470" y="238" font-size="11.5" fill="#7d90a0">虚线：细分网格的顶点色 alpha 就是覆盖度，着色阶段靠它识别“压实雪”</text>
+        <text x="470" y="238" font-size="11.5" fill="#7d90a0">虚线：细分网格的顶点色 alpha 带出两个量——松散堆雪量与压实量，着色阶段靠它们识别“这是雪”</text>
         <text x="16" y="266" font-size="12.5" fill="#9fb2c2">关键取舍：<tspan fill="#e8eef4">地形本体不动</tspan>，因此碰撞、体素 LOD、服务端地形都不用改；</text>
         <text x="16" y="288" font-size="12.5" fill="#9fb2c2">代价是要在客户端维护一份“临时皮肤”，并且必须让它和阴影、TAA、页切换保持一致。</text>
         <text x="16" y="312" font-size="11.5" fill="#7d90a0">对应代码：src/snow_tracks.hpp · src/renderer_snow.inl · src/snow_trail.inl · src/planet_geology.cpp · src/shaders/{deferred.hlsl,ecology_surface.hlsli,sky_lighting.hlsli,snow_powder.hlsl}</text>
@@ -309,34 +314,87 @@
     elevation &gt; 雪谷海拔 − 75  &amp;&amp;  elevation &gt; snowline − 70  &amp;&amp;  温度 &lt; 4 °C
 }</code></pre>
 
-  <h3>1.3 雪层厚度：把 0.385 m 叠进地形高度场</h3>
+  <h3>1.3 雪层厚度：五项相乘，外加一条“松软度”</h3>
 
   <p>
-    雪谷一旦定下来，<code>sampleGeology</code> 会在雪盆范围内把一层雪“加”到高度上（<code>withSnowpack</code>）。
-    关键点是<b>它不只是在返回值上加厚度，还同时改写 gradient</b>——否则法线、碰撞、细分网格方向会和高度不一致，
-    雪面看上去会像贴上去的一层皮。
+    雪谷一旦定下来，<code>sampleSnowpack</code> 就要回答两个问题：<b>这里积了多厚的雪</b>，以及<b>这些雪有多松</b>。
+    答案不是一个常数加噪声，而是五项系数相乘——气候、高度、风的沉积、盆地边缘、坡面留存各占一项，
+    任何一项为 0，雪就没有。（<code>withSnowpack</code> 把 <code>thickness</code> 加到地形高度上，同时把它的解析梯度加进 <code>gradient</code>；
+    若不改梯度，法线、碰撞与细分网格的朝向会和高度不一致，雪面看上去像贴上去的一层皮。）
   </p>
 
-  <pre><code>outer    = 1 - smoothstep(1900, 4500, distance)        // 半径 4.5 km 的圆盘，外缘 1.9 km 起淡出
-altitude = smoothstep(elev − 220, elev − 75, height)   // 只有雪线以上的高度才长雪
-thickness = 0.385 + 0.095 * drift(d)                   // 风积噪声，特征尺度约 19 m
-if (distance &lt; 150)                                    // 谷心 150 m 内加一层雪埂
-    thickness += 0.21 * (ripple(d) + 0.63)             // 特征尺度约 7.5 m
-return height + thickness * outer * altitude</code></pre>
+  <pre><code>// 1) 气候与位置的系数（都在雪谷的局部切平面上算）
+coverage  = ramp(-52, 150, height - snowline)      // 雪线以下 52 m 起长，以上 150 m 满
+if (coverage &lt;= 0) return {}                       // 雪线以下直接返回空，后续采样全省
+elevation = ramp( 20, 690, height - snowline)      // 越高越干、越容易被风搬走
+cold      = ramp(  1,  13, -temperature)           // temperature = 谷地温度 − .0064·(高度 − 谷地海拔)
+edge      = 1 - ramp(1950, 4500, distance)         // 4.5 km 盆地，2 km 外开始收薄
+moisture  = smooth(.15, .66, climate.moisture)
+
+// 2) 沿风向拉伸的两层噪声：同一份沉积被吹成条状
+streak  = d - wind·(.66·(d·wind))                  // 沿风向压扁 0.66
+drift   = geologyNoise(streak·(R/51) + (41,19,37), 9 octaves)
+ripple  = geologyNoise(streak·(R/9.5) + (12,53,16), 4 octaves)
+deposit = ramp(-.48, .58, .78·drift + .22·ripple)
+
+// 3) 坡面留存：两张预烘焙网格，远处粗、近处细
+retention = sample(snowBasinSlopes)                        // 48 m 一格，±95 格 ≈ ±4.5 km
+if (distance &lt; 118)
+    retention = mix(粗网格, sample(snowTrailSlopes),        // 2 m 一格，±64 格 ≈ ±128 m
+                    1 - ramp(88, 118, distance))
+
+// 4) 合成
+base      = .40 + .19·moisture + .30·elevation + .14·cold
+shape     = .44 + .94·deposit + .095·ripple
+thickness = base · shape · coverage · edge · retention
+powder    = clamp(.42 + .36·cold + .24·deposit − .19·moisture − .25·(1 − retention), .18, .93)
+return { thickness, powder }</code></pre>
+
+  <p>
+    <b>五项相乘的含义是“短板效应”，而不是叠加。</b>雪线以下 <code>coverage = 0</code>，函数在最前面就返回，连噪声都不采；
+    盆地之外 <code>edge = 0</code>；陡到 63° 以上的坡面 <code>retention</code> 掉到 0.10。所以厚度不是一个“越靠谷心越厚”的鼓包，
+    而是一张被风、坡度和边缘共同剪裁出来的地毯。按公式的取值范围，<code>base ∈ [0.40, 1.03]</code>、<code>shape ∈ [0.44, 1.48]</code>，
+    谷心厚度在 0.3–1.5 m 之间（多数地方落在 0.6–0.9 m），到 4.5 km 边界处平滑归零。
+  </p>
+
+  <p>
+    <b>retention 不是实时算的。</b><code>buildGeology</code> 在选定雪盆后，用 <code>tbb::parallel_for</code> 烘焙两张留存网格：
+    对每个格点取裸地法线与径向的点积 <code>grade = dot(dir, surface(dir, step·0.45).normal)</code>，写成
+    <code>.10 + .90·smooth(.70, .96, grade)</code>——约 46° 以下算满留存，63° 以上只剩 0.10。
+    粗网格 48 m 一格覆盖整个盆地，细网格 2 m 一格只覆盖角色活动区，两者在 88–118 m 之间线性混合。
+    这也是 <code>2446063</code> 之后“雪径两旁的岩石与新雪能贴在一起”的数据基础：近处的小尺度坡面由细网格说话，
+    远处的山体靠粗网格，查询时只需两次双线性插值。
+  </p>
+
+  <p>
+    <b>两层噪声的特征长度是 51 m 与 9.5 m</b>（<code>planetRadius/51</code>、<code>planetRadius/9.5</code>，即参数每走 51 m / 9.5 m 变化一周），
+    并且先沿风向把坐标压扁到 0.66，所以雪脊是“顺风的条”，不是同心圆丘。这也解释了为什么站在雪谷里看到的雪面起伏是斜着走向的。
+  </p>
+
+  <p>
+    <b><code>powder</code>（松软度）是这一版新增的通道，不参与厚度</b>，只决定后续三件事：压痕能压多深、雪埂能堆多高、抬脚时能扬起多少雪粉。
+    它的式子读起来很符合直觉：越冷（<code>cold</code>）越粉、风积（<code>deposit</code>）越多越粉，湿（<code>moisture</code>）了会压实，
+    坡面留存差（<code>1 − retention</code>）说明这里被风吹薄、露出硬壳，也更不粉。取值被钳在 0.18…0.93，避免出现“零深度的粉雪”这种退化情形。
+  </p>
 
   <p class="sub">
-    两处噪声的采样点都用 <code>d * (planetRadius / 19)</code> 和 <code>d * (planetRadius / 7.5)</code>，
-    也就是“参数每走 19 m / 7.5 m 变化 1”，所以是米级的雪面起伏，而不是山体尺度。
+    还有一处容易忽略的细节：<code>Planet::snowpack()</code> 会算两遍。第一遍用<b>表面高度</b>估一个厚度，
+    第二遍用 <code>surfaceElevation − thickness</code>（即真实地面）重算——因为厚度是按地面定义的，而第一次拿到的高度已经含雪。
+    两次迭代把误差收到毫米级，与 SDF 构建雪层时的约定保持一致，否则碰撞高度与视觉雪面会差一层。
   </p>
 
   <div class="stage">
     <canvas class="cv" id="d2" data-w="1040" data-h="300" width="1040" height="300"></canvas>
     <div class="ctrl">
       <label>地形相位 <input type="range" id="d2p" min="0" max="6.28" step="0.05" value="1.1"><output id="d2po">1.10</output></label>
+      <label>坡面留存 retention <input type="range" id="d2r" min="0.1" max="1" step="0.01" value="0.9"><output id="d2ro">0.90</output></label>
       <label>观察点距离 <input type="range" id="d2d" min="0" max="4500" step="10" value="900"><output id="d2do">900 m</output></label>
     </div>
-    <p class="cap">雪层总厚度（cm）沿半径的变化：外缘 1.9 km 开始收薄、4.5 km 归零；谷心 150 m 内有额外的雪埂起伏。
-      竖直虚线是当前观察点，右上角显示该处厚度。</p>
+    <p class="cap">左：雪层总厚度（cm）沿半径的变化——实线是中心线，浅色带是同一点上 9.5 m ripple 造成的实际起伏范围，
+      紫色虚线是“理想平地（retention = 1）”的对照，两条线的整体落差就是坡面留存这一项的贡献。
+      包络的起伏来自 51 m 的 drift，整体衰减来自 1.95 km 起的 edge 淡出。
+      右：观察点处的五项系数与它们的乘积，可以直接看出是哪一项把厚度压下去的。
+      本图固定“雪线以上 260 m、−8 °C、湿度 0.55”，因此 coverage = 1。</p>
   </div>
 </section>
 
@@ -353,7 +411,8 @@ return height + thickness * outer * altitude</code></pre>
     <thead><tr><th>字段</th><th>含义</th><th>为什么需要</th></tr></thead>
     <tbody>
       <tr><td class="num">position / forward</td><td>落点与朝向（切平面上的方向）</td><td>脚印是有方向的椭圆，雪槽要沿运动方向拉长</td></tr>
-      <tr><td class="num">halfWidth / halfLength</td><td>椭圆半轴（米）</td><td>脚掌 0.115 / 0.155 × scale；Invoker 0.38 / 0.28</td></tr>
+      <tr><td class="num">halfWidth / halfLength</td><td>椭圆半轴（米）</td><td>脚掌 0.115 / 0.155 × scale；Invoker 随深度变宽：<code>0.365 + 0.15·depth</code> / <code>0.27 + 0.13·depth</code></td></tr>
+      <tr><td class="num">powder</td><td>这次接触所在雪层的松软度</td><td>足迹深度、雪埂高度、雪粉数量都由它缩放</td></tr>
       <tr><td class="num">depth</td><td>压入深度（米）</td><td>决定坑有多深，脚掌还随下落速度变化</td></tr>
       <tr><td class="num">time / loadedUntil</td><td>建立时间 / 最后一次被压住的时间</td><td>加载曲线用前者，回填倒计时用后者</td></tr>
       <tr><td class="num">swept / bank</td><td>是否是拖出来的雪槽 / 转向侧倾</td><td>两种完全不同的截面：脚印 vs 车辙</td></tr>
@@ -373,43 +432,57 @@ return height + thickness * outer * altitude</code></pre>
   <p>一帧里按顺序做四件事，全部是阈值判断，没有积分器：</p>
 
   <div class="step"><div class="n">1</div><div><b>防瞬移</b>：如果脚的地面位置比上一帧跳了超过 <code>1.15 × scale</code>，整个 Paw 状态清空——传送不该留下一条雪沟。</div></div>
-  <div class="step"><div class="n">2</div><div><b>离地释放</b>：离地间隙 &gt; <code>0.105 × scale</code> 或水平位移 &gt; <code>0.26 × scale</code> 时松开。松开的瞬间如果<b>上升速度 &gt; 0.27 m/s</b>、且踩下超过 35 ms、且脚没走远（&lt; 0.44 × scale），就抛一次雪粉，强度 <code>clamp(0.45 + rise × 0.23, 0.5, 1.0)</code>。</div></div>
-  <div class="step"><div class="n">3</div><div><b>落地</b>：间隙 ≤ <code>0.063 × scale</code>（且 &gt; −0.23 × scale，排除已经陷进地里的异常值）时判定“踩实”。深度 <code>min(0.235, scale × (0.147 + 0.036 × clamp(−rise/0.8,0,1)))</code>——<b>下落越快，坑越深</b>，最快到 0.183 × scale。</div></div>
-  <div class="step"><div class="n">4</div><div><b>加载</b>：踩住期间 <code>sink = max(0, clearance + depth × loadedFraction(t − plantedAt))</code>，抬脚后按 <code>exp(−23·dt)</code> 弹回。</div></div>
+  <div class="step"><div class="n">2</div><div><b>离地释放</b>：离地间隙 &gt; <code>0.083 × scale</code> 或水平位移 &gt; <code>0.26 × scale</code> 时松开（踩下超过 28 ms 才记释放，避免抖动）。释放后会保留 <code>0.12 s</code> 的窗口继续盯这只脚：如果它还在 <code>0.70 × scale</code> 内、上升速度 &gt; <code>0.11 × scale</code>、且已经抬到 <code>max(0.043×scale, 最低点+0.025×scale)</code> 以上，就抛一次雪粉，强度 <code>clamp(0.40 + rise × 0.22, 0.35, 1.0)</code>，并从坑底抬高 21% 深度的位置起爆。</div></div>
+  <div class="step"><div class="n">3</div><div><b>落地</b>：间隙 ≤ <code>0.063 × scale</code>（且 &gt; −0.23 × scale，排除已经陷进地里的异常值，同时要求上升速度 ≤ 0.10 × scale）时判定“踩实”。深度由<b>雪层</b>和<b>这脚踩得多快</b>共同给出：
+    <code>weight = scale × (0.138 + 0.085 × powder + 0.036 × clamp(−rise/0.8, 0, 1))</code>，再被雪层厚度封顶
+    <code>depth = min(weight, thickness × (0.40 + 0.23 × powder))</code>。粉雪（powder 大）踩得深；薄雪层则压不穿——厚度 0.3 m、powder 0.6 时上限只有 0.16 m，脚只能陷到那为止。</div></div>
+  <div class="step"><div class="n">4</div><div><b>加载</b>：踩住期间 <code>sink = max(0, clearance + depth × loadedFraction(t − plantedAt, depth))</code>，抬脚后按 <code>exp(−23·dt)</code> 弹回。同一只脚在原地连续踩（位移 &lt; <code>0.12 × scale</code>）会复用同一个戳记，只更新 <code>loadedUntil</code>。</div></div>
 
-  <pre><code>static double loadedFraction(double seconds) {
-    const double t = clamp(seconds / .115, 0.0, 1.0);   // 115 ms 内压到位
-    return .24 + .76 * t * t * (3 - 2 * t);             // 起始就有 24%，再 smoothstep 到 100%
+  <pre><code>static double loadedFraction(double seconds, double depth) {
+    const double t = clamp(seconds / (.065 + .37 * depth), 0.0, 1.0);  // 加载时长随深度变长
+    return .20 + .80 * t * t * (3 - 2 * t);                            // 起始 20%，smoothstep 到 100%
 }</code></pre>
 
   <p>
-    这个 <code>0.24 + 0.76·smoothstep</code> 就是“雪被压实”的观感来源：脚刚接触时先吃掉 24% 的深度，
-    随后 115 ms 内迅速压到底，不是线性下沉，所以看起来像雪在“让位”。
+    这个 <code>0.20 + 0.80·smoothstep</code> 就是“雪被压实”的观感来源：脚刚接触时先吃掉 20% 的深度，
+    随后在 <code>0.065 + 0.37·depth</code> 秒内压到底，不是线性下沉，所以看起来像雪在“让位”。
+    分母里带上 <code>depth</code> 是刻意为之：浅脚印 6.5 cm 深时约 90 ms 就位，深坑则要 0.25 s 左右——
+    这符合“薄雪一踩到底、厚雪慢慢陷”，也让雪槽（深 0.2–0.6 m）看起来是被体重一点点压出来的，而不是瞬间切开的。
   </p>
 
   <div class="stage">
     <canvas class="cv" id="d3" data-w="1040" data-h="330" width="1040" height="330"></canvas>
+    <div class="ctrl">
+      <label>松软度 powder <input type="range" id="d3x" min="0.18" max="0.93" step="0.01" value="0.62"><output id="d3xo">0.62</output></label>
+      <label>雪层厚度 <input type="range" id="d3t" min="0.10" max="1.50" step="0.02" value="1.20"><output id="d3to">1.20 m</output></label>
+    </div>
     <div class="btns">
       <button id="d3p" class="on">播放</button>
       <button id="d3r">重播</button>
       <span class="cap" id="d3s" style="align-self:center"></span>
     </div>
-    <p class="cap">左：离地间隙曲线（红带 = 0.063 落地阈值，黄线 = 0.105 释放阈值）；右：脚掌侧视，蓝色 = 压入深度，
-      灰色 = 雪面原始高度。可以清楚看到“接触 → 115 ms 压实 → 抬脚弹回 → 上升时抛雪”的顺序。</p>
+    <p class="cap">左：离地间隙曲线（红带 = 0.063 落地阈值，黄线 = 0.083 释放阈值）；右：脚掌侧视，蓝色 = 压入深度，
+      灰色 = 雪面原始高度，图下同时给出“深度”和“上限 thickness·(.40+.23·powder)”。
+      可以清楚看到“接触 → 随深度变长的压实 → 抬脚弹回 → 上升时抛雪”的顺序。
+      把 powder 从 0.2（湿雪、坡面留存差）拖到 0.9（干冷风积）：压痕会变深，厚度封顶也会抬高；把雪层厚度拖到 0.3 m，深度就会被上限咬住。</p>
   </div>
 
   <h3>2.3 Invoker：一条真正的雪槽</h3>
 
   <p>
-    菱形角色不是“一步一个脚印”，而是像滑行一样在雪面上推出一条连续雪槽：深度 0.188 m、半宽 0.38 m、半长 0.28 m，
-    沿运动方向每 <b>0.17 m</b> 落一个 swept 戳记，并且每个戳记带 <code>preload = 0.115 s</code>
-    （相当于“这个戳记在 115 ms 前就已经被压住了”，避免整条槽同时出现）。
+    菱形角色不是“一步一个脚印”，而是像滑行一样在雪面上推出一条连续雪槽。它的截面参数不是常数，而是随雪层走的：
+    目标深度 <code>targetDepth = min(0.59, thickness × (0.32 + 0.36 × powder))</code>，半宽 <code>0.365 + 0.15·depth</code>、
+    半长 <code>0.27 + 0.13·depth</code>——越深越宽，所以厚雪里拖出来的是宽槽，薄雪上只是一道浅沟。深度每秒向目标收敛（<code>1 − e^(−11·dt)</code>），
+    并且被 <code>thickness × 0.76</code> 硬封顶，保证槽底不会穿到地面以下。
+    沿运动方向每 <b>0.17 m</b> 落一个 swept 戳记，每个戳记带 <code>preload = 0.30 s</code>
+    （相当于“这个戳记在 0.3 s 前就已经被压住了”），所以整条槽不会同时出现，而是从脚下往后追着长出来。
   </p>
 
   <ul>
     <li><b>转向 → bank</b>：<code>turn = dot(cross(direction, tangent), up) × 2.4</code>，钳到 ±1 后作为左右坡度写进戳记。雪槽因此会往转向内侧堆雪埂。</li>
-    <li><b>侧抛雪粉</b>：速度 &gt; 0.48 m/s 且累计位移 ≥ 0.48 m，或急加速/急转（<code>|turn| &gt; 0.09</code> 或 <code>accel &gt; 4</code>）时触发；两次之间至少 0.12 s。方向取转向符号，否则左右交替，强度 <code>clamp(0.43 + speed×0.07 + 0.24, 0.50, 0.95)</code>。</li>
+    <li><b>侧抛雪粉</b>：坡面斜度 &gt; 0.18、速度 &gt; 0.48 m/s，且累计位移 ≥ 0.48 m（或急加速/急转：<code>|turn| &gt; 0.09</code> 且速度 &gt; 0.72）时触发；两次之间至少 0.12 s。强度 <code>clamp(0.31 + 0.57·depth + 0.09·speed + 0.22·shove, 0.40, 1.0)</code>，雪粉簇尺度 <code>0.67 + 1.22·depth</code>。</li>
     <li><b>瞬移保护</b>：单帧位移 &gt; 2.5 m 就重建接触（新戳记、新 settle 时间），不会拉出一条几十米的直线雪沟。</li>
+    <li><b>脚下没有雪就不算</b>：<code>contactSnowpack</code> 要求 <code>thickness ≥ 0.055 m</code>，而且坡面系数 &gt; 0.015，否则整套接触直接清零——这是“雪线边缘踩不出东西”的实现方式。</li>
   </ul>
 
   <p class="sub">
@@ -463,13 +536,15 @@ profile = piled - smooth((1 - r)/0.58)           // 减去中心凹陷
 // 雪槽：沿向 run、横向 shoulder（雪埂）+ base（槽底）+ nose（前端推雪）
 run     = smooth((1.31 - |along|)/0.63)
 base    = smooth((0.97 - across)/0.70)
-shoulder= smooth(1 - |across - (1.10 + 0.056*variation)|/0.56)
-profile = run * (shoulder*(0.34 + 0.082*variation + 0.12*outside) - base) + 0.21*nose</code></pre>
+shoulder= smooth(1 - |across - (1.11 + 0.083*variation)|/0.54)
+berm    = 0.24 + 0.14*powder + (0.064 + 0.044*powder)*variation + 0.13*outside
+profile = run * (shoulder*berm - base) + (0.17 + 0.12*powder)*nose</code></pre>
 
   <p class="sub">
     这里的 <code>smooth(t)</code> 是 <code>t²(3−2t)</code>（clamp 到 0…1），全部是廉价的多项式，没有三角函数。
-    <code>variation = sin((originY+y)·0.81 + (originX+x)·0.19)</code> 用的是<b>世界固定</b>的格坐标，
-    所以雪埂的起伏不会随戳记间距重复——这是注释里专门写的一条经验。
+    <code>variation = 0.63·sin(v·0.81 + u·0.19) + 0.37·sin(u·1.67 − v·1.27)</code>（<code>u、v</code> 是世界固定的格坐标）
+    叠了两个不可通约的频率，所以雪埂的起伏既不会随戳记间距重复，也不会像单一正弦那样出现明显的周期条纹——这是注释里专门写的一条经验。
+    雪埂高度 <code>berm</code> 与前端推雪 <code>nose</code> 都乘上了 <code>powder</code>：粉雪被推开时堆得更高、更碎，湿雪只能挤出很浅的一圈。
   </p>
 
   <h3>3.2 正负分开合成</h3>
@@ -486,13 +561,14 @@ else if (sample &gt;= 0)  sample = max(sample, displacement);   // 雪埂：只�
   <h3>3.3 回填：位移随时间收缩，噪声保持不动</h3>
 
   <pre><code>age      = max(0, time - stamp.loadedUntil) / 100
-remaining= (1 - clamp((age - .12)/.88, 0, 1)) * loadedFraction(time - stamp.time)
+remaining= (1 - clamp((age - .12)/.88, 0, 1)) * loadedFraction(time - stamp.time, stamp.depth)
 displacement = profile * stamp.depth * remaining</code></pre>
 
   <p>
-    两条曲线相乘：<code>loadedFraction</code> 负责“刚踩下去的 115 ms 内快速变深”，
+    两条曲线相乘：<code>loadedFraction</code> 负责“刚踩下去的几十到几百毫秒内快速变深”（时长本身由深度决定），
     后半段负责“最后接触 100 s 后线性收平”。所以一个新戳记是“先深后稳”，
-    一个旧戳记是“稳定很久、最后慢慢消失”，不是整体线性淡出。
+    一个旧戳记是“稳定很久、最后慢慢消失”，不是整体线性淡出。注意 <code>loadedFraction</code> 现在必须带上 <code>stamp.depth</code>：
+    它在 4.2 节决定顶点位移的“加载动画”，也跟着深度走，否则深槽会在浅脚印才刚就位时就已经压满了。
   </p>
 
   <div class="stage">
@@ -552,12 +628,19 @@ displacement = profile * stamp.depth * remaining</code></pre>
   <h3>4.2 deform：位移、梯度和 alpha 一起改</h3>
 
   <pre><code>double h = 双线性采样高度场(p.x, p.y);
-double grade = clamp((dot(normal, up) - .68) / .2, 0, 1);          // 越接近平地越接近 1
-double altitudeFade = clamp(min(p.z - min.z, max.z - p.z) / .24, 0, 1); // 高度图边界 24 cm 内淡出
-double support = smooth(grade) * altitudeFade;                     // 双重遮罩
+double grade = dot(normal, up);
+double slopeSupport = smooth((grade - .68) / .20);                 // 47° 以上归零，40° 以下满
+double altitudeFade = clamp(min(p.z - min.z, max.z - p.z) / .24, 0, 1);  // 高度图上下边界 24 cm 内淡出
+double edgeFade = clamp(cell * min(p.x, p.y, edge-1-p.x, edge-1-p.y) / .70, 0, 1); // 四周 0.7 m 内淡出
+double support = slopeSupport * altitudeFade * smooth(edgeFade);    // 三重遮罩
 position += up * h * support;                                      // 沿径向推
 normal = normalize(normal - gradient * support / cell, up);        // 梯度就是新坡度
-alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度写进顶点色 alpha</code></pre>
+
+// 顶点色 alpha 一个字节里塞两个量
+double disturbance = |h| + length(gradient) * .035;
+double cover       = 104 * clamp(disturbance / .041, 0, 1);        // 松散堆雪：雪埂、挤出的边
+double compression = 112 * clamp((-h - .012) / .14, 0, 1);         // 压实：被真正压下去的坑
+alpha = max(alpha, round(cover + compression));</code></pre>
 
   <p>
     <b>grade 这一项是为了不把岩壁拉长。</b>雪谷边缘如果紧贴陡壁，高度图里那一点点位移也会作用到近乎垂直的三角形上，
@@ -570,10 +653,17 @@ alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度�
   </p>
 
   <p>
-    <b>顶点色 alpha 被复用成“压实度”。</b>生态地表的顶点色 alpha 原本只占很低的一段（给 LOD 用），
-    这里把 <b>32…224</b> 重新定义为 0…1 的积雪覆盖：<code>code = round(alpha·255)</code>，
-    着色阶段用 <code>packedSnow = (code − 32) / 192</code> 解包，≤32 视为没有雪，
-    而 251/252/253/254 仍是岩/叶/冰等特殊码，不参与。
+    <b>edgeFade 是 <code>2446063</code> 补上的第三重遮罩。</b>高度图是 384×384 的有限格子，最外几圈的位移只能拿到单边邻居，
+    梯度会算成两倍，于是 16 m 见方的边界上会出现一圈“折起来”的雪皮——尤其在雪径两端的岩石旁边，看起来像雪面被撕开。
+    现在按“离最近的格子边界还有多少米”做 0.7 m 的 smoothstep，位移与法线在边界内侧收紧到零，替换网格与原始网格的接缝就不再可见。
+  </p>
+
+  <p>
+    <b>顶点色 alpha 被复用成两个量。</b>生态地表的顶点色 alpha 原本只占很低的一段（给 LOD 用），
+    这里把 <b>32…104</b> 定义为“松散堆雪量”、<b>111…208</b> 定义为“压实量”，两者相加写进同一个字节（上限 216，
+    再往上的码位留给岩/叶/冰等特殊码，着色端遇到 &gt; 224 一律当“不是雪”处理）。分两个通道的原因是它们在着色阶段要做两件不同的事：
+    松散堆雪要抬高雪盖（保证雪埂看起来还是雪），压实雪要额外压暗、压低粗糙度（看起来像被踩亮的冰面），
+    而一个格子上这两件事可能同时发生——坑底是压实、坑沿是堆雪。
   </p>
 
   <div class="stage">
@@ -601,20 +691,23 @@ alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度�
     真正的粒子在每个 <code>uploadSnowPowder</code> 里临时展开。
   </p>
 
-  <h3>5.1 一帧展开成 12 或 19 片</h3>
+  <h3>5.1 一帧展开成十几到二十几片</h3>
 
   <table>
-    <thead><tr><th>量</th><th>脚掌起跳（12 片）</th><th>侧向蹬雪（19 片）</th></tr></thead>
+    <thead><tr><th>量</th><th>脚掌起跳</th><th>侧向蹬雪</th></tr></thead>
     <tbody>
-      <tr><td>“粉”与“块”</td><td>前 5 片是 dust（粉尘）</td><td>前 7 片是 dust</td></tr>
-      <tr><td>寿命</td><td>dust 0.36–0.65 s；块 0.21–0.50 s</td><td>同上</td></tr>
-      <tr><td>上升</td><td>dust：<code>(0.32+0.33·φ)·t − 0.46t²</code></td><td>整体再乘 1.40，飞得更高</td></tr>
-      <tr><td>横向</td><td>左右随机铺开 <code>(0.07+t·v)·lateral</code></td><td>额外叠加 <code>side·(0.035+t·(0.56+0.75φ))</code></td></tr>
-      <tr><td>不透明度</td><td>dust ×0.31，块 ×0.92</td><td>同左</td></tr>
+      <tr><td>“粉”与“块”</td><td>dust <code>⌊7·powder⌋+2</code> 片 + 7 块</td><td>dust <code>⌊11·powder⌋+2</code> 片 + 13 块</td></tr>
+      <tr><td>起飞延迟</td><td>dust 0–46 ms，块 0–24 ms</td><td>同上</td></tr>
+      <tr><td>寿命</td><td>dust 0.38–0.63 s；块 0.19–0.47 s</td><td>同上</td></tr>
+      <tr><td>上升</td><td>dust：<code>(0.26+0.40·φ)·t − 0.44t²</code></td><td>整体再乘 1.40，飞得更高</td></tr>
+      <tr><td>横向</td><td>左右随机铺开 <code>(0.07+t·v)·lateral</code></td><td>额外叠加 <code>side·(0.025+t·(0.50+0.82φ))</code></td></tr>
+      <tr><td>不透明度</td><td>dust <code>0.25+0.29·powder</code>，块 0.96</td><td>同左</td></tr>
     </tbody>
   </table>
 
   <p class="sub">
+    片数不是常数：<b>雪越松，粉尘越多</b>。powder = 0.62 时脚掌是 6 片粉 + 7 块 = 13 片，侧蹬是 8 片粉 + 13 块 = 21 片；
+    powder 掉到 0.18（湿雪硬壳）时只有 3 片粉，踢起来几乎是干硬的雪块。
     所有随机数来自每个 Lift 的 <code>seed</code>（xorshift32：<code>random ^= random&lt;&lt;13; ^= &gt;&gt;17; ^= &lt;&lt;5</code>），
     所以同一帧重绘、回放、TAA 历史里看到的是同一批雪粉，不会闪烁。
   </p>
@@ -631,8 +724,8 @@ alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度�
   <div class="stage">
     <canvas class="cv" id="d6" data-w="1040" data-h="210" width="1040" height="210"></canvas>
     <div class="btns">
-      <button id="d6a" class="on">脚掌起跳（12 片）</button>
-      <button id="d6b">侧向蹬雪（19 片）</button>
+      <button id="d6a" class="on">脚掌起跳</button>
+      <button id="d6b">侧向蹬雪</button>
       <button id="d6r">重播</button>
       <span class="cap" id="d6s" style="align-self:center"></span>
     </div>
@@ -671,7 +764,14 @@ alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度�
     <code>ecologyTerrainMaterial(...)</code>：
   </p>
 
-  <pre><code>const float packedSnow = code &lt;= 224 ? saturate((float(code) - 32) / 192) : 0;</code></pre>
+  <pre><code>const float packedSnow      = code &lt;= 224 ? smoothstep(32, 104, float(code)) : 0;   // 有雪、且是压实雪
+const float snowCompression = code &lt;= 216 ? smoothstep(111, 208, float(code)) : 0;  // 被踩实到发亮的程度</code></pre>
+
+  <p>
+    两个量是同一个字节里的两段（第 4.2 节）：松散堆雪的格子上 <code>code</code> 落在 32…104，
+    <code>packedSnow</code> 从 0 涨到 1、<code>snowCompression</code> 还是 0；被压下去的坑底 <code>code</code> 更大（111…208），
+    于是 <code>packedSnow</code> 保持在 1，<code>snowCompression</code> 才开始上升；大于 224 的码位是岩/叶/冰等特殊码，两个量都归零。
+  </p>
 
   <p>进了材质函数后，它做三件事：</p>
 
@@ -684,7 +784,7 @@ const float snow = max(.98 * packedSnow, lerp(deposit, smoothstep(.025,.88,depos
 
 // 3) 雪层的细节参数单独一套：更平、更哑、AO 更弱
 bump.w = .29;                                  // 原 0.42，压低雪面法线扰动
-roughness.w = lerp(.87, .50, blueIce);         // 原 lerp(tex.color.a*.95, .46, blueIce)
+roughness.w = lerp(.88, .54, max(blueIce,.67*snowCompression));  // 原 lerp(tex.color.a*.95, .46, blueIce)
 layerAo(w) = .14;                              // 原 .32，雪面几乎不产生缝隙暗部
 color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受宏观起伏压暗</code></pre>
 
@@ -704,9 +804,19 @@ color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受�
 
   <p>
     <b>第三件事是把雪层的表面细节参数单独换一套。</b>压实雪的微观几何和松雪不是一个东西：
-    它更平（法线扰动 0.42 → 0.29）、更哑（粗糙度固定 0.50，而不是跟着材质图集的 alpha 走）、
+    它更平（法线扰动 0.42 → 0.29）、更哑（粗糙度 <code>lerp(.88, .54, max(blueIce, .67·snowCompression))</code>，而不是跟着材质图集的 alpha 走）、
     缝隙暗部更弱（AO 0.32 → 0.14），并且更少被宏观起伏压暗（<code>reliefTone</code> 只按 36% 参与）。
     这四项里任何一项留着旧值，压痕在光照下都会显得“像石膏倒模”——形状在，但表面没有任何属于自己的质感。
+  </p>
+
+  <p>
+    <b><code>snowCompression</code> 单独负责“被踩过的雪看起来不一样”。</b>它只做一件很克制的颜色事：
+    把雪色往一份略暗、略偏冷的粉雪上混，
+    <code>snowTint = lerp(粉雪/冰的混合, powder × (.71, .79, .88), .83·snowCompression)</code>；
+    同时把这一处的粗糙度往 0.60 拉（<code>roughness = lerp(roughness, .60, .65·snowCompression·weights.w)</code>）。
+    两个方向合起来的效果是：坑底不是“更黑的雪”，而是“压得发亮、反光更集中的雪”，
+    与坑沿那一圈松散堆雪（<code>packedSnow</code> 起作用的亮白）形成对比。
+    如果只做坡度修正、不做这一步，整条雪槽会像一块均匀的白色橡皮泥——形状对了，但踩过的痕迹读不出来。
   </p>
 
   <p>
@@ -725,9 +835,14 @@ color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受�
       <label>槽壁坡度 <input type="range" id="d9a" min="18" max="58" step="1" value="42"><output id="d9ao">42°</output></label>
       <label>槽深 <input type="range" id="d9d" min="10" max="32" step="1" value="23"><output id="d9do">23 cm</output></label>
     </div>
+    <div class="btns">
+      <button id="d9c" class="on">压实色 snowCompression</button>
+    </div>
     <p class="cap">
       上：<b>旧规则</b>——坡度原样进入材质混合，两壁越过“雪→岩”混合带，albedo 色带上两条灰带就是被判定成裸岩的部分。
       下：<b>新规则</b>——同样的坡度被 <code>packedSnow</code> 衰减到 13%，两壁的色带变成白色，只剩槽底因遮蔽略暗。
+      再打开<b>压实色</b>开关，坑底会多一层由 <code>snowCompression</code> 带来的冷调压暗（权重 0.83）与粗糙度下压（→0.60）：
+      这是 <code>snowCompression</code> 通道唯一的视觉职责，它不改“是不是雪”，只改“这块雪被踩得多实”。
       拖动坡度滑块到 50° 以上，上图的两条灰带会明显变宽、变深，下图几乎不动——这就是“压得越实，越不相信坡度”的字面效果。
       橙色虚线把两壁位置从上图贯穿到下图，方便逐段对照。
     </p>
@@ -742,7 +857,10 @@ color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受�
   <h3>6.2 颜色：更亮的粉雪，更克制的蓝冰</h3>
 
   <pre><code>const float3 powder = lerp(float3(.835,.875,.916), float3(.967,.983,.997), patch);  // 旧：.705→.887
-const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment));  // 旧：.19+.47*blueIce+.22*escarpment</code></pre>
+const float3 ice    = lerp(float3(.156,.304,.391), float3(.499,.663,.716), .21+.65*patch);
+const float3 snowTint = lerp(lerp(powder, ice, saturate(.45*blueIce + .13*escarpment)),
+                             powder*float3(.71,.79,.88), .83*snowCompression);
+                             // 旧：snowTint = lerp(powder, ice, .19+.47*blueIce+.22*escarpment)</code></pre>
 
   <p>
     上一小节解决的是“该不该算雪”，这一小节解决“算成多亮的雪”。两个颜色的改动方向相反：粉雪基色往上提，
@@ -765,6 +883,13 @@ const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment)
     常数项彻底消失，冰色只在真的冰面上出现。
   </p>
 
+  <p>
+    <b>第三层是 <code>snowCompression</code> 的压暗</b>：在最外层再把雪色混向 <code>powder×(.71,.79,.88)</code>。
+    这一项乘的是“粉雪本身”而不是冰色，所以它压暗的是“被踩实的雪”，不会把雪槽认成冰。
+    注意乘的是同一份 <code>powder</code> 的 S/W/R 三个通道各自的比例，因此冷调是在粉雪的色相上做减法，
+    而不是把颜色整体拉向某个固定蓝——patch 变化时，压实雪仍然跟着粉雪一起变亮变暗。
+  </p>
+
   <div class="stage">
     <canvas class="cv" id="d10" data-w="1040" data-h="330" width="1040" height="330"></canvas>
     <div class="ctrl">
@@ -772,15 +897,17 @@ const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment)
       <label>blueIce <input type="range" id="d10b" min="0" max="1" step="0.02" value="0.5"><output id="d10bo">0.50</output></label>
     </div>
     <p class="cap">
-      五块色板。色块本身是<b>材质 albedo 的 sRGB 编码</b>（不含光照），所以可以直接拿去对常量表；
+      六块色板。色块本身是<b>材质 albedo 的 sRGB 编码</b>（不含光照），所以可以直接拿去对常量表；
       色块下面的“受光”数字，才是这块面在同一光照下最终显示成什么颜色。
       第 1–2 块是粉雪：旧公式（<code>t = .29+.58·patch</code>）与新公式（<code>t = patch</code>）——注意旧公式在
       <code>patch = 0</code> 时也已经有 29% 的白，所以它的“最暗雪”其实并不暗。
       第 3–4 块是同一份雪按旧、新权重混出的冰色：<code>blueIce = 0.5</code> 时旧权重要到 0.47、新权重只有 0.25，
       而把 <code>blueIce</code> 拖到 0，旧公式仍会留下 0.19 的常数冰色、新公式归零。
-      第 5 块是裸岩，作为参照。
+      第 5 块是<b>压实雪</b>：在“雪→冰（新）”的基础上再按 <code>.83·snowCompression</code> 混向 <code>powder×(.71,.79,.88)</code>，
+      可以看到它比新粉雪暗一档、蓝一档，但仍然是雪——这就是坑底与被踩过的雪面在 albedo 层面的全部差别。
+      第 6 块是裸岩，作为参照。
       下面的刻度把每块色板的 <b>min 通道</b> 标在同一根反照率轴上，并画出 6.4 节 snowFill 的 0.46 门槛——
-      岩石明确落在门槛之下，而雪（无论新旧）都稳稳在门槛之上。
+      岩石明确落在门槛之下，而雪（粉雪、冰、压实雪）都稳稳在门槛之上。
     </p>
   </div>
 
@@ -1001,7 +1128,7 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
     </svg>
   </div>
 
-  <h3>7.3 三个关键设计</h3>
+  <h3>7.3 四个关键设计</h3>
 
   <div class="grid2">
     <div class="card"><div class="t">① 用 tile 位图跳过无关实例</div><p>96×96 的推力场上传时，尾部附带 32 个 uint 的<b>行掩码</b>（32×32 tile）。<code>grassFieldOverlaps()</code> 先查位图，只对有角色经过的 tile 里、且离角色够近的草叶开作业，避免“全场草叶都去采样一张几乎全零的场”。</p></div>
@@ -1043,6 +1170,81 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
     <code>grassField</code> cbuffer 是同一次提交进来的；而“把逐顶点计算搬走”这个模式，后来也被用作
     “雪的高度场只在 Compute 生成、VS 只读”的同一思路。换句话说：<b>雪教给这个项目的是“别在顶点里算状态”</b>。
   </p>
+
+  <h3>7.5 连带故障：控制 Invoker 走位时，雪面不再出压痕</h3>
+
+  <p>
+    Compute 化之后紧接着的那次提交，标题是
+    <i>“Restore live voxel snow deformation for Invokers”</i>——雪又坏了，而且是<b>静默</b>坏的：
+    不报错、不闪烁，只是踩上去不再出现压痕，画面像一块干净的雪壳。原因不在变形算法，而在两条“附近还有什么”的判据被并到别的系统之后各偏了一点。
+  </p>
+
+  <p>
+    <b>第一处是替换网格的顶点预算。</b>第 4.1 节的流程里，替换网格的价格是“整页原顶点 + 受影响三角形的细分”。
+    <code>prepareSnowPages()</code> 在动手前先算这本账：
+  </p>
+
+  <pre><code>std::size_t base=0, affected=0;
+for (const auto* page:pages) { base+=page->snowSource.size(); affected+=page->snowAffected.size(); }
+if (base > maximumFrameVertices) return;                     // 整页放弃，保持原始网格
+const auto fit=unsigned(std::sqrt(1.0+double(maximumFrameVertices-base)/(3*affected)));
+const unsigned divisions=std::min(nominal,fit);              // 16 段装不下就自动降段</code></pre>
+
+  <p>
+    <code>maximumFrameVertices = 192000</code>。<b><code>base</code> 超了就直接 <code>return</code></b>，
+    这一段是硬失败而不是降级——它是为“相机突然飞出一大片地形”准备的保险丝，但页的合并粒度也会踩到它。
+    地形页原本按 <code>chunk.level + (2 或 3)</code> 合并相邻 chunk（合并越粗、页越少、绘制批次越高），
+    一页的原顶点数因此可能已经接近甚至超过 19.2 万。雪只在这里插一脚：同样的三角形，合并粗了就装不下细分。
+    修复的写法是把“有雪”作为分组条件的一部分：
+  </p>
+
+  <pre><code>const bool trackSnow = terrain==Ecology &amp;&amp; chunk.level==0 &amp;&amp;
+                       snowTracks_.overlapsCompression(bounds(chunk));
+const int grouping = trackSnow ? (chunk.densityShift&lt;=-2 ? 0 : 1)      // 雪区：细页
+                               : (chunk.level==0 &amp;&amp; chunk.densityShift&lt;=-2 ? 2 : 3);
+const int level = chunk.level + grouping;</code></pre>
+
+  <p>
+    判据是 <code>overlapsCompression()</code>：只有落在“可压缩半径”内的 chunk 才换细页，
+    因为压痕只会出现在这个范围内。这样做的代价是雪区的绘制批次变多、页表更碎，
+    换来的是每页的原顶点数稳稳落在预算内，细分一定放得下。
+  </p>
+
+  <p>
+    <b>第二处是高度场该跟着谁。</b><code>prepareSnowField()</code> 原来以<b>相机眼</b>为中心铺 384×384 的网格，
+    并且在 <code>!tracks->contains(eye)</code> 时直接判空。第三人称控制 Invoker 走位时，相机在身后 6–10 m，
+    网格只盖住画面这一侧，角色走到视野边缘或镜头拉远，压痕就落到了网格之外。
+    修复后引入 <code>camera.snowFocus</code>：把焦点放到“正在被控制的那个实体”身上（Invoker 或狼），
+    再把它沿切平面向相机方向最多拉开 2.5 m，避免网格完全脱离视野：
+  </p>
+
+  <pre><code>Vec focus=eye;
+if (camera.snowFocus &amp;&amp; tracks-&gt;contains(*camera.snowFocus)) {
+    const Vec up=unit(*camera.snowFocus), offset=eye-*camera.snowFocus;
+    const Vec tangent=offset-up*dot(offset,up);
+    focus=*camera.snowFocus+tangent*std::min(1.0,2.5/std::max(length(tangent),.01));
+}
+if (snowField.update(*tracks,focus,tracks->time())) ++snowFieldGeneration;</code></pre>
+
+  <p>
+    同时 <code>update()</code> 多了一个“中心变了”的判断（<code>newCenter</code>）：以前只有网格原点或 15 Hz 心跳变化才重建，
+    现在只要戳记中心移动就重建。否则跟着角色走的时候，网格会停在原地，而压痕跟着角色走了。
+  </p>
+
+  <table>
+    <thead><tr><th>症状</th><th>真正的判据</th><th>修法</th></tr></thead>
+    <tbody>
+      <tr><td>雪面完全平，连雪粉都没有</td><td><code>prepareSnowField</code> 返回 false：网格没盖住戳记</td><td>焦点跟实体 + 切向限位 2.5 m</td></tr>
+      <tr><td>压痕出现一帧又消失</td><td>网格中心不更新，<code>update()</code> 提前返回</td><td>加 <code>newCenter</code> 判据</td></tr>
+      <tr><td>压痕只出现一半、跨页处断开</td><td><code>base &gt; 192000</code> 整页放弃</td><td>雪区改用细页分组</td></tr>
+    </tbody>
+  </table>
+
+  <p>
+    这三条都值得记住，因为它们的共同点是<b>“失败时保持原样”</b>——系统不会崩，只是安静地不生效。
+    雪地这条链路上所有类似的保险丝（预算、接触门槛、坡度归零）都应当配一条可观测的计数，
+    否则下一次回归仍然只能靠人眼在雪面上找压痕。
+  </p>
 </section>
 
 <section id="s8">
@@ -1062,7 +1264,7 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
     <tbody>
       <tr><td>中心像素有地形</td><td class="num">depth &gt; 0</td><td>相机对着天空，测了个寂寞</td></tr>
       <tr><td>踩下去后的凹陷</td><td class="num">0.04 m ≤ recess ≤ 0.29 m</td><td>太浅说明细分没生效；太深说明位移没被 support 收住</td></tr>
-      <tr><td>脚掌加载深度</td><td class="num">sink ≥ 0.12 m</td><td>115 ms 加载曲线没跑起来</td></tr>
+      <tr><td>脚掌加载深度</td><td class="num">sink ≥ 0.12 m</td><td><code>loadedFraction</code> 没跑起来（0.065+0.37·depth 秒的曲线只走了开头）</td></tr>
       <tr><td>抬脚抛雪</td><td class="num">恰好 1 次 Lift，powder quads &gt; 0</td><td>重复触发 / 完全不触发</td></tr>
       <tr><td>雪粉过期</td><td class="num">1 s 后 quads == 0</td><td>事件队列泄漏</td></tr>
       <tr><td>雪埂被挤高</td><td class="num">raised ≥ 0.004 m</td><td>只有坑、没有两侧堆雪</td></tr>
@@ -1121,11 +1323,11 @@ if (sample("cached") != reference)
     <li><b>“改地形”是最贵的方案。</b>碰撞、体素页、LOD、服务端地形都要跟着动；改成“未变形地形 + 浅高度场”，整条链路零侵入。</li>
     <li><b>4.2 cm 的坑放在 1 m 的三角形上没有顶点可推。</b>必须局部细分，而且只细分被覆盖的三角形，其余原样拷贝。</li>
     <li><b>陡壁会被拉成布。</b>所以 deform 里用 <code>grade = (n·up − 0.68)/0.2</code> 做遮罩，47° 以上完全不位移。</li>
-    <li><b>高度图边界会出现台阶。</b>所以还有 <code>altitudeFade</code>：离边界 24 cm 内位移归零。</li>
+    <li><b>高度图边界会出现台阶。</b>所以有 <code>altitudeFade</code>：离上下边界 24 cm 内位移归零；<code>2446063</code> 又补了 <code>edgeFade</code>，四周 0.7 m 内也归零，接缝不再翻边。</li>
     <li><b>凹坑和雪埂不能统一取极值。</b>负数取 min、正数只在非负格取 max，两套极值才同时成立。</li>
     <li><b>每帧重构整张高度图会卡。</b>原点按 12 格（约 0.5 m）吸附，重建频率锁 15 Hz，整页顶点预算 192k。</li>
-    <li><b>雪埂随戳记间距重复。</b>所以 swept 截面的 <code>variation</code> 用世界格坐标而不是局部坐标。</li>
-    <li><b>压实雪会被材质系统判成裸岩。</b>把覆盖度写进顶点色 alpha（32…224），在材质函数里削弱 87% 的坡度惩罚。</li>
+    <li><b>雪埂随戳记间距重复。</b>所以 swept 截面的 <code>variation</code> 用世界格坐标、并叠两个不可通约的频率。</li>
+    <li><b>压实雪会被材质系统判成裸岩。</b>把“松散堆雪 / 压实量”两个量写进顶点色 alpha（32…104 / 111…208），材质里削弱 87% 的坡度惩罚，再用 <code>snowCompression</code> 补一层压暗。</li>
     <li><b>别在顶点着色器里算状态。</b>这就是第 7 节：一次 Compute 写缓存，所有 pass 只读，顺带解决阴影与 TAA 的不一致。</li>
   </ol>
 
@@ -1143,14 +1345,21 @@ if (sample("cached") != reference)
     <thead><tr><th>常量</th><th>值</th><th>位置</th></tr></thead>
     <tbody>
       <tr><td>雪盆半径 / 可压缩半径</td><td class="num">4500 m / 2400 m</td><td><code>terrain.hpp</code> · <code>canCompress</code></td></tr>
-      <tr><td>雪层基厚 / 风积振幅</td><td class="num">0.385 m / ±0.095 m</td><td><code>withSnowpack</code></td></tr>
-      <tr><td>谷心雪埂</td><td class="num">0.21·(ripple+0.63)，150 m 内</td><td><code>withSnowpack</code></td></tr>
+      <tr><td>厚度项</td><td class="num"><code>base×shape×coverage×edge×retention</code>，base .40–1.03 / shape .44–1.48</td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>coverage / elevation / cold</td><td class="num">ramp(−52,150) / ramp(20,690) / ramp(1,13, −T)</td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>风积噪声特征长度</td><td class="num">51 m（9 octave） / 9.5 m（4 octave），沿风向压 0.66</td><td><code>sampleSnowpack</code></td></tr>
+      <tr><td>坡面留存网格</td><td class="num">48 m/格 ±4.5 km；2 m/格 ±128 m；88–118 m 混合；<code>.10+.90·smooth(.70,.96,grade)</code></td><td><code>bakeSnowSlopes</code></td></tr>
+      <tr><td>松软度 powder</td><td class="num"><code>clamp(.42+.36·cold+.24·deposit−.19·moisture−.25·(1−retention), .18, .93)</code></td><td><code>sampleSnowpack</code></td></tr>
       <tr><td>戳记上限 / 回填时间</td><td class="num">4096 / 100 s</td><td><code>SnowTracks</code></td></tr>
-      <tr><td>脚掌落地 / 释放阈值</td><td class="num">0.063 / 0.105 × scale</td><td><code>stepPaw</code></td></tr>
-      <tr><td>脚掌加载时间</td><td class="num">0.115 s</td><td><code>loadedFraction</code></td></tr>
-      <tr><td>Invoker 槽</td><td class="num">0.188 深 / 0.38×0.28 半轴 / 0.17 间距</td><td><code>stepInvoker</code></td></tr>
+      <tr><td>脚掌落地 / 释放阈值</td><td class="num">0.063 / 0.083 × scale</td><td><code>stepPaw</code></td></tr>
+      <tr><td>脚掌深度</td><td class="num"><code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code></td><td><code>stepPaw</code></td></tr>
+      <tr><td>加载时间</td><td class="num"><code>0.065 + 0.37·depth</code> 秒，起始 20%</td><td><code>loadedFraction</code></td></tr>
+      <tr><td>Invoker 槽</td><td class="num">深 <code>min(.59, th·(.32+.36·powder))</code> / 半轴 <code>.365+.15d</code>×<code>.27+.13d</code> / 间距 .17 / preload .30 s</td><td><code>stepInvoker</code></td></tr>
+      <tr><td>接触门槛</td><td class="num"><code>thickness ≥ 0.055 m</code></td><td><code>contactSnowpack</code></td></tr>
       <tr><td>高度场</td><td class="num">384² · 0.042 m · 16.1 m</td><td><code>SnowField</code></td></tr>
       <tr><td>页细分 / 帧顶点预算</td><td class="num">2…16 段 / 192000</td><td><code>prepareSnowPage</code></td></tr>
+      <tr><td>顶点色 alpha</td><td class="num">32…104 堆雪（÷.041）/ 111…208 压实（÷.14）</td><td><code>SnowField::deform</code></td></tr>
+      <tr><td>位移遮罩</td><td class="num">slopeSupport(.68,.20) · altitudeFade 24 cm · edgeFade 0.7 m</td><td><code>SnowField::deform</code></td></tr>
       <tr><td>姿态池</td><td class="num">8192 作业 · 12 MiB · 16 B/草 · 64 B/关节</td><td><code>ecology_deform.hlsli</code></td></tr>
     </tbody>
   </table>
@@ -1172,17 +1381,20 @@ if (sample("cached") != reference)
     </tbody>
   </table>
 
-  <h3>10.3 两次提交</h3>
+  <h3>10.3 提交链</h3>
   <table>
-    <thead><tr><th>提交</th><th>时间</th><th>内容</th></tr></thead>
+    <thead><tr><th>提交</th><th>内容</th></tr></thead>
     <tbody>
-      <tr><td class="num">0add183</td><td>2026-12-17 23:18</td><td>交互式雪径 + 草交互：雪盆选址、雪层、接触模型、高度场、细分替换、雪粉、snowFill、雪松、DRED 诊断</td></tr>
-      <tr><td class="num">5446cd8</td><td>2026-12-17 23:34</td><td>把草交互推力与 PP2 关节姿态搬到 Compute 队列缓存，修正阴影/TAA 不一致并追回帧时间</td></tr>
+      <tr><td class="num">0add183</td><td>交互式雪径 + 草交互：雪盆选址、雪层、接触模型、高度场、细分替换、雪粉、snowFill、雪松、DRED 诊断</td></tr>
+      <tr><td class="num">5446cd8</td><td>把草交互推力与 PP2 关节姿态搬到 Compute 队列缓存，修正阴影/TAA 不一致并追回帧时间（第 7 节）</td></tr>
+      <tr><td class="num">0bb06c8</td><td>恢复 Invoker 的实时体素雪变形：雪区改用细页分组（避开 19.2 万顶点预算），高度场焦点跟随被控实体（第 7.5 节）</td></tr>
+      <tr><td class="num">38ac128</td><td>新雪层模型：五项相乘的厚度 + powder 通道、深度相关的加载时长、双通道顶点色 alpha、powder 驱动的雪埂与雪粉</td></tr>
+      <tr><td class="num">2446063</td><td>修地形边界处的变形（edgeFade），雪径岩石改成“带雪帽、按雪层厚度调形”，树根埋进雪里</td></tr>
     </tbody>
   </table>
 
   <p class="foot">
-    写作时间 2026-12-18。所有阈值、公式与常量取自仓库当前 <code>main</code>（含 <code>codex/ecology-deformation-cache</code> 合并）。
+    写作时间 2026-12-18。所有阈值、公式与常量取自 <code>2446063</code>，即雪地代码的最新一次迭代。
     示例画布是<b>按同一批公式重写的简化仿真</b>，用于观察行为，数值范围与代码一致，但不代替 <code>--capture-snow</code> 的真机断言。
   </p>
 </section>
@@ -1321,75 +1533,116 @@ if (sample("cached") != reference)
   (function(){
     var cv = document.getElementById("d2"); if(!cv) return;
     var o = fit(cv), g = o.g, W = o.W, H = o.H;
-    var ep = document.getElementById("d2p"), ed = document.getElementById("d2d");
-    var op = document.getElementById("d2po"), od = document.getElementById("d2do");
-    var P = { x:56, y:34, w:940, h:212 };
+    var ep = document.getElementById("d2p"), er = document.getElementById("d2r"), ed = document.getElementById("d2d");
+    var op = document.getElementById("d2po"), orr = document.getElementById("d2ro"), od = document.getElementById("d2do");
+    var P = { x:56, y:40, w:600, h:206 };
+    // 谷心代表值：湿度 .55 → moisture .881；雪线以上 260 m → elevation .318；−8 °C → cold .624
+    var MOIST = .881, ELEV = .318, COLD = .624;
+    var BASE = .40 + .19*MOIST + .30*ELEV + .14*COLD;
 
-    function noise(d,ph,f){ return Math.sin(d/f*Math.PI*2 + ph); }
-    function drift(d,ph){
-      return clamp(0.55*noise(d,ph,19) + 0.30*noise(d,ph*1.7,43) + 0.15*noise(d,-ph,7.5), -1, 1);
+    function hash(i,s){ var x = Math.sin(i*127.1 + s*311.7)*43758.5453; return x - Math.floor(x); }
+    function vnoise(x,f,s){
+      var p = x/f, i = Math.floor(p), t = p - i, u = t*t*(3-2*t);
+      return lerp(hash(i,s), hash(i+1,s), u)*2 - 1;
     }
-    function thickness(d,ph){
-      var outer = 1 - smoothstep(1900,4500,d);
-      var t = (0.385 + 0.095*drift(d,ph)) * outer;
-      if(d < 150){
-        var ripple = clamp(0.6*noise(d,ph*0.7,7.5) + 0.4*noise(d,ph,3.1), -1, 1);
-        t += 0.21*(ripple + 0.63) * (1 - smoothstep(72,150,d));
-      }
-      return t*100; // cm
+    function deposit(d,ph){
+      var x = d + ph*7;
+      var drift = clamp(.55*vnoise(x,51,1) + .30*vnoise(x,131,2) + .15*vnoise(x,23,3), -1, 1);
+      var ripple = clamp(.60*vnoise(x,9.5,4) + .40*vnoise(x,3.1,5), -1, 1);
+      return { d: smoothstep(-.48,.58,.78*drift+.22*ripple), r: ripple };
     }
+    function shape(d,ph){ var dp = deposit(d,ph); return .44 + .94*dp.d + .095*dp.r; }
+    function edge(d){ return 1 - smoothstep(1950,4500,d); }
+    function thickness(d,ph,ret){ return BASE * shape(d,ph) * edge(d) * ret * 100; }   // cm
     function X(d){ return P.x + (d/4500)*P.w; }
-    function Y(cm){ return P.y + P.h - (cm/75)*P.h; }
+    function Y(cm){ return P.y + P.h - (cm/160)*P.h; }
+
+    var BX = 700, BW = 300;
 
     function draw(){
-      var ph = +ep.value, d0 = +ed.value;
-      op.textContent = ph.toFixed(2); od.textContent = d0 + " m";
-      frame(g,W,H,"雪层总厚度沿半径（cm）：0.385 m 基厚 + 风积 ±0.095 m + 谷心雪埂");
-      for(var cm=0;cm<=75;cm+=15){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(P.x,Y(cm)); g.lineTo(P.x+P.w,Y(cm)); g.stroke(); }
+      var ph = +ep.value, ret = +er.value, d0 = +ed.value;
+      op.textContent = ph.toFixed(2); orr.textContent = ret.toFixed(2); od.textContent = d0 + " m";
+      frame(g,W,H,"雪层总厚度沿半径（cm）：base × shape × coverage × edge × retention，实线当前留存、虚线理想平地");
+      for(var cm=0;cm<=160;cm+=40){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(P.x,Y(cm)); g.lineTo(P.x+P.w,Y(cm)); g.stroke(); }
       for(var d=0;d<=4500;d+=500){ g.strokeStyle = C.grid; g.beginPath(); g.moveTo(X(d),P.y); g.lineTo(X(d),P.y+P.h); g.stroke(); }
       axis(g,P.x,P.y+P.h,P.x+P.w,P.y);
       g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
-      for(var cm2=0;cm2<=75;cm2+=15) g.fillText(cm2, 24, Y(cm2)+4);
+      for(var cm2=0;cm2<=160;cm2+=40) g.fillText(cm2, 30, Y(cm2)+4);
       for(var d2=0;d2<=4500;d2+=1000) g.fillText((d2/1000).toFixed(1)+" km", X(d2)-14, P.y+P.h+16);
       g.save(); g.translate(16, P.y+P.h/2); g.rotate(-Math.PI/2);
       g.textAlign = "center"; g.fillText("厚度 (cm)", 0, 0); g.textAlign = "left"; g.restore();
 
-      // fill
-      g.beginPath(); g.moveTo(X(0),Y(0));
-      for(var i=0;i<=450;i++){
-        var d3 = i*10, cm3 = thickness(d3,ph);
-        g.lineTo(X(d3),Y(Math.max(0,cm3)));
+      // 逐像素包络：每列覆盖约 7.5 m，9.5 m 的 ripple 在这一尺度上是“带状抖动”
+      var lo = [], hi = [], mid = [], dLo = [], dHi = [];
+      for(var px=0; px<=P.w; px++){
+        var dc = px/P.w*4500, span = 4500/P.w, m = 1e9, M = -1e9, s = 0;
+        for(var k=0;k<5;k++){
+          var v = thickness(clamp(dc+(k-2)*span/4,0,4500), ph, ret);
+          if(v<m) m=v; if(v>M) M=v; s+=v;
+        }
+        lo.push(m); hi.push(M); mid.push(s/5);
       }
-      g.lineTo(X(4500),Y(0)); g.closePath();
+      function bandPath(){ g.beginPath(); for(var i2=0;i2<=P.w;i2++){ if(i2===0) g.moveTo(P.x+i2,Y(hi[i2])); else g.lineTo(P.x+i2,Y(hi[i2])); }
+        for(var i3=P.w;i3>=0;i3--) g.lineTo(P.x+i3,Y(Math.max(0,lo[i3]))); g.closePath(); }
+      bandPath();
       var grad = g.createLinearGradient(0,P.y,0,P.y+P.h);
-      grad.addColorStop(0,"rgba(223,233,244,.42)"); grad.addColorStop(1,"rgba(143,196,232,.06)");
+      grad.addColorStop(0,"rgba(223,233,244,.30)"); grad.addColorStop(1,"rgba(143,196,232,.05)");
       g.fillStyle = grad; g.fill();
       g.beginPath();
-      for(var j=0;j<=450;j++){
-        var d4 = j*10, cm4 = thickness(d4,ph);
-        if(j===0) g.moveTo(X(d4),Y(Math.max(0,cm4))); else g.lineTo(X(d4),Y(Math.max(0,cm4)));
-      }
+      for(var i4=0;i4<=P.w;i4++){ if(i4===0) g.moveTo(P.x+i4,Y(mid[i4])); else g.lineTo(P.x+i4,Y(mid[i4])); }
       g.strokeStyle = C.snow; g.lineWidth = 1.6; g.stroke();
 
-      // boundaries
-      [[150,"谷心雪埂 150 m"],[1900,"外缘开始收薄 1.9 km"],[4500,"盆地边界 4.5 km"]].forEach(function(b){
-        g.setLineDash([3,4]); g.strokeStyle = "rgba(255,183,77,.5)";
+      // 理想平地对照（retention = 1）
+      g.setLineDash([4,4]); g.beginPath();
+      for(var px2=0; px2<=P.w; px2++){
+        var dc2 = px2/P.w*4500, sp2 = 4500/P.w, s2 = 0;
+        for(var k2=0;k2<5;k2++) s2 += thickness(clamp(dc2+(k2-2)*sp2/4,0,4500), ph, 1);
+        if(px2===0) g.moveTo(P.x+px2,Y(s2/5)); else g.lineTo(P.x+px2,Y(s2/5));
+      }
+      g.strokeStyle = "rgba(179,157,219,.85)"; g.lineWidth = 1.3; g.stroke(); g.setLineDash([]);
+
+      // 边界
+      [[118,"细网格 118 m"],[1950,"edge 1.95 km"],[4500,"盆地 4.5 km"]].forEach(function(b){
+        g.setLineDash([3,4]); g.strokeStyle = "rgba(255,183,77,.45)";
         g.beginPath(); g.moveTo(X(b[0]),P.y); g.lineTo(X(b[0]),P.y+P.h); g.stroke(); g.setLineDash([]);
-        g.fillStyle = "rgba(255,183,77,.75)"; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
-        var tw2 = g.measureText(b[1]).width;
-        g.fillText(b[1], Math.min(X(b[0])+4, W-10-tw2), P.y+14);
+        g.fillStyle = "rgba(255,183,77,.75)"; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(b[1], Math.min(X(b[0])+3, P.x+P.w-70), P.y-6);
       });
 
-      // marker
-      var cm0 = thickness(d0,ph);
-      g.strokeStyle = C.accent; g.beginPath(); g.moveTo(X(d0),P.y); g.lineTo(X(d0),P.y+P.h); g.stroke();
+      // 观察点
+      var cm0 = thickness(d0,ph,ret);
+      g.strokeStyle = "rgba(79,195,247,.8)"; g.beginPath(); g.moveTo(X(d0),P.y); g.lineTo(X(d0),P.y+P.h); g.stroke();
       g.beginPath(); g.arc(X(d0),Y(Math.max(0,cm0)),4,0,Math.PI*2); g.fillStyle = C.accent; g.fill();
+
+      // 右：五项系数
       g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText(d0 + " m 处：" + cm0.toFixed(1) + " cm", Math.min(X(d0)+10,W-190), P.y+34);
-      g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("雪线以上高度权重在此简化为 1；真实值由 altitude = smoothstep(elev−220, elev−75, height) 决定", P.x, H-12);
+      g.fillText("观察点 " + d0 + " m 处的五项系数", BX, P.y+2);
+      var s0 = shape(d0,ph), e0 = edge(d0);
+      var rows = [
+        { k:"base",      v:BASE, max:1.05, c:C.ice,    note:"气候与高度" },
+        { k:"shape",     v:s0,   max:1.50, c:C.accent, note:"风积 deposit" },
+        { k:"coverage",  v:1,    max:1.00, c:C.good,   note:"雪线以上 260 m" },
+        { k:"edge",      v:e0,   max:1.00, c:C.warm,   note:"半径淡出" },
+        { k:"retention", v:ret,  max:1.00, c:C.violet, note:"坡面留存" }
+      ];
+      rows.forEach(function(r, i){
+        var y = P.y + 30 + i*36;
+        g.fillStyle = C.muted; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.k, BX, y);
+        g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.note, BX+74, y);
+        g.fillStyle = C.text; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(r.v.toFixed(2), BX+BW-30, y);
+        g.fillStyle = "rgba(26,38,50,.95)"; g.fillRect(BX, y+6, BW, 7);
+        g.fillStyle = r.c; g.fillRect(BX, y+6, BW*clamp(r.v/r.max,0,1), 7);
+      });
+      var prod = BASE*s0*1*e0*ret*100;
+      g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("乘积 → 厚度 " + prod.toFixed(1) + " cm", BX, P.y+30+5*36+6);
+      g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("曲线抖动：9.5 m 的 ripple；包络：51 m 的 drift 与 1.95 km 的 edge", BX, H-12);
     }
-    ep.addEventListener("input",draw); ed.addEventListener("input",draw);
+    ep.addEventListener("input",draw); er.addEventListener("input",draw); ed.addEventListener("input",draw);
     draw();
   })();
 
@@ -1398,6 +1651,8 @@ if (sample("cached") != reference)
     var cv = document.getElementById("d3"); if(!cv) return;
     var o = fit(cv), g = o.g, W = o.W, H = o.H;
     var btnP = document.getElementById("d3p"), btnR = document.getElementById("d3r"), stat = document.getElementById("d3s");
+    var ex = document.getElementById("d3x"), et = document.getElementById("d3t");
+    var op = document.getElementById("d3xo"), ot = document.getElementById("d3to");
     var P = { x:62, y:40, w:420, h:230 };
     var T = 1.6, t = 0, playing = true, last = 0;
 
@@ -1408,46 +1663,51 @@ if (sample("cached") != reference)
       return lerp(0.24, 0.30, smooth((tt-1.02)/0.58));
     }
     function simulate(tt){
+      var powder = +ex.value, thick = +et.value;
+      var cap = thick*(0.40 + 0.23*powder);                 // thickness 封顶
       var planted = false, plantedAt = 0, depth = 0, sink = 0, prev = clr(0), powderAt = -1, plantAt = -1;
       var steps = Math.max(1, Math.round(tt*60));
       for(var i=1;i<=steps;i++){
         var now = i/60, c = clr(now), rise = (c - prev)*60;
-        if(planted && c > 0.105){
-          if(rise > 0.27 && now - plantedAt > 0.035) powderAt = now;
+        if(planted && c > 0.083){
+          if(rise > 0.11 && now - plantedAt > 0.028 && c > Math.max(0.043, 0.025)) powderAt = now;
           planted = false;
         }
-        if(!planted && c <= 0.063 && c > -0.23){
+        if(!planted && c <= 0.063 && c > -0.23 && rise <= 0.10){
           planted = true; plantedAt = now; plantAt = now;
-          depth = Math.min(0.235, 0.147 + 0.036*clamp(-rise/0.8,0,1));
+          var weight = 0.138 + 0.085*powder + 0.036*clamp(-rise/0.8,0,1);
+          depth = Math.min(weight, cap);
         }
         if(planted){
-          var lf = 0.24 + 0.76*smooth((now - plantedAt)/0.115);
+          var dur = 0.065 + 0.37*depth;                     // 加载时长随深度变长
+          var lf = 0.20 + 0.80*smooth((now - plantedAt)/dur);
           sink = Math.max(0, c + depth*lf);
         } else {
           sink *= Math.exp(-(1/60)*23);
         }
         prev = c;
       }
-      return { sink:sink, depth:depth, planted:planted, powderAt:powderAt, plantAt:plantAt };
+      return { sink:sink, depth:depth, planted:planted, powderAt:powderAt, plantAt:plantAt, cap:cap };
     }
     function X(tt){ return P.x + (tt/T)*P.w; }
     function Y(v){ return P.y + P.h - (v/0.32)*P.h; }
 
     function draw(){
       var s = simulate(t), c = clr(t);
-      frame(g,W,H,"脚掌状态机：离地间隙与压入深度");
+      op.textContent = (+ex.value).toFixed(2); ot.textContent = (+et.value).toFixed(2) + " m";
+      frame(g,W,H,"脚掌状态机：离地间隙与压入深度（powder = " + (+ex.value).toFixed(2) + "，雪层 " + (+et.value).toFixed(2) + " m）");
       // bands
       g.fillStyle = "rgba(255,123,123,.10)"; g.fillRect(P.x, Y(0.063), P.w, Y(0)-Y(0.063));
       g.strokeStyle = "rgba(255,123,123,.55)"; g.setLineDash([4,4]);
       g.beginPath(); g.moveTo(P.x,Y(0.063)); g.lineTo(P.x+P.w,Y(0.063)); g.stroke();
       g.strokeStyle = "rgba(255,183,77,.6)";
-      g.beginPath(); g.moveTo(P.x,Y(0.105)); g.lineTo(P.x+P.w,Y(0.105)); g.stroke();
+      g.beginPath(); g.moveTo(P.x,Y(0.083)); g.lineTo(P.x+P.w,Y(0.083)); g.stroke();
       g.setLineDash([]);
       axis(g,P.x,P.y+P.h,P.x+P.w,P.y);
       g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("0.00", 30, Y(0)+4); g.fillText("0.105", 24, Y(0.105)+4); g.fillText("0.30 m", 18, Y(0.30)+4);
-      g.fillText("落地 0.063", P.x+4, Y(0.063)-6);
-      g.fillText("释放 0.105", P.x+4, Y(0.105)-6);
+      g.fillText("0.00", 30, Y(0)+4); g.fillText("0.083", 24, Y(0.083)+4); g.fillText("0.30 m", 18, Y(0.30)+4);
+      g.fillText("落地 0.063", P.x+P.w-64, Y(0.063)+16);
+      g.fillText("释放 0.083", P.x+P.w-64, Y(0.083)-6);
       g.fillText("t →", P.x+P.w-18, P.y+P.h+16);
 
       // clearance curve
@@ -1485,7 +1745,7 @@ if (sample("cached") != reference)
       g.fillStyle = C.accent; g.fillRect(P.x+86, H-22, 16, 3); g.fillStyle = C.muted; g.fillText("压入深度 sink", P.x+108, H-16);
 
       // side view
-      var bx = 540, gw = 470, base = 266, scale = 400, pen = Math.max(0, s.sink - c);
+      var bx = 540, gw = 470, base = 170, scale = 210, pen = Math.max(0, s.sink - c);
       g.fillStyle = C.muted; g.font = "12px 'Microsoft YaHei',system-ui,sans-serif";
       g.fillText("侧视：离地间隙 / 雪面压痕（纵向 ×1）", bx, 40);
 
@@ -1493,7 +1753,7 @@ if (sample("cached") != reference)
       g.setLineDash([3,5]); g.strokeStyle = "rgba(143,196,232,.30)"; g.lineWidth = 1;
       g.beginPath(); g.moveTo(bx, base); g.lineTo(bx+gw, base); g.stroke(); g.setLineDash([]);
       g.fillStyle = "rgba(143,196,232,.62)"; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("未变形雪面", bx, base+16);
+      g.fillText("未变形雪面", bx+gw-70, base-8);
 
       var cx = bx + gw*0.5;
       function surfY(xp){
@@ -1540,7 +1800,8 @@ if (sample("cached") != reference)
         g.fillText("压入 " + (pen*100).toFixed(1) + " cm", px2+6, base + pen*scale + 14);
       }
       g.fillStyle = C.dim; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("depth = " + (s.depth*100).toFixed(1) + " cm（随下落速度变化）；凹坑两侧的埂来自被挤出的雪", bx, H-16);
+      g.fillText("depth = " + (s.depth*100).toFixed(1) + " cm（powder 越大越深）", bx, 250);
+      g.fillText("上限 thickness·(.40+.23·powder) = " + (s.cap*100).toFixed(1) + " cm", bx, 268);
 
       stat.textContent = "t = " + t.toFixed(2) + " s   " + (s.planted ? "已踩实" : "离地");
     }
@@ -1555,6 +1816,8 @@ if (sample("cached") != reference)
       playing = !playing; btnP.classList.toggle("on", playing); btnP.textContent = playing ? "播放" : "暂停";
     });
     btnR.addEventListener("click", function(){ t = 0; last = 0; playing = true; btnP.classList.add("on"); btnP.textContent = "播放"; });
+    if(ex) ex.addEventListener("input", function(){ draw(); });
+    if(et) et.addEventListener("input", function(){ draw(); });
     draw();
     requestAnimationFrame(tick);
   })();
@@ -1881,6 +2144,7 @@ if (sample("cached") != reference)
     var bA = document.getElementById("d6a"), bB = document.getElementById("d6b"),
         bR = document.getElementById("d6r"), stat = document.getElementById("d6s");
     var thrown = false, age = 0, playing = true, last = 0, seed = 12345;
+    var POWDER = 0.62;                       // 与 1.3 节代表值一致
 
     function rnd(){
       seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
@@ -1890,18 +2154,22 @@ if (sample("cached") != reference)
     var puffs = [];
     function build(){
       puffs = []; seed = 987654321;
-      var count = thrown ? 19 : 12;
-      for(var i=0;i<count;i++){
-        var dust = i < (thrown ? 7 : 5);
+      var dustCount = Math.floor((thrown ? 11 : 7)*POWDER) + 2;   // 粉尘数与 powder 挂钩
+      var clods = thrown ? 13 : 7;
+      for(var i=0;i<dustCount+clods;i++){
+        var dust = i < dustCount;
         var phase = rnd(), speed = 0.18 + 0.59*rnd(), lateral = rnd()*2 - 1;
-        var life = dust ? (0.36 + 0.29*rnd()) : (0.21 + 0.29*rnd());
+        var life = dust ? (0.38 + 0.25*rnd()) : (0.19 + 0.28*rnd());
         puffs.push({ dust:dust, phase:phase, speed:speed, lateral:lateral, life:life,
+                     delay:(dust ? 0.046 : 0.024)*rnd(),
                      side: (thrown ? (i%2 ? 1 : -1) : 0) });
       }
       age = 0;
     }
     function draw(){
-      frame(g,W,H, (thrown ? "侧向蹬雪：19 片（含 7 片粉尘）" : "脚掌起跳：12 片（含 5 片粉尘）"));
+      var dustCount = Math.floor((thrown ? 11 : 7)*POWDER) + 2;
+      frame(g,W,H, (thrown ? "侧向蹬雪：" : "脚掌起跳：") + (dustCount + (thrown ? 13 : 7)) +
+            " 片（含 " + dustCount + " 片粉尘）· powder = " + POWDER.toFixed(2));
       var base = 158, cx = 520, s = 520, ampY = 1.30;
       g.strokeStyle = C.line; g.beginPath(); g.moveTo(80, base); g.lineTo(960, base); g.stroke();
       g.fillStyle = "rgba(223,233,244,.07)";
@@ -1914,21 +2182,21 @@ if (sample("cached") != reference)
 
       var alive = 0;
       puffs.forEach(function(p){
-        var t = age;
+        var t = age - p.delay;
         var progress = t/p.life;
-        if(progress >= 1) return;
-        var rise = p.dust ? ((0.32 + 0.33*p.phase)*t - 0.46*t*t)
-                          : ((0.64 + 0.54*p.phase)*t - 2.4*t*t);
+        if(progress <= 0 || progress >= 1) return;
+        var rise = p.dust ? ((0.26 + 0.40*p.phase)*t - 0.44*t*t)
+                          : ((0.86 + 0.70*p.phase)*t - 3.85*t*t);
         var plume = rise * (thrown ? 1.40 : 1.0);
         if(plume < -0.016) return;
-        var spread = (0.07 + t*p.speed)*p.lateral + (thrown ? p.side*(0.035 + t*(0.56 + 0.75*p.phase)) : 0);
+        var spread = (0.07 + t*p.speed)*p.lateral + (thrown ? p.side*(0.025 + t*(0.50 + 0.82*p.phase)) : 0);
         var x = cx + spread*s;
         var y = base - plume*s*ampY;
-        var wdt = (p.dust ? (0.10 + (0.18 + 0.12*p.phase)*progress) : (0.008 + 0.018*p.phase))*1.03;
+        var wdt = (p.dust ? (0.064 + (0.19 + 0.13*p.phase)*progress) : (0.009 + 0.025*p.phase))*1.03;
         var hgt = wdt * (p.dust ? 0.78 + 0.3*p.phase : 0.48 + 0.34*p.phase);
-        var onset = Math.min(1, t/(p.dust ? 0.045 : 0.016));
+        var onset = Math.min(1, t/(p.dust ? 0.063 : 0.013));
         var fade = 1 - progress;
-        var op = onset*fade*fade*0.86*(p.dust ? 0.31 : 0.92);
+        var op = onset*fade*fade*0.92*(p.dust ? (0.25 + 0.29*POWDER) : 0.96);
         alive++;
         g.beginPath();
         g.ellipse(x, y, Math.max(0.6, wdt*s*0.5), Math.max(0.6, hgt*s*0.5), 0, 0, Math.PI*2);
@@ -1936,11 +2204,11 @@ if (sample("cached") != reference)
                              : "rgba(255,255,255," + op.toFixed(3) + ")";
         g.fill();
       });
-      if(age > 0.60){ build(); }
+      if(age > 0.62){ build(); }
       g.fillStyle = C.dim; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
       g.fillText("纵向放大 ×1.30 便于观察", 690, 58);
       g.fillText("alpha = onset·(1−progress)²·strength·k", 690, 80);
-      g.fillText("k = dust 0.31 / 块 0.92", 690, 100);
+      g.fillText("k = dust 0.25+0.29·powder / 块 0.96", 690, 100);
       g.fillText("软深度窗口 dust 0.11 / 块 0.033", 690, 124);
       stat.textContent = "存活 " + alive + " / " + puffs.length + " 片  t = " + age.toFixed(2) + " s（0.35× 慢放）";
     }
@@ -1962,6 +2230,7 @@ if (sample("cached") != reference)
     var c9 = document.getElementById("d9"), c11 = document.getElementById("d11");
     if(!c9 && !c11) return;
     var ROCK = [.32,.346,.371];
+    var compOn9 = true;                        // D9 的“压实色”开关
 
     function snowColor(patch){
       return [lerp(.835,.967,patch), lerp(.875,.983,patch), lerp(.916,.997,patch)];
@@ -1985,10 +2254,14 @@ if (sample("cached") != reference)
       var packed = 1 - smoothstep(0.55, 1.05, Math.abs(x-4));
       var eff = mode === "old" ? raw : raw*(1 - .87*packed);
       var snowW = 1 - smoothstep(.10, .38, eff);
+      // 压实量：与 renderer_snow.inl 的 compression = 112·clamp((−h−.012)/.14) 同构
+      var q = (mode === "old" || !compOn9) ? 0 : clamp((-prof(x) - .012)/.14, 0, 1);
       var sc = snowColor(0.45);
+      sc = [lerp(sc[0], sc[0]*.71, .83*q), lerp(sc[1], sc[1]*.79, .83*q), lerp(sc[2], sc[2]*.88, .83*q)];
+      var rough = lerp(lerp(.74,.88,snowW), .60, .65*q*snowW);
       return {
         alb:[lerp(ROCK[0],sc[0],snowW), lerp(ROCK[1],sc[1],snowW), lerp(ROCK[2],sc[2],snowW)],
-        rough: lerp(.74,.87,snowW), snowW:snowW, deg:Math.atan(Math.abs(s.dh))*180/Math.PI
+        rough:rough, snowW:snowW, comp:q, deg:Math.atan(Math.abs(s.dh))*180/Math.PI
       };
     }
     function sunDir(deg){ var e = deg*Math.PI/180; return [-Math.cos(e), Math.sin(e)]; }
@@ -2094,6 +2367,7 @@ if (sample("cached") != reference)
       var g9 = fit(c9), ga = g9.g, W9 = g9.W, H9 = g9.H;
       var ea = document.getElementById("d9a"), ed = document.getElementById("d9d");
       var oa = document.getElementById("d9ao"), od = document.getElementById("d9do");
+      var bc = document.getElementById("d9c");
       function draw9(){
         var deg = +ea.value, dep = +ed.value;
         oa.textContent = deg + "°"; od.textContent = dep.toFixed(0) + " cm";
@@ -2135,7 +2409,11 @@ if (sample("cached") != reference)
         label(ga, 56, H9-20, "虚线 = 未被踩过的雪面 (h = 0)；光源自左上 60°，纵向放大 ×1.6；剖面光照为解析简化（单向太阳 + 沿光线求交），非引擎截图", C.dim, 11);
         label(ga, 56, H9-5, "为了看清材质本身的差异，本图环境项用 0.40（真实值 0.12，见 6.4）；旧/新两块除坡度衰减外完全一致", C.dim, 11);
       }
-      ea.addEventListener("input", draw9); ed.addEventListener("input", draw9); draw9();
+      ea.addEventListener("input", draw9); ed.addEventListener("input", draw9);
+      if(bc) bc.addEventListener("click", function(){
+        compOn9 = !compOn9; bc.classList.toggle("on", compOn9); draw9();
+      });
+      draw9();
     }
 
     /* ---- D11 : snowFill 关 / 开 / 差值 ---- */
@@ -2198,21 +2476,24 @@ if (sample("cached") != reference)
       var ice = iceCol(patch);
       var wOld = clamp(.19 + .47*blueIce + .22*.2, 0, 1);
       var wNew = clamp(.45*blueIce + .13*.2, 0, 1);
+      var pwd = newPowder(patch);
+      var compressed = [pwd[0]*.71, pwd[1]*.79, pwd[2]*.88];
       var items = [
         { alb: oldPowder(patch),               t:"旧粉雪",        s:"t = .29+.58·patch", note:"alb " + oldPowder(patch).map(function(v){return v.toFixed(2);}).join("/") },
-        { alb: newPowder(patch),               t:"新粉雪",        s:"t = patch",          note:"alb " + newPowder(patch).map(function(v){return v.toFixed(2);}).join("/") },
-        { alb: mix(newPowder(patch), ice, wOld), t:"雪→冰（旧）", s:"权重 " + wOld.toFixed(2), note:"t = .19+.47·bI+.22·esc" },
-        { alb: mix(newPowder(patch), ice, wNew), t:"雪→冰（新）", s:"权重 " + wNew.toFixed(2), note:"t = .45·bI+.13·esc" },
-        { alb: ROCK,                           t:"裸岩",          s:"参考",               note:"alb .32/.35/.37" }
+        { alb: pwd,                            t:"新粉雪",        s:"t = patch",          note:"alb " + pwd.map(function(v){return v.toFixed(2);}).join("/") },
+        { alb: mix(pwd, ice, wOld),            t:"雪→冰（旧）",   s:"权重 " + wOld.toFixed(2), note:"t = .19+.47·bI+.22·esc" },
+        { alb: mix(pwd, ice, wNew),            t:"雪→冰（新）",   s:"权重 " + wNew.toFixed(2), note:"t = .45·bI+.13·esc" },
+        { alb: mix(mix(pwd, ice, wNew), compressed, .83), t:"压实雪", s:".83·compression", note:"混向 powder×(.71/.79/.88)" },
+        { alb: ROCK,                           t:"裸岩",          s:"参考",               note:"alb .32/.35/.37", rock:true }
       ];
-      var w = 168, gap = 22, x = 40, y = 62, hh = 104;
+      var w = 144, gap = 14, x = 34, y = 62, hh = 104;
       function enc(v){ return Math.round(clamp(Math.pow(v, 1/2.2), 0, 1)*255); }
       items.forEach(function(it, i){
         var L = lit(it.alb);
         g.fillStyle = "rgb(" + enc(it.alb[0]) + "," + enc(it.alb[1]) + "," + enc(it.alb[2]) + ")";
         g.fillRect(x, y, w, hh);
-        g.strokeStyle = i === 0 ? "rgba(255,183,77,.55)" : (i === 4 ? "rgba(255,123,123,.45)" : "rgba(79,195,247,.35)");
-        g.lineWidth = i === 0 || i === 4 ? 1.6 : 1;
+        g.strokeStyle = i === 0 ? "rgba(255,183,77,.55)" : (it.rock ? "rgba(255,123,123,.45)" : "rgba(79,195,247,.35)");
+        g.lineWidth = i === 0 || it.rock ? 1.6 : 1;
         g.strokeRect(x+.5, y+.5, w, hh);
         g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
         g.fillText(it.t, x, y-22);
@@ -2239,12 +2520,12 @@ if (sample("cached") != reference)
         g.fillStyle = C.dim; g.fillText(t.toFixed(1), xx-8, ay+17);
       }
       g.fillStyle = C.warm; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
-      g.fillText("powder 门槛 .46 → .81（min 通道）", ax0 + .46*(ax1-ax0) + 8, ay-8);
+      g.fillText("snowFill 的 powder 遮罩门槛：.46 → .81（按 min 通道）", ax0 + .46*(ax1-ax0) + 8, ay+34);
       items.forEach(function(it, i){
         var mn = Math.min(it.alb[0], Math.min(it.alb[1], it.alb[2]));
         var xx = ax0 + mn*(ax1-ax0);
         g.beginPath(); g.arc(xx, ay-24 - (i%2)*0, 4.5, 0, Math.PI*2);
-        g.fillStyle = i === 4 ? "rgba(255,123,123,.95)" : (i === 0 ? C.warm : C.accent);
+        g.fillStyle = it.rock ? "rgba(255,123,123,.95)" : (i === 0 ? C.warm : C.accent);
         g.fill();
         g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
         g.fillText(mn.toFixed(2), xx-10, ay-32);
