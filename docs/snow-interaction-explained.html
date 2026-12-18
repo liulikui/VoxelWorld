@@ -645,10 +645,23 @@ alpha = max(alpha, round(224 * clamp(|h| / .035)))                 // 压实度�
   <h2><span class="no">6</span>雪地着色：让渲染器“认出这是被压实的雪”</h2>
 
   <p>
-    几何压痕做好之后，还有一个更隐蔽的问题：<b>雪被压实后，坡度和法线变了</b>。
-    生态地表的材质是按“坡度 + 高度 + 斑块噪声”在草甸 / 碎石 / 裸岩 / 雪冰四层之间混合的。
-    压在雪槽侧壁上的面，坡度会比原来陡得多，于是材质系统会判定“这是裸岩”，
-    结果一条雪槽的两壁变成了灰褐色——几何是对的，颜色是错的。
+    几何压痕做完，雪面已经能凹下去了，但打开画面会看到第二种错误，而且它比几何错更刺眼：
+    <b>雪槽的两壁是灰褐色的</b>，像是把雪壳刨开、露出下面的冻土。几何完全正确——凹陷的形状、雪埂的高度都对，
+    错的是颜色。
+  </p>
+
+  <p>
+    原因在材质系统的工作方式。生态地表的材质不做“这是什么”，它做“这里有多陡”：
+    拿世界法线和星球径向的夹角算一个坡度值，再按“坡度 + 高度 + 斑块噪声”在草甸 / 碎石 / 裸岩 / 雪冰四层之间加权混合。
+    逻辑本身很合理——真实山坡上，陡的地方确实存不住雪。问题在于，<b>压实雪把原本平坦的雪面推成了陡面</b>：
+    一条 23.5 cm 深的雪槽，两侧壁的坡度轻松到 40° 以上，早就越过了“雪 → 岩”的混合带。
+    于是材质系统忠实地报告“这里是裸岩”，渲染器就给它涂上了岩石色。
+  </p>
+
+  <p>
+    这也解释了为什么这个 bug 只在有交互之后才出现：没有压痕的时候，雪谷的地形是一片缓坡，
+    坡度始终落在雪的那一侧，没人会去检查“陡坡该不该还是雪”。
+    本节剩下的四小节，就是把这句“雪被压陡了，但它仍然是雪”拆成四个可以分别验证的改动。
   </p>
 
   <h3>6.1 packedSnow：先把“压实度”接进材质函数</h3>
@@ -676,6 +689,51 @@ layerAo(w) = .14;                              // 原 .32，雪面几乎不产�
 color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受宏观起伏压暗</code></pre>
 
   <p>
+    <b>第一件事是把坡度惩罚的权重交出来。</b>乘上去的 <code>(1 - .87*packedSnow)</code> 是一个从 1 到 0.13 的衰减：
+    <code>packedSnow = 1</code> 时，压实雪面上的坡度只按 13% 计。这个数字要读成“<b>压得越实，越不相信坡度</b>”：
+    被脚踩过、被推挤过的雪是烧结在一起的，它不会像新雪那样顺着陡面滑落，形状能留住。
+    0.87 不是随手取的——取 1.0（完全不看坡度）会把靠近崖壁的雪也一并算成满雪权重，压痕边界会漫上岩壁，
+    因为那一带 <code>packedSnow</code> 也会拿到非零值；留 13% 是为了在“压实雪不当岩”与“压痕边缘不至于越界”之间留一档余量。
+  </p>
+
+  <p>
+    <b>第二件事是让压痕自己带雪权重。</b><code>max(.98*packedSnow, ...)</code> 里的 0.98 保证了只要有压实标记，
+    雪权重几乎必然接近满值——它不依赖气候沉积、不依赖斑块噪声，所以在暴露出岩石的山脊上开一条雪槽，
+    槽壁依然是雪。右边的 <code>deposit</code> 分支同时保留，用来管那些没有人踩过的自然雪面。
+  </p>
+
+  <p>
+    <b>第三件事是把雪层的表面细节参数单独换一套。</b>压实雪的微观几何和松雪不是一个东西：
+    它更平（法线扰动 0.42 → 0.29）、更哑（粗糙度固定 0.50，而不是跟着材质图集的 alpha 走）、
+    缝隙暗部更弱（AO 0.32 → 0.14），并且更少被宏观起伏压暗（<code>reliefTone</code> 只按 36% 参与）。
+    这四项里任何一项留着旧值，压痕在光照下都会显得“像石膏倒模”——形状在，但表面没有任何属于自己的质感。
+  </p>
+
+  <p>
+    下面这张对比图把差异收在一个变量上：<b>同一条雪槽、同样的光和遮蔽，只改“坡度是否被压实度衰减”</b>。
+    为了让差异只来自这一处，图里省掉了气候沉积与斑块噪声，材质权重取
+    <code>snow = 1 − smoothstep(.10, .38, slope)</code>，其中 slope 在“上”一半是原始坡度、在“下”一半乘上
+    <code>(1 − .87·packedSnow)</code>（槽内 <code>packedSnow = 1</code>）。
+    每块图下面还有一条 <b>albedo 色带</b>：它不受光，直接把每个位置被判成的材质颜色画出来，所以“两壁到底被判成什么”一眼可读，不会被明暗掩盖。
+    这张图是<b>示意</b>，不是引擎截图：槽壁取直壁（真实地形是曲面），混合公式也比这复杂，
+    但差异的方向与量级就来自那一个乘法。
+  </p>
+
+  <div class="stage">
+    <canvas class="cv" id="d9" data-w="1040" data-h="392" width="1040" height="392"></canvas>
+    <div class="ctrl">
+      <label>槽壁坡度 <input type="range" id="d9a" min="18" max="58" step="1" value="42"><output id="d9ao">42°</output></label>
+      <label>槽深 <input type="range" id="d9d" min="10" max="32" step="1" value="23"><output id="d9do">23 cm</output></label>
+    </div>
+    <p class="cap">
+      上：<b>旧规则</b>——坡度原样进入材质混合，两壁越过“雪→岩”混合带，albedo 色带上两条灰带就是被判定成裸岩的部分。
+      下：<b>新规则</b>——同样的坡度被 <code>packedSnow</code> 衰减到 13%，两壁的色带变成白色，只剩槽底因遮蔽略暗。
+      拖动坡度滑块到 50° 以上，上图的两条灰带会明显变宽、变深，下图几乎不动——这就是“压得越实，越不相信坡度”的字面效果。
+      橙色虚线把两壁位置从上图贯穿到下图，方便逐段对照。
+    </p>
+  </div>
+
+  <p>
     <code>smoothstep(.025,.88,deposit)</code> 的对比度提升是这一版对“沉积雪”的第二次调整：
     原来雪线附近会有一大片 30%–60% 的“脏雪灰”，提升对比后要么干净地是雪、要么干净地是岩，
     边界更像真实的雪线，而不是一层灰雾。
@@ -687,9 +745,44 @@ color *= lerp(clamp(reliefTone,.72,1.30), 1, .36 * weights.w);  // 雪层少受�
 const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment));  // 旧：.19+.47*blueIce+.22*escarpment</code></pre>
 
   <p>
-    粉雪基色被整体提亮、蓝冰权重被压低。原因很直接：新雪的反照率极高（可见光 0.8–0.9），
-    如果基色还停在 0.7 左右，压痕的高光与雪埂的暗面就没有对比空间，看起来像石膏。
+    上一小节解决的是“该不该算雪”，这一小节解决“算成多亮的雪”。两个颜色的改动方向相反：粉雪基色往上提，
+    蓝冰权重往下压。
   </p>
+
+  <p>
+    <b>粉雪为什么要提亮到 0.835 以上。</b>新雪的反照率在可见光波段是 0.8–0.9，几乎是自然界最亮的漫反射面。
+    旧基色停在 0.705–0.887，如果直接套现在的曝光，雪面会被压到中灰，
+    于是压痕的两个关键读数都消失了：雪埂朝光的一面亮不上去，槽壁的暗面也暗不下来——
+    明暗差被压缩在很窄的一段里，整体看起来像石膏雕的，而不是雪。把基色抬到 0.835–0.997 之后，
+    同一曝光下雪面落在 0.83 以上，雪埂与槽壁之间才重新有了两档以上的分离。
+  </p>
+
+  <p>
+    <b>蓝冰为什么要压低权重。</b>旧公式 <code>.19 + .47*blueIce + .22*escarpment</code> 的问题是常数项太高：
+    即使 <code>blueIce = 0</code>、脚下没有任何冰，雪面也已经带着 19% 的冰色，再加上陡壁的
+    <code>escarpment</code> 项，一条雪槽的两壁会自然偏向青蓝——看起来像脏了，而不像雪。
+    新公式改成 <code>saturate(.45*blueIce + .13*escarpment)</code>：<b>没有冰就不给冰色</b>，
+    常数项彻底消失，冰色只在真的冰面上出现。
+  </p>
+
+  <div class="stage">
+    <canvas class="cv" id="d10" data-w="1040" data-h="330" width="1040" height="330"></canvas>
+    <div class="ctrl">
+      <label>斑块噪声 patch <input type="range" id="d10p" min="0" max="1" step="0.02" value="0.45"><output id="d10po">0.45</output></label>
+      <label>blueIce <input type="range" id="d10b" min="0" max="1" step="0.02" value="0.5"><output id="d10bo">0.50</output></label>
+    </div>
+    <p class="cap">
+      五块色板。色块本身是<b>材质 albedo 的 sRGB 编码</b>（不含光照），所以可以直接拿去对常量表；
+      色块下面的“受光”数字，才是这块面在同一光照下最终显示成什么颜色。
+      第 1–2 块是粉雪：旧公式（<code>t = .29+.58·patch</code>）与新公式（<code>t = patch</code>）——注意旧公式在
+      <code>patch = 0</code> 时也已经有 29% 的白，所以它的“最暗雪”其实并不暗。
+      第 3–4 块是同一份雪按旧、新权重混出的冰色：<code>blueIce = 0.5</code> 时旧权重要到 0.47、新权重只有 0.25，
+      而把 <code>blueIce</code> 拖到 0，旧公式仍会留下 0.19 的常数冰色、新公式归零。
+      第 5 块是裸岩，作为参照。
+      下面的刻度把每块色板的 <b>min 通道</b> 标在同一根反照率轴上，并画出 6.4 节 snowFill 的 0.46 门槛——
+      岩石明确落在门槛之下，而雪（无论新旧）都稳稳在门槛之上。
+    </p>
+  </div>
 
   <h3>6.3 雪松：把“枝上积雪”写进顶点着色器</h3>
 
@@ -704,14 +797,37 @@ const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment)
 }</code></pre>
 
   <p class="sub">
-    用 <code>n.z</code>（局部上方向）而不是世界径向，是为了让“积雪”跟着树自己的姿态走；
-    叠一点噪声是为了让雪在枝上断续，而不是给整棵树刷一层白漆。
+    用 <code>n.z</code>（局部上方向）而不是世界径向，是为了让“积雪”跟着树自己的姿态走——
+    风吹歪的树，雪也歪着堆；如果用世界径向，树枝上的雪会指向天空，看起来像贴上去的。
+    叠一点噪声是为了让雪在枝上断续，而不是给整棵树刷一层白漆；
+    <code>sheltered * .91</code> 留了 9% 的余量，让底下的针叶色透出来，雪才不是一层壳。
+  </p>
+
+  <p>
+    <code>snowyPine</code> 不是渲染期判出来的，而是<b>种树的时候就决定好的</b>。
+    <code>ecology.cpp</code> 在雪谷范围内（离雪谷中心 <code>snowBasinRadius</code> 以内）、
+    雪线以上 35–540 m、气温 −18…2 °C 的松树上打一个标记：
+    <code>shade = 131072 + round(255·rand)</code>——高位 <code>0x20000</code> 是位标，低字节仍然留给那棵树的随机明暗。
+    一个整数同时带了“这是雪松”和“它有多亮”，不需要额外的属性通道。
+  </p>
+
+  <p>
+    <code>color.a &lt; 253/255</code> 这个条件更值得解释，它是这套顶点色编码里的一个约定：
+    alpha 被复用成“面类型”标签，251 写岩石、252 写实心叶片，253 及以上留给树干这类非叶片面
+    （像素着色器正是用 <code>alpha &lt; 253/255</code> 来判断一片面是不是叶片）。
+    所以这次积雪只刷在针叶上，树干依旧是深褐色——真实感主要来自这个区分，
+    否则整棵树连主干一起变白，立刻变成雪人。
+  </p>
+
+  <p class="sub">
+    顺带说清成本：这条改动完全在顶点着色器里，没有新增 draw call、没有新增材质、没有贴图或粒子资源。
+    代价只有一个 <code>smoothstep</code> 加一次噪声采样，换来一片雪谷里有积雪的松林。
   </p>
 
   <h3>6.4 snowFill：雪坑底为什么不能是黑的</h3>
 
   <p>
-    这是这次改动里唯一真正动了“光照”的地方，也是很容易被误记成“大气 shader 改了”的那处。
+    这是这次改动里唯一真正动了“光照”的地方，也是最容易被归错文件的一处（原因见本节末尾）。
     延迟着色里，漫反射只有 <code>albedo × 0.12</code> 的环境项加上被阴影衰减的直射光：
   </p>
 
@@ -719,8 +835,10 @@ const float3 snowTint = lerp(powder, ice, saturate(.45*blueIce + .13*escarpment)
 if (terrain &amp;&amp; preset == Ecology &amp;&amp; !lodTint) radiance += snowFill(relative, normal, albedo, roughness, shadow);</code></pre>
 
   <p>
-    在雪槽里，直射光被槽壁挡掉，<code>shadow ≈ 0</code>，于是只剩 12% 的 albedo——雪会变成深灰蓝色。
-    但真实的雪是强多次散射体：四周的雪面、天空、甚至同一片雪的槽壁都在往坑里灌光。
+    在雪槽里，直射光被槽壁挡掉，<code>shadow ≈ 0</code>，于是只剩 12% 的 albedo——雪会变成深灰蓝色，
+    而旁边的雪埂仍然是亮的，同一片雪上出现一条根本不存在的灰带。这不是曝光问题，也不是后处理能救的：
+    它的根源是“雪只按漫反射表面处理”，而真实的雪是<b>强多次散射体</b>：
+    四周的雪面、天空、甚至同一片雪槽的槽壁都在往坑里灌光，坑底本来就该是偏冷的白，而不是灰。
     <code>snowFill</code> 就是这条“灌进来的光”：
   </p>
 
@@ -731,9 +849,26 @@ float3 scatter = lerp(float3(.29,.38,.49), float3(.09,.115,.16), saturate(shadow
 return albedo * scatter * (powder * day * hemi);</code></pre>
 
   <p>
+    四项乘在一起，每一项都在回答一个问题：<b>这块面会不会散射环境光</b>（<code>powder</code>）、
+    <b>现在是不是白天、太阳够不够高</b>（<code>day</code>）、<b>它朝着天空还是朝着槽壁</b>（<code>hemi</code>）、
+    <b>它自己有多暗、周围有多少光可借</b>（<code>scatter</code>）。
+    最后一乘是 <code>albedo</code> 而不是常数，这一点很关键：补光是<b>被雪面反射出来的</b>，
+    它必须正比于这块面的反照率，否则岩石槽壁也会被补亮，或者雪坑亮得超过被太阳直射的雪埂——两种都是假的。
+  </p>
+
+  <p>
+    <code>scatter</code> 随 <code>shadow</code> 从 (0.29, 0.38, 0.49) 线性降到 (0.09, 0.115, 0.16)，
+    也就是<b>被遮得越死，补进来的光越弱、越冷</b>。这是刻意的：坑底不能补到和外面一样亮，
+    否则雪槽会失去纵深，看起来像贴上去的浅浮雕。经验值是让补光把坑底抬回“比四周暗一档、但仍然是白色”的位置。
+  </p>
+
+  <p>
     <b>两个遮罩决定了它只对雪生效：</b>颜色必须足够亮（min 通道 &gt; 0.46）且足够哑（roughness &gt; 0.46）。
     裸岩（0.32 / 0.74）、草（0.12–0.3 / 0.9）都不会被误点亮；而雪在材质图集里的 albedo 也满足这个范围，
     所以图集路径（<code>atlasResolvePS</code> 回落到 <code>evaluateSurfaceGrad</code>）同样有效。
+    换句话说，<code>snowFill</code> 没有“这是雪”的显式知识，它靠的是雪在物理上必然同时满足的两个特征：
+    亮、且哑。<span class="tag warn">代价</span>白色石灰岩若被调得足够亮、足够哑，理论上也会被补亮——
+    实际项目中它的 albedo 落在 0.32 附近，离 0.46 门槛很远，所以没有触发。
   </p>
 
   <div class="callout">
@@ -760,6 +895,28 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
     <p class="cap">用真实公式算的三块雪面：<b>阳光下的雪</b>、<b>槽底阴影（无补光）</b>、<b>槽底阴影 + snowFill</b>。
       下面的数字是线性辐射亮度（曝光前）。可以看到补光把“死灰”拉回到与四周雪面接近的冷白色，
       而裸岩因为不满足 powder 遮罩，几乎不受影响。</p>
+  </div>
+
+  <p>
+    数字之外，再看它在一整条雪槽上的样子。下面三块是同一条剖面、同样的太阳与遮蔽，
+    区别只有 <code>snowFill</code> 是否参与。太阳特意压到 14°，让槽底真的落在阴影里——
+    这正是这条补光要救的场景。
+  </p>
+
+  <div class="stage">
+    <canvas class="cv" id="d11" data-w="1040" data-h="348" width="1040" height="348"></canvas>
+    <div class="ctrl">
+      <label>太阳高度 <input type="range" id="d11h" min="4" max="70" step="1" value="14"><output id="d11ho">14°</output></label>
+      <label>剖切深度 <input type="range" id="d11d" min="10" max="32" step="1" value="23"><output id="d11do">23 cm</output></label>
+    </div>
+    <p class="cap">
+      A：<code>snowFill</code> 关闭——槽底是一条死灰色带，和两侧雪埂割裂，凹陷看起来像被挖空的洞。
+      B：开启——槽底被抬回冷白，同时保留“比外面暗一档”的层次，所以凹陷仍然读得出来。
+      C：<b>相对增量</b> <code>ΔL / L(no fill)</code> 的伪彩：补光本身在整片雪面上都加同样一份能量，
+      但槽底原本只有 12% 的环境项，同样的增量在那里就是成倍的提升（蓝色最深处），向阳面则只有百分之十几（深蓝）。
+      换句话说，<code>snowFill</code> 不是“把雪调亮”，而是“把被遮住的地方补回来”。
+      三块的几何、材质、太阳高度与曝光完全一致，仅差这一项。
+    </p>
   </div>
 </section>
 
@@ -1800,6 +1957,306 @@ if (sample("cached") != reference)
     build(); draw(); requestAnimationFrame(tick);
   })();
 
+  /* ---------- D9 / D11 : 雪槽剖面对比 ---------- */
+  (function(){
+    var c9 = document.getElementById("d9"), c11 = document.getElementById("d11");
+    if(!c9 && !c11) return;
+    var ROCK = [.32,.346,.371];
+
+    function snowColor(patch){
+      return [lerp(.835,.967,patch), lerp(.875,.983,patch), lerp(.916,.997,patch)];
+    }
+    function profile(depthCm, wallDeg){
+      var depth = depthCm/100, run = depth/Math.tan(wallDeg*Math.PI/180), bot = 0.14;
+      return function(x){
+        var dx = Math.abs(x-4), top = bot + run;
+        var k = dx <= bot ? 1 : (dx >= top ? 0 : 1 - (dx-bot)/run);   // 平底 + 直壁
+        var dip = -depth*k;
+        var rim = 0.05*Math.exp(-Math.pow((dx-(top+0.09))/0.15, 2));   // 雪埂
+        return dip + rim;
+      };
+    }
+    function slopeAt(prof, x){
+      var e = 0.004, dh = (prof(x+e)-prof(x-e))/(2*e);
+      return { dh:dh, up:1/Math.sqrt(1+dh*dh) };
+    }
+    function material(prof, x, mode){
+      var s = slopeAt(prof, x), raw = 1 - s.up;
+      var packed = 1 - smoothstep(0.55, 1.05, Math.abs(x-4));
+      var eff = mode === "old" ? raw : raw*(1 - .87*packed);
+      var snowW = 1 - smoothstep(.10, .38, eff);
+      var sc = snowColor(0.45);
+      return {
+        alb:[lerp(ROCK[0],sc[0],snowW), lerp(ROCK[1],sc[1],snowW), lerp(ROCK[2],sc[2],snowW)],
+        rough: lerp(.74,.87,snowW), snowW:snowW, deg:Math.atan(Math.abs(s.dh))*180/Math.PI
+      };
+    }
+    function sunDir(deg){ var e = deg*Math.PI/180; return [-Math.cos(e), Math.sin(e)]; }
+    function occluded(prof, x, hv, L){
+      for(var t = 0.02; t < 3.2; t += 0.02){
+        var px = x + L[0]*t;
+        if(px < -0.2) return false;
+        if(prof(px) > hv + L[1]*t + 0.004) return true;
+      }
+      return false;
+    }
+    function radiance(mat, nx, nz, L, shadow, fillOn, amb){
+      var NdL = Math.max(0, nx*L[0] + nz*L[1]);
+      var k = (1-.04-.96*Math.pow(.1,5))/Math.PI*NdL*5.65;
+      var A0 = amb === undefined ? .12 : amb;
+      var out = [0,0,0], i;
+      for(i = 0; i < 3; ++i) out[i] = mat.alb[i]*(A0 + k*(1-shadow));
+      if(fillOn){
+        var mn = Math.min(mat.alb[0], Math.min(mat.alb[1], mat.alb[2]));
+        var powder = smoothstep(.46,.81,mn)*smoothstep(.46,.77,mat.rough);
+        var day = smoothstep(-.065,.33,L[1]);
+        var hemi = .66 + .34*Math.max(0,nz);
+        var s0 = lerp(.29,.09,shadow), s1 = lerp(.38,.115,shadow), s2 = lerp(.49,.16,shadow);
+        out[0] += mat.alb[0]*s0*powder*day*hemi;
+        out[1] += mat.alb[1]*s1*powder*day*hemi;
+        out[2] += mat.alb[2]*s2*powder*day*hemi;
+      }
+      return out;
+    }
+    function tone(v){ return Math.round(clamp(Math.pow(1-Math.exp(-v*1.35),1/2.2),0,1)*255); }
+    function rgb(L){ return "rgb(" + tone(L[0]) + "," + tone(L[1]) + "," + tone(L[2]) + ")"; }
+
+    function steepest(prof){
+      var best = 0, bx = 4;
+      for(var x = 2.2; x < 5.8; x += 0.01){
+        var d = Math.abs(slopeAt(prof,x).dh);
+        if(d > best){ best = d; bx = x; }
+      }
+      return { x:bx, deg:Math.atan(best)*180/Math.PI };
+    }
+
+    /* 着色后的表面：每列画一小段“雪面带”+ 暗化的雪体，凹处留出天空 */
+    function strip(g, box, prof, mode, fillOn, sunDeg, delta, amb){
+      var L = sunDir(sunDeg), sy = (box.h - 30)/0.40;
+      var zeroY = box.y + 14 + .05*sy, bottom = box.y + box.h;
+      g.fillStyle = "#080d12"; g.fillRect(box.x, box.y, box.w, box.h);
+      g.setLineDash([4,4]); g.strokeStyle = "rgba(143,196,232,.30)"; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(box.x, zeroY); g.lineTo(box.x+box.w, zeroY); g.stroke();
+      g.setLineDash([]);
+      for(var px = 0; px < box.w; ++px){
+        var x = px/box.w*8, hv = prof(x);
+        var mat = material(prof, x, mode), s = slopeAt(prof, x);
+        var nx = -s.dh*s.up, nz = s.up;
+        var occ = occluded(prof, x, hv, L) ? 1 : 0;
+        var y = zeroY - hv*sy;
+        if(delta){
+          var L0 = radiance(mat, nx, nz, L, occ, false, amb);
+          var L1 = radiance(mat, nx, nz, L, occ, true, amb);
+          var d = ((L1[0]-L0[0]) + (L1[1]-L0[1]) + (L1[2]-L0[2]))/3;
+          var base0 = Math.max(0.015, (L0[0]+L0[1]+L0[2])/3);
+          var q = clamp((d/base0)/2.0, 0, 1);
+          g.fillStyle = "rgb(" + Math.round(6+150*q*q*q) + "," + Math.round(14+195*q*q) + "," + Math.round(28+225*Math.sqrt(q)) + ")";
+          g.fillRect(box.x+px, y-3, 1, 7);
+          g.fillStyle = "rgba(16,22,30,.9)";
+          g.fillRect(box.x+px, y+3, 1, Math.max(0, bottom-(y+3)));
+        } else {
+          var Lr = radiance(mat, nx, nz, L, occ, fillOn, amb);
+          var body = [Lr[0]*.50, Lr[1]*.50, Lr[2]*.52];
+          g.fillStyle = rgb(body);
+          g.fillRect(box.x+px, y+3, 1, Math.max(1, bottom-(y+3)));
+          g.fillStyle = rgb(Lr);
+          g.fillRect(box.x+px, y-3, 1, 7);
+          g.fillStyle = "rgba(255,255,255,.20)";
+          g.fillRect(box.x+px, y-3, 1, 1);
+        }
+      }
+    }
+
+    /* 材质 albedo 带：不受光，直接显示这块面被判成什么 */
+    function albedoBand(g, box, prof, mode){
+      g.fillStyle = "#080d12"; g.fillRect(box.x, box.y, box.w, box.h);
+      for(var px = 0; px < box.w; ++px){
+        var m = material(prof, px/box.w*8, mode);
+        g.fillStyle = "rgb(" + Math.round(m.alb[0]*255) + "," + Math.round(m.alb[1]*255) + "," + Math.round(m.alb[2]*255) + ")";
+        g.fillRect(box.x+px, box.y, 1, box.h);
+      }
+      g.strokeStyle = "rgba(34,48,61,.95)"; g.lineWidth = 1; g.strokeRect(box.x+.5, box.y+.5, box.w-1, box.h-1);
+    }
+
+    function label(g, x, y, text, color, size){
+      g.fillStyle = color || C.muted;
+      g.font = (size||11.5) + "px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText(text, x, y);
+    }
+    function chip(g, x, y, w, text, color){
+      g.fillStyle = "rgba(8,13,18,.9)"; g.fillRect(x, y, w, 20);
+      g.strokeStyle = "rgba(34,48,61,.95)"; g.lineWidth = 1; g.strokeRect(x+.5, y+.5, w-1, 19);
+      label(g, x+9, y+14, text, color, 11);
+    }
+
+    /* ---- D9 : 材质规则 旧 / 新 ---- */
+    if(c9){
+      var g9 = fit(c9), ga = g9.g, W9 = g9.W, H9 = g9.H;
+      var ea = document.getElementById("d9a"), ed = document.getElementById("d9d");
+      var oa = document.getElementById("d9ao"), od = document.getElementById("d9do");
+      function draw9(){
+        var deg = +ea.value, dep = +ed.value;
+        oa.textContent = deg + "°"; od.textContent = dep.toFixed(0) + " cm";
+        var prof = profile(dep, deg);
+        frame(ga, W9, H9, "同一条雪槽：上为旧规则、下为新规则；每块下方色带是该处材质 albedo（不受光）");
+        var litA = { x:56, y:30, w:940, h:104 }, bandA = { x:56, y:138, w:940, h:26 };
+        var litB = { x:56, y:188, w:940, h:104 }, bandB = { x:56, y:296, w:940, h:26 };
+        strip(ga, litA, prof, "old", false, 60, false, .40);
+        strip(ga, litB, prof, "new", false, 60, false, .40);
+        albedoBand(ga, bandA, prof, "old");
+        albedoBand(ga, bandB, prof, "new");
+        label(ga, 8, litA.y+18, "旧规则", C.muted, 12);
+        label(ga, 8, litA.y+34, "坡度原样", C.dim, 10.5);
+        label(ga, 8, bandA.y+17, "albedo", C.warm, 10.5);
+        label(ga, 8, litB.y+18, "新规则", C.muted, 12);
+        label(ga, 8, litB.y+34, "坡度 ×.13", C.dim, 10.5);
+        label(ga, 8, bandB.y+17, "albedo", C.warm, 10.5);
+
+        var st = steepest(prof);
+        var mOld = material(prof, st.x, "old"), mNew = material(prof, st.x, "new");
+        chip(ga, litA.x+litA.w-356, litA.y+8, 350, "最陡 " + st.deg.toFixed(0) + "° → 雪权重 " + mOld.snowW.toFixed(2) + "，判为裸岩", C.hot);
+        chip(ga, litB.x+litB.w-356, litB.y+8, 350, "最陡 " + st.deg.toFixed(0) + "° → 雪权重 " + mNew.snowW.toFixed(2) + "，仍是雪", C.good);
+
+        var wall = [];
+        for(var q = 3.2; q <= 4.8; q += 0.005){
+          var wgt = material(prof, q, "old").snowW;
+          if(wgt > 0.03 && wgt < 0.97) wall.push(q);
+        }
+        if(wall.length){
+          ga.setLineDash([3,3]); ga.lineWidth = 1; ga.strokeStyle = "rgba(255,183,77,.40)";
+          [wall[0], wall[wall.length-1]].forEach(function(qq){
+            var xx = litA.x + qq/8*litA.w;
+            ga.beginPath(); ga.moveTo(xx, litA.y); ga.lineTo(xx, bandB.y+bandB.h); ga.stroke();
+          });
+          ga.setLineDash([]);
+          var mid = (wall[0]+wall[wall.length-1])/2;
+          label(ga, litA.x + mid/8*litA.w - 82, bandB.y+bandB.h+15, "↑ 两壁（旧规则下是裸岩）", C.warm, 11);
+        }
+        label(ga, 56, H9-20, "虚线 = 未被踩过的雪面 (h = 0)；光源自左上 60°，纵向放大 ×1.6；剖面光照为解析简化（单向太阳 + 沿光线求交），非引擎截图", C.dim, 11);
+        label(ga, 56, H9-5, "为了看清材质本身的差异，本图环境项用 0.40（真实值 0.12，见 6.4）；旧/新两块除坡度衰减外完全一致", C.dim, 11);
+      }
+      ea.addEventListener("input", draw9); ed.addEventListener("input", draw9); draw9();
+    }
+
+    /* ---- D11 : snowFill 关 / 开 / 差值 ---- */
+    if(c11){
+      var g11 = fit(c11), gb = g11.g, W11 = g11.W, H11 = g11.H;
+      var eh = document.getElementById("d11h"), ed2 = document.getElementById("d11d");
+      var oh = document.getElementById("d11ho"), od2 = document.getElementById("d11do");
+      function draw11(){
+        var deg = +eh.value, dep = +ed2.value;
+        oh.textContent = deg + "°"; od2.textContent = dep.toFixed(0) + " cm";
+        var prof = profile(dep, 42);
+        frame(gb, W11, H11, "同一条雪槽：snowFill 关闭 / 开启 / 两者之差（材质、光、曝光完全一致）");
+        var A = { x:56, y:32, w:940, h:88 }, B = { x:56, y:128, w:940, h:88 }, Cc = { x:56, y:224, w:940, h:88 };
+        strip(gb, A, prof, "new", false, deg, false, .12);
+        strip(gb, B, prof, "new", true, deg, false, .12);
+        strip(gb, Cc, prof, "new", true, deg, true, .12);
+        label(gb, 8, A.y+18, "A 关闭", C.muted, 12);
+        label(gb, 8, B.y+18, "B 开启", C.good, 12);
+        label(gb, 8, Cc.y+18, "C 差值", C.accent, 12);
+        chip(gb, B.x+B.w-368, B.y+8, 362, "槽底由死灰抬回冷白，仍比雪埂暗一档", C.good);
+        chip(gb, Cc.x+Cc.w-368, Cc.y+8, 362, "坑底相对增量最大，向阳面最小", C.accent);
+        label(gb, 56, H11-20, "伪彩：相对增量 ΔL / L(no fill)，0 → 深蓝，≥ 2.0 → 白；同一处补光，坑底基数低所以相对收益最大", C.dim, 11);
+        label(gb, 56, H11-5, "环境项取真实值 0.12；三块的几何、材质、太阳高度与曝光一致，仅差 snowFill 一项", C.dim, 11);
+      }
+      eh.addEventListener("input", draw11); ed2.addEventListener("input", draw11); draw11();
+    }
+  })();
+
+  /* ---------- D10 : 雪色板 旧 / 新 ---- */
+  (function(){
+    var cv = document.getElementById("d10"); if(!cv) return;
+    var o = fit(cv), g = o.g, W = o.W, H = o.H;
+    var ep = document.getElementById("d10p"), eb = document.getElementById("d10b");
+    var op = document.getElementById("d10po"), ob = document.getElementById("d10bo");
+    var ROCK = [.32,.346,.371];
+    var ICE_LO = [.156,.304,.391], ICE_HI = [.499,.663,.716];
+
+    function oldPowder(patch){                       // lerp((.705,.759,.805),(.887,.913,.916), .29+.58·patch)
+      var t = .29 + .58*patch;
+      return [lerp(.705,.887,t), lerp(.759,.913,t), lerp(.805,.916,t)];
+    }
+    function newPowder(patch){                       // lerp((.835,.875,.916),(.967,.983,.997), patch)
+      return [lerp(.835,.967,patch), lerp(.875,.983,patch), lerp(.916,.997,patch)];
+    }
+    function iceCol(patch){ var t = .21+.65*patch; return [lerp(ICE_LO[0],ICE_HI[0],t), lerp(ICE_LO[1],ICE_HI[1],t), lerp(ICE_LO[2],ICE_HI[2],t)]; }
+    function mix(a,b,t){ return [lerp(a[0],b[0],t), lerp(a[1],b[1],t), lerp(a[2],b[2],t)]; }
+
+    function lit(alb){                               // 固定光照：N·L = .62、shadow = .03，与 D7 同一套系数
+      var NdL = .62, shadow = .03;
+      var k = (1-.04-.96*Math.pow(.1,5))/Math.PI*NdL*5.65;
+      return [ alb[0]*(.12 + k*(1-shadow)), alb[1]*(.12 + k*(1-shadow)), alb[2]*(.12 + k*(1-shadow)) ];
+    }
+    function tone(v){ return Math.round(clamp(Math.pow(1-Math.exp(-v*1.35),1/2.2),0,1)*255); }
+    function cs(L){ return "rgb(" + tone(L[0]) + "," + tone(L[1]) + "," + tone(L[2]) + ")"; }
+
+    function draw(){
+      var patch = +ep.value, blueIce = +eb.value;
+      op.textContent = patch.toFixed(2); ob.textContent = blueIce.toFixed(2);
+      frame(g, W, H, "雪色取样：色块 = 材质 albedo 的 sRGB 编码（不含光照），可直接对常量表；下方数字是受光后的显示值");
+      var ice = iceCol(patch);
+      var wOld = clamp(.19 + .47*blueIce + .22*.2, 0, 1);
+      var wNew = clamp(.45*blueIce + .13*.2, 0, 1);
+      var items = [
+        { alb: oldPowder(patch),               t:"旧粉雪",        s:"t = .29+.58·patch", note:"alb " + oldPowder(patch).map(function(v){return v.toFixed(2);}).join("/") },
+        { alb: newPowder(patch),               t:"新粉雪",        s:"t = patch",          note:"alb " + newPowder(patch).map(function(v){return v.toFixed(2);}).join("/") },
+        { alb: mix(newPowder(patch), ice, wOld), t:"雪→冰（旧）", s:"权重 " + wOld.toFixed(2), note:"t = .19+.47·bI+.22·esc" },
+        { alb: mix(newPowder(patch), ice, wNew), t:"雪→冰（新）", s:"权重 " + wNew.toFixed(2), note:"t = .45·bI+.13·esc" },
+        { alb: ROCK,                           t:"裸岩",          s:"参考",               note:"alb .32/.35/.37" }
+      ];
+      var w = 168, gap = 22, x = 40, y = 62, hh = 104;
+      function enc(v){ return Math.round(clamp(Math.pow(v, 1/2.2), 0, 1)*255); }
+      items.forEach(function(it, i){
+        var L = lit(it.alb);
+        g.fillStyle = "rgb(" + enc(it.alb[0]) + "," + enc(it.alb[1]) + "," + enc(it.alb[2]) + ")";
+        g.fillRect(x, y, w, hh);
+        g.strokeStyle = i === 0 ? "rgba(255,183,77,.55)" : (i === 4 ? "rgba(255,123,123,.45)" : "rgba(79,195,247,.35)");
+        g.lineWidth = i === 0 || i === 4 ? 1.6 : 1;
+        g.strokeRect(x+.5, y+.5, w, hh);
+        g.fillStyle = C.text; g.font = "12.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(it.t, x, y-22);
+        g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(it.s, x, y-6);
+        g.fillStyle = C.muted; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(it.note, x, y+hh+16);
+        g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText("显示 " + tone(L[0]) + "," + tone(L[1]) + "," + tone(L[2]), x, y+hh+32);
+        x += w + gap;
+      });
+
+      /* 反照率轴：min 通道 + snowFill 的 0.46 / 0.81 门槛 */
+      var ax0 = 40, ax1 = 1000, ay = 262;
+      g.strokeStyle = C.line; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(ax0, ay); g.lineTo(ax1, ay); g.stroke();
+      g.fillStyle = "rgba(255,183,77,.10)"; g.fillRect(ax0 + .46*(ax1-ax0), ay-14, .35*(ax1-ax0), 28);
+      g.strokeStyle = "rgba(255,183,77,.85)";
+      g.beginPath(); g.moveTo(ax0 + .46*(ax1-ax0), ay-16); g.lineTo(ax0 + .46*(ax1-ax0), ay+18); g.stroke();
+      g.fillStyle = C.dim; g.font = "11px 'Microsoft YaHei',system-ui,sans-serif";
+      for(var t = 0; t <= 1.0001; t += .2){
+        var xx = ax0 + t*(ax1-ax0);
+        g.strokeStyle = C.grid; g.beginPath(); g.moveTo(xx, ay); g.lineTo(xx, ay+4); g.stroke();
+        g.fillStyle = C.dim; g.fillText(t.toFixed(1), xx-8, ay+17);
+      }
+      g.fillStyle = C.warm; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("powder 门槛 .46 → .81（min 通道）", ax0 + .46*(ax1-ax0) + 8, ay-8);
+      items.forEach(function(it, i){
+        var mn = Math.min(it.alb[0], Math.min(it.alb[1], it.alb[2]));
+        var xx = ax0 + mn*(ax1-ax0);
+        g.beginPath(); g.arc(xx, ay-24 - (i%2)*0, 4.5, 0, Math.PI*2);
+        g.fillStyle = i === 4 ? "rgba(255,123,123,.95)" : (i === 0 ? C.warm : C.accent);
+        g.fill();
+        g.fillStyle = C.dim; g.font = "10.5px 'Microsoft YaHei',system-ui,sans-serif";
+        g.fillText(mn.toFixed(2), xx-10, ay-32);
+      });
+      g.fillStyle = C.muted; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("裸岩 min 通道 0.32 → powder 遮罩为 0；雪无论新旧都远在门槛之上", 40, 306);
+      g.fillStyle = C.dim; g.font = "11.5px 'Microsoft YaHei',system-ui,sans-serif";
+      g.fillText("escarpment 固定 0.20；ice = lerp((.156,.304,.391),(.499,.663,.716), .21+.65·patch)", 40, 324);
+    }
+    ep.addEventListener("input", draw); eb.addEventListener("input", draw); draw();
+  })();
+
   /* ---------- D7 : snow lighting ---------- */
   (function(){
     var cv = document.getElementById("d7"); if(!cv) return;
@@ -1924,3 +2381,12 @@ if (sample("cached") != reference)
 
 </body>
 </html>
+
+
+
+
+
+
+
+
+
