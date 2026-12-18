@@ -113,9 +113,10 @@
             const auto blend=[](double a,double b,double t) { return a+(b-a)*t; };
             const double a=at(x,y),b=at(x+1,y),c=at(x,y+1),d=at(x+1,y+1);
             const Vec up=unit(vertex.position);
-            const double grade=std::clamp((dot(vertex.normal,up)-.68)/.2,0.0,1.0);
             const double altitudeFade=std::clamp(std::min(p.z-minimum.z,maximum.z-p.z)/.24,0.0,1.0);
-            const double support=grade*grade*(3-2*grade)*altitudeFade;
+            const double edgeDistance=cell*std::min({p.x,p.y,edge-1-p.x,edge-1-p.y});
+            const double edgeFade=std::clamp(edgeDistance/.70,0.0,1.0);
+            const double support=SnowTracks::slopeSupport(dot(vertex.normal,up))*altitudeFade*edgeFade*edgeFade*(3-2*edgeFade);
             const double displacement=blend(blend(a,b,fx),blend(c,d,fx),fy)*support;
             vertex.position=vertex.position+up*displacement;
             const Vec gradient=(axes[0]*blend(b-a,d-c,fy)+axes[1]*blend(c-a,d-b,fx))*(support/cell);
@@ -232,34 +233,38 @@
                 {v.normal[0],v.normal[1],v.normal[2]},v.color};
     }
 
-    void prepareSnowPage(TerrainPage& page) {
+    bool selectSnowPage(TerrainPage& page) {
         page.snowDraw=false;
+        if (page.snowSelectionRevision==snowFieldGeneration) return !page.snowAffected.empty();
+        page.snowSelectionRevision=snowFieldGeneration;
+        page.snowAffected.clear();
         const Vec center=snowField.toField(page.bounds.center());
         const Vec half=(page.bounds.hi-page.bounds.lo)*.5;
         const Vec reach{dot(half,abs(snowField.axes[0]))/SnowField::cell,
                         dot(half,abs(snowField.axes[1]))/SnowField::cell,
                         dot(half,abs(snowField.axes[2]))};
-        // This cap includes the original vertices copied into replacement
-        // buffers and applies to all visible and shadow-casting pages combined.
-        constexpr std::size_t maximumFrameVertices=192000;
-        const std::size_t budget=maximumFrameVertices-snowFrameVertices;
-        if (page.snowSource.size()>budget || !snowField.overlaps(center-reach,center+reach)) return;
-        if (page.snowMeshRevision!=snowFieldGeneration) {
+        if (!snowField.overlaps(center-reach,center+reach)) return false;
+        const auto& base=page.snowSource;
+        for (std::size_t i=0;i<base.size();i+=3) {
+            const Vec a=snowField.toField(unpackSnowVertex(base[i]).position);
+            const Vec b=snowField.toField(unpackSnowVertex(base[i+1]).position);
+            const Vec c=snowField.toField(unpackSnowVertex(base[i+2]).position);
+            if (snowField.overlaps(min(a,min(b,c)),max(a,max(b,c)))) page.snowAffected.push_back(std::uint32_t(i));
+        }
+        return !page.snowAffected.empty();
+    }
+
+    void prepareSnowPage(TerrainPage& page,unsigned n) {
+        if (page.snowMeshRevision!=snowFieldGeneration || page.snowMeshDivisions!=n) {
             constexpr unsigned maxDivisions=16;
-            const unsigned n=page.snowDivisions;
             const auto& base=page.snowSource;
             std::vector<GpuVertex> result;
-            result.reserve(base.size());
-            bool refined=false;
-            for (std::size_t i=0;i<base.size();i+=3) {
+            result.reserve(base.size()+3*(n*n-1)*page.snowAffected.size());
+            std::size_t passed=0;
+            for (const auto i:page.snowAffected) {
+                result.insert(result.end(),base.begin()+passed,base.begin()+i);
+                passed=i+3;
                 const Vertex a=unpackSnowVertex(base[i]), b=unpackSnowVertex(base[i+1]), c=unpackSnowVertex(base[i+2]);
-                const Vec x=snowField.toField(a.position),y=snowField.toField(b.position),z=snowField.toField(c.position);
-                if (!snowField.overlaps(min(x,min(y,z)),max(x,max(y,z)))) {
-                    result.insert(result.end(),base.begin()+i,base.begin()+i+3);
-                    continue;
-                }
-                if (result.size()+3*(n*n-1)+base.size()-i>budget) return;
-                refined=true;
                 std::array<GpuVertex,(maxDivisions+1)*(maxDivisions+1)> grid;
                 const auto index=[=](unsigned u,unsigned v) { return v*(maxDivisions+1)+u; };
                 for (unsigned v=0;v<=n;++v) for (unsigned u=0;u+v<=n;++u) {
@@ -283,11 +288,29 @@
                     }
                 }
             }
-            if (refined) upload(page.snowMesh,result);
-            else page.snowMesh.count=0;
+            result.insert(result.end(),base.begin()+passed,base.end());
+            upload(page.snowMesh,result);
             page.snowMeshRevision=snowFieldGeneration;
+            page.snowMeshDivisions=n;
         }
-        if (page.snowMesh.count>budget) return;
         snowFrameVertices+=page.snowMesh.count;
-        page.snowDraw=page.snowMesh.count>0;
+        page.snowDraw=true;
+    }
+
+    void prepareSnowPages(const std::vector<TerrainPage*>& pages) {
+        if (pages.empty()) return;
+        // Pick one subdivision level before replacing any draw stream. Page
+        // order must never leave one side of a crossing flat and the other carved.
+        constexpr std::size_t maximumFrameVertices=192000;
+        std::size_t base=0,affected=0;
+        unsigned nominal=16;
+        for (const auto* page:pages) {
+            base+=page->snowSource.size();
+            affected+=page->snowAffected.size();
+            nominal=std::min(nominal,page->snowDivisions);
+        }
+        if (base>maximumFrameVertices) return;
+        const auto fit=unsigned(std::sqrt(1.0+double(maximumFrameVertices-base)/(3*affected)));
+        const auto divisions=std::min(nominal,fit);
+        for (auto* page:pages) prepareSnowPage(*page,divisions);
     }

@@ -78,6 +78,10 @@ public:
         const double t=std::clamp(seconds/(.065+.37*depth),0.0,1.0);
         return .20+.80*t*t*(3-2*t);
     }
+    static double slopeSupport(double grade) {
+        const double t=std::clamp((grade-.68)/.20,0.0,1.0);
+        return t*t*(3-2*t);
+    }
 
     // The support height comes from the undeformed terrain. Keep the motion
     // controller there and return the extra downward displacement for skinning.
@@ -133,8 +137,8 @@ public:
         paw.observed=true;
     }
 
-    void stepInvoker(Invoker& contact,Vec ground,Vec heading,SnowpackSample pack,double dt) {
-        if (pack.thickness<=0) { contact={}; return; }
+    void stepInvoker(Invoker& contact,Vec ground,Vec heading,SnowpackSample pack,double dt,double slope=1) {
+        if (pack.thickness<=0 || slope<=.015) { contact={}; return; }
         constexpr double spacing=.17;
         const double targetDepth=std::min(.59,pack.thickness*(.32+.36*pack.powder));
         const double halfWidth=.365+.15*targetDepth, halfLength=.27+.13*targetDepth;
@@ -174,7 +178,7 @@ public:
             contact.powderTravel+=moved;
             const bool shove=time_-contact.lastPowder>.22 && speed>.72 &&
                              (std::abs(turn)>.09 || (contact.speed<1.35 && acceleration>4.0));
-            if (time_-contact.lastPowder>=.12 && speed>.48 && (contact.powderTravel>=.48 || shove)) {
+            if (slope>.18 && time_-contact.lastPowder>=.12 && speed>.48 && (contact.powderTravel>=.48 || shove)) {
                 const Vec across=unit(cross(tangent,up));
                 const double side=shove && std::abs(turn)>.09 ? std::copysign(1.0,turn) :
                                   (nextLift_%2==0 ? -1.0 : 1.0);
@@ -191,7 +195,7 @@ public:
             contact.stampId=stamp(ground,contact.direction,halfWidth,halfLength,contact.depth,.30,true,contact.turn,pack.powder);
             contact.lastStamp=ground;
         }
-        contact.sink=contact.depth*loadedFraction(time_-contact.settledAt,contact.depth);
+        contact.sink=slope*contact.depth*loadedFraction(time_-contact.settledAt,contact.depth);
     }
 
     void expire(double time) {

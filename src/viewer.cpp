@@ -68,6 +68,10 @@ constexpr std::array<const wchar_t*, 4> methodLabels{L"Mesh BVH", L"VoxelField",
 constexpr std::array terrainLabels{L"Classic", L"Mars Craters", L"Volcanic Highlands", L"Ecology"};
 static_assert(terrainLabels.size() == terrainPresets.size());
 
+bool snowSupportsLod(Key chunk) {
+    return chunk.level<=1 && std::ldexp(gridSpacing(chunk.densityShift),chunk.level)<=2;
+}
+
 Key terrainPage(Key chunk,bool trackSnow) {
     // Group adjacent chunks of the same scale to limit both uploads and draw calls.
     // Snow replaces a page's draw stream. Keep the fine pages small enough
@@ -1347,7 +1351,11 @@ private:
         prevInvokerPos_.clear();
         invokerSnow_.clear();
         snowTrail_.reset();
-        if (opts_.terrain==TerrainPreset::Ecology) snowTrail_.emplace(planet_);
+        snowScenery_.reset();
+        if (opts_.terrain==TerrainPreset::Ecology) {
+            snowTrail_.emplace(planet_);
+            snowScenery_=snowTrailScenery(planet_,*snowTrail_);
+        }
         snowTracks_.reset(snowTrail_ ? snowTrail_->origin : Vec{});
         invokerWakePos_.clear();
         grassInteractors_.clear();
@@ -1506,8 +1514,14 @@ private:
         const Vec forward = unit(view - up * dot(view, up), frameAt(up)[0]);
         const Vec right = cross(forward, up);
         const Vec direction = unit(forward * ahead + right * sideways);
-        position = moveOnPlanet(planet_, position, direction,
-                                opts_.invoker.controlSpeed * elapsed * (faster ? 3 : 1)*snowTravelScale(selected_));
+        const double distance=opts_.invoker.controlSpeed*elapsed*(faster ? 3 : 1)*snowTravelScale(selected_);
+        const Vec desired=moveOnPlanet(planet_,position,direction,distance);
+        double travel=distance;
+        if (snowScenery_ && length(position-snowTrail_->origin)<185) {
+            const double fraction=snowScenery_->hitFraction(position+up*.48,desired+up*.48);
+            if (fraction<1) travel=std::max(0.0,distance*fraction-.24);
+        }
+        position=travel==distance ? desired : moveOnPlanet(planet_,position,direction,travel);
         invokerLodSources_[selected_] = position;
         groundOnTerrain(position, invokerGround_[selected_]);
     }
@@ -1603,7 +1617,7 @@ private:
     }
 
     Key renderPage(Key chunk) const {
-        const bool trackSnow=opts_.terrain==TerrainPreset::Ecology && chunk.level==0 &&
+        const bool trackSnow=opts_.terrain==TerrainPreset::Ecology && snowSupportsLod(chunk) &&
                              snowTracks_.overlapsCompression(bounds(chunk));
         return terrainPage(chunk,trackSnow);
     }
@@ -1659,8 +1673,7 @@ private:
                 scene.settings.skyLightEnabled=true;
             }
             if (!snowSceneryResident_ && distance<185) {
-                const auto scenery=snowTrailScenery(planet_,*snowTrail_);
-                renderer_->setResidentModel(SnowTrailScenery::id,scenery.bounds,scenery.vertices);
+                renderer_->setResidentModel(SnowTrailScenery::id,snowScenery_->bounds,snowScenery_->vertices);
                 snowSceneryResident_=true;
             } else if (snowSceneryResident_ && distance>250) {
                 renderer_->setResidentModel(SnowTrailScenery::id,{},{});
@@ -1847,7 +1860,7 @@ private:
     }
 
     bool snowTerrainPage(const PreparedTerrainPage& page) const {
-        return opts_.terrain==TerrainPreset::Ecology && page.key.level<=1;
+        return opts_.terrain==TerrainPreset::Ecology && page.key.level<=(page.key.densityShift<=-2 ? 1 : 2);
     }
 
     bool stagePreparedTerrain(bool immediate) {
@@ -2108,13 +2121,17 @@ private:
         for (std::size_t i=0; i<invokers_.size(); ++i) {
             const Vec now=invokers_[i];
             auto& contact=invokerSnow_[i];
-            if (!invokerGround_[i].ready || invokerGround_[i].owner.level!=0) {
+            const auto& support=invokerGround_[i];
+            if (!support.ready || !snowSupportsLod(support.owner)) {
                 contact={};
                 continue;
             }
-            const Vec ground=now-unit(now)*invokerGroundClearance;
+            const Vec up=unit(now),ground=now-up*invokerGroundClearance;
+            const auto pack=snowTracks_.contactSnowpack(planet_,ground);
+            const double spacing=std::ldexp(gridSpacing(support.owner.densityShift),support.owner.level);
+            const double grade=pack.thickness>0 ? dot(up,planet_.sampleSurface(up,spacing).normal) : 0;
             snowTracks_.stepInvoker(contact,ground,invokerRoutes_[i].heading(opts_.invoker),
-                                    snowTracks_.contactSnowpack(planet_,ground),std::min(elapsed,.05));
+                                    pack,std::min(elapsed,.05),SnowTracks::slopeSupport(grade));
         }
     }
 
@@ -2185,6 +2202,13 @@ private:
             const double clearance = visibleGround ? length(ground) + 0.35 - invokerGroundClearance - length(eye)
                                                   : length(planet_.surface(unit(eye))) + 0.35 - length(eye);
             if (clearance > 0) eye = eye + unit(eye) * clearance;
+            if (snowScenery_ && length(center-snowTrail_->origin)<185) {
+                const double fraction=snowScenery_->hitFraction(center,eye);
+                if (fraction<1) {
+                    const Vec line=eye-center;
+                    eye=center+unit(line,offset)*std::max(.09,length(line)*fraction-.32);
+                }
+            }
             nominalUp = radial;
             nearPlane = std::max(0.05, std::min(distance, length(eye - center)) * 0.004);
         } else {
@@ -2527,8 +2551,12 @@ private:
         const auto wideVertices=renderer_->snowDrawVertices();
         const auto& contact=invokerSnow_.at(selected_);
         const auto pack=snowTracks_.contactSnowpack(planet_,contact.ground);
+        const Box rock=snowScenery_->rocks.front().bounds;
+        const Vec center=rock.center(), edge=snowTrail_->right*(length(rock.hi-rock.lo)+1);
+        const double rockFraction=snowScenery_->hitFraction(center-edge,center+edge);
         report << "stamps=" << snowTracks_.stamps().size() << "\nsink_m=" << contact.sink
                << "\nsnowpack_m=" << pack.thickness << "\npowder_fraction=" << pack.powder
+               << "\nrock_trace_fraction=" << rockFraction
                << "\nsettled_vertices=" << settledVertices << "\nfollow_vertices=" << followVertices
                << "\nwide_vertices=" << wideVertices << "\npeak_powder_quads=" << peakPowder
                << "\nd3d12_debug_layer=" << reportAfter.debugLayer << "\ninvalid_gpu_values=" << reportAfter.invalidValues << std::endl;
@@ -2557,7 +2585,7 @@ private:
             else bank=std::max(bank,-difference);
         }
         report << "groove_m=" << groove << "\nraised_bank_m=" << bank << '\n';
-        if (!settledVertices || !followVertices || !wideVertices || groove<.72*contact.sink || groove>pack.thickness ||
+        if (rockFraction>=1 || !settledVertices || !followVertices || !wideVertices || groove<.72*contact.sink || groove>pack.thickness ||
             bank<.08*groove || !peakPowder || reportAfter.invalidValues)
             throw std::runtime_error("Live snow did not draw a continuous recess, bank and powder at both camera distances");
         return 0;
@@ -2920,14 +2948,15 @@ private:
             grid[y*(side+1)+x]=packVertex(vertex(point,surface.normal,
                 color({(climate.temperature+25)/55,climate.moisture,climate.rock},0)));
         }
-        std::vector<GpuVertex> mesh;
+        std::array<std::vector<GpuVertex>,2> meshes;
         for (int y=0; y<side; ++y) for (int x=0; x<side; ++x) {
             const int i=y*(side+1)+x;
+            auto& mesh=meshes[y>=side/2];
             mesh.insert(mesh.end(),{grid[i],grid[i+1],grid[i+side+1],
                                     grid[i+1],grid[i+side+2],grid[i+side+1]});
         }
-        const Key key{0,0,0,1,-1};
-        renderer_->stageTerrainPage(key,bounds.expanded(splat(.3)),mesh,true);
+        for (int i=0;i<2;++i)
+            renderer_->stageTerrainPage({0,i*2,0,1,-1},bounds.expanded(splat(.3)),meshes[i],true);
         renderer_->publishTerrainPages({},false);
         snowTracks_.reset(ground);
         Camera close{};
@@ -2948,6 +2977,16 @@ private:
         renderer_->draw(close,{},opts_.captures/"snow-before.bmp");
         const double before=renderer_->readSceneCenterDepth();
         if (before<=0) throw std::runtime_error("Snow test did not see terrain at the center pixel.");
+        std::array<double,2> seamBefore{};
+        const auto seamView=[&](int sideIndex) {
+            auto seam=close;
+            seam.eye=seam.eye+along*(sideIndex ? .059 : -.059);
+            return seam;
+        };
+        for (int i=0;i<2;++i) {
+            renderer_->draw(seamView(i),{});
+            seamBefore[i]=renderer_->readSceneCenterDepth();
+        }
         constexpr std::array rimOffsets{.125,.155,.19};
         std::array<double,rimOffsets.size()> rimBefore{};
         for (std::size_t i=0; i<rimOffsets.size(); ++i) {
@@ -2980,6 +3019,13 @@ private:
                << "\nsnow_draw_vertices=" << renderer_->snowDrawVertices() << '\n';
         if (recess<.04 || recess>.29 || paw.sink<.12 || !snowTracks_.lifts().empty())
             throw std::runtime_error("Snow capture did not show a loaded paw and geometric depression.");
+        for (int i=0;i<2;++i) {
+            renderer_->draw(seamView(i),{});
+            const double depth=renderer_->readSceneCenterDepth();
+            const double seamDepth=depth>0 && seamBefore[i]>0 ? close.nearPlane*(1/depth-1/seamBefore[i]) : 0;
+            report << "page_seam_depth_" << i << "_m=" << seamDepth << '\n';
+            if (seamDepth<.035) throw std::runtime_error("Snow depression did not continue across both pages");
+        }
         double largestRim=0;
         for (std::size_t i=0; i<rimOffsets.size(); ++i) {
             auto rim=close;
@@ -6921,6 +6967,7 @@ private:
     std::vector<InvokerGround> invokerGround_;
     SnowTracks snowTracks_;
     std::optional<SnowTrail> snowTrail_;
+    std::optional<SnowTrailScenery> snowScenery_;
     bool snowSceneryResident_{};
     std::vector<SnowTracks::Invoker> invokerSnow_;
     std::size_t movingInvokerCount_{};

@@ -448,9 +448,32 @@ void Planet::buildGeology(std::uint64_t seed) {
         }
         const Vec snowSite=ecologySite(Biome::Snow);
         snowBasinClimate_=climate(snowSite,elevation(snowSite));
-        snowBasinDirection_=snowSite;
         constexpr Vec prevailing{.69,-.16,.68};
         snowWind_=unit(prevailing-snowSite*dot(prevailing,snowSite));
+        snowCrossWind_=cross(snowSite,snowWind_);
+        // Evaluate bare ground while the snow origin is still unset. Keep a
+        // finer slope field around the walkable scene and use coarser data on
+        // the rest of the basin. SDF queries can then interpolate both cheaply.
+        const auto bakeSnowSlopes=[&](SnowSlopeGrid& grid,double step,int half) {
+            grid.step=step;
+            grid.half=half;
+            const int side=2*half+1;
+            grid.retention.resize(std::size_t(side)*side);
+            tbb::parallel_for(0,side,[&](int row) {
+                for (int col=0;col<side;++col) {
+                    const Vec offset=snowWind_*((col-half)*step)+snowCrossWind_*((row-half)*step);
+                    const Vec dir=unit(snowSite+offset/planetRadius);
+                    const double grade=dot(dir,sampleSurface(dir,step*.45).normal);
+                    grid.retention[std::size_t(row)*side+col]=float(.10+.90*smooth(.70,.96,grade));
+                }
+            });
+        };
+        tbb::task_arena snowWorkers(4);
+        snowWorkers.execute([&] {
+            bakeSnowSlopes(snowBasinSlopes_,48,95);
+            bakeSnowSlopes(snowTrailSlopes_,2,64);
+        });
+        snowBasinDirection_=snowSite;
         return;
     }
     craterSeed_ = craterHash(std::uint32_t(seed) ^ craterHash(std::uint32_t(seed >> 32)));
@@ -577,6 +600,18 @@ double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
     return mix(y0, y1, t.z);
 }
 
+double Planet::SnowSlopeGrid::sample(double x,double y,Vec* gradient) const {
+    const double u=std::clamp(x/step+half,0.0,2.0*half);
+    const double v=std::clamp(y/step+half,0.0,2.0*half);
+    const int i=std::min(int(u),2*half-1), j=std::min(int(v),2*half-1), side=2*half+1;
+    const auto offset=std::size_t(j)*side+i;
+    const double a=retention[offset],b=retention[offset+1],c=retention[offset+side],d=retention[offset+side+1];
+    const double fx=u-i, fy=v-j, sx=fx*fx*(3-2*fx), sy=fy*fy*(3-2*fy);
+    if (gradient) *gradient={6*fx*(1-fx)*mixHeight(b-a,d-c,sy)/step,
+                             6*fy*(1-fy)*mixHeight(c-a,d-b,sx)/step,0};
+    return mixHeight(mixHeight(a,b,sx),mixHeight(c,d,sx),sy);
+}
+
 template<bool withGradient>
 SnowpackSample Planet::sampleSnowpack(Vec d,double height,Vec& gradient) const {
     const Vec offset=d-snowBasinDirection_;
@@ -603,19 +638,35 @@ SnowpackSample Planet::sampleSnowpack(Vec d,double height,Vec& gradient) const {
     const double ripple=geologyNoise<withGradient>(streak*rippleFrequency+Vec{12,53,16},rippleGradient,4);
     double driftSlope{};
     const double deposit=ramp<withGradient>(-.48,.58,.78*drift+.22*ripple,driftSlope);
-    const double base=.45+.22*moisture+.35*elevation+.16*cold;
-    const double shape=.46+1.02*deposit+.10*ripple;
-    const double thickness=base*shape*coverage*edge;
-    if constexpr (withGradient) {
-        const double baseSlope=.35*elevationSlope+.16*.0064*coldSlope;
-        gradient=gradient*(1+shape*edge*(baseSlope*coverage+base*coverageSlope));
-        const auto stretchGradient=[&](Vec g) { return g-snowWind_*(stretch*dot(g,snowWind_)); };
-        const Vec accumulation=stretchGradient(driftGradient)*(.78*1.02*driftSlope*driftFrequency)+
-            stretchGradient(rippleGradient)*((.22*1.02*driftSlope+.10)*rippleFrequency);
-        gradient=gradient+accumulation*(base*coverage*edge);
-        if (distance>.01) gradient=gradient-offset*(planetRadius*planetRadius/distance*edgeSlope*base*shape*coverage);
+    const double localX=dot(offset,snowWind_)*planetRadius,localY=dot(offset,snowCrossWind_)*planetRadius;
+    Vec coarseGrade,fineGrade;
+    const double broad=snowBasinSlopes_.sample(localX,localY,withGradient ? &coarseGrade : nullptr);
+    double retention=broad;
+    Vec retainingGradient=coarseGrade;
+    if (distance<118) {
+        double falloffSlope{};
+        const double blend=1-ramp<withGradient>(88,118,distance,falloffSlope);
+        const double local=snowTrailSlopes_.sample(localX,localY,withGradient ? &fineGrade : nullptr);
+        retention=mixHeight(broad,local,blend);
+        if constexpr (withGradient) {
+            retainingGradient=coarseGrade+(fineGrade-coarseGrade)*blend;
+            if (distance>.01) retainingGradient=retainingGradient-Vec{localX,localY,0}*((local-broad)*falloffSlope/distance);
+        }
     }
-    const double powder=std::clamp(.42+.36*cold+.24*deposit-.19*moisture,.18,.93);
+    const double base=.40+.19*moisture+.30*elevation+.14*cold;
+    const double shape=.44+.94*deposit+.095*ripple;
+    const double thickness=base*shape*coverage*edge*retention;
+    if constexpr (withGradient) {
+        const double baseSlope=.30*elevationSlope+.14*.0064*coldSlope;
+        gradient=gradient*(1+shape*edge*retention*(baseSlope*coverage+base*coverageSlope));
+        const auto stretchGradient=[&](Vec g) { return g-snowWind_*(stretch*dot(g,snowWind_)); };
+        const Vec accumulation=stretchGradient(driftGradient)*(.78*.94*driftSlope*driftFrequency)+
+            stretchGradient(rippleGradient)*((.22*.94*driftSlope+.095)*rippleFrequency);
+        const Vec slopeGradient=(snowWind_*retainingGradient.x+snowCrossWind_*retainingGradient.y)*planetRadius;
+        gradient=gradient+(accumulation*retention+slopeGradient*shape)*(base*coverage*edge);
+        if (distance>.01) gradient=gradient-offset*(planetRadius*planetRadius/distance*edgeSlope*base*shape*coverage*retention);
+    }
+    const double powder=std::clamp(.42+.36*cold+.24*deposit-.19*moisture-.25*(1-retention),.18,.93);
     return {thickness,powder};
 }
 

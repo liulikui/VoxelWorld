@@ -103,6 +103,23 @@ double rockBurial(const Planet& planet, Vec ground, Vec normal, PlantKind kind, 
     return std::min(.42,.028+buried-low*.68);
 }
 
+double treeBurial(const Planet& planet,Vec ground,Vec up,double size) {
+    const double elevation=length(ground)-planetRadius;
+    const auto cover=planet.snowpack(up,elevation);
+    if (cover.thickness<=.03) return .36;
+    double lowest=elevation-cover.thickness;
+    const Vec right=unit(cross(up,std::abs(up.z)<.9 ? Vec{0,0,1} : Vec{0,1,0}));
+    const Vec forward=cross(up,right);
+    const double reach=1.23*size;
+    for (int i=0;i<8;++i) {
+        const double yaw=tau*i/8;
+        const Vec d=unit(ground+(right*std::cos(yaw)+forward*std::sin(yaw))*reach);
+        const double height=planet.elevation(d);
+        lowest=std::min(lowest,height-planet.snowpack(d,height).thickness);
+    }
+    return std::max(.36,elevation-lowest+.12);
+}
+
 struct NearbyTile { EcologyTileKey key; double distance; };
 std::vector<NearbyTile> desiredTiles(const std::vector<Vec>& directions, double radius,
                                      std::size_t limit = maxResidentTiles, double width = tileSize) {
@@ -314,7 +331,7 @@ static std::vector<EcologyGpuInstance> generateTile(const Planet& planet, std::u
             const Vec up=family==0?dir:rock?normal:unit(dir*.54+normal*.46,dir);
             const Vec ground=dir*(planetRadius+surface.elevation);
             const double angle=tau*rand01(hash^7719);
-            const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?.36:.085;
+            const double sink=rock?rockBurial(planet,ground,normal,kind,size,angle):family==0?treeBurial(planet,ground,dir,size):.085;
             const Vec anchor=ground-(rock?normal:dir)*sink;
             result.push_back(pack(anchor,up,kind,size,angle,rock?rockClimate(climate):shade));
             if (ids) {
@@ -361,7 +378,8 @@ static std::vector<EcologyGpuInstance> generateAlpineForest(const Planet& planet
         const double grade=dot(surface.normal,d);
         if (keep>areaScale*habitat*smooth(.62,.88,grade)) continue;
         const double size=.94+1.32*rand01(hash^919);
-        trees.push_back(pack(d*(planetRadius+height-.45),d,PlantKind::Pine,size,
+        const double burial=.45+planet.snowpack(d,height).thickness;
+        trees.push_back(pack(d*(planetRadius+height-burial),d,PlantKind::Pine,size,
                              tau*rand01(hash^373),-(.80+.32*rand01(hash^724))));
     }
     return trees;

@@ -290,7 +290,10 @@ struct Dx12Renderer::Impl {
         unsigned snowDivisions{};
         std::vector<GpuVertex> snowSource;
         Upload snowMesh;
+        std::vector<std::uint32_t> snowAffected;
+        std::uint64_t snowSelectionRevision{};
         std::uint64_t snowMeshRevision{};
+        unsigned snowMeshDivisions{};
         bool snowDraw{};
 #if VOXEL_PROFILING
         TerrainLodHistogram lodTriangles{};
@@ -2393,6 +2396,10 @@ struct Dx12Renderer::Impl {
         const auto useSnowMesh=[&](const TerrainPage& page) {
             return drawSnow && page.snowDraw && page.snowMeshRevision==snowFieldGeneration;
         };
+        std::vector<TerrainPage*> snowPages;
+#if VOXEL_PROFILING
+        std::vector<std::pair<const TerrainPage*,unsigned>> shadowPageStats;
+#endif
         const auto collectPage = [&](TerrainPage& page) {
             const RelativeBounds box(page.bounds, camera.eye);
             if (box.visible(camera, xScale, yScale)) visible.push_back(&page);
@@ -2409,14 +2416,18 @@ struct Dx12Renderer::Impl {
                 if (trace) cascadeMask|=1u<<i;
 #endif
             }
-            if (drawSnow && !page.snowSource.empty()) prepareSnowPage(page);
+            if (drawSnow && !page.snowSource.empty() && selectSnowPage(page)) snowPages.push_back(&page);
 #if VOXEL_PROFILING
-            if (cascadeMask) perfShadowPage(page,cascadeMask,useSnowMesh(page));
+            if (cascadeMask) shadowPageStats.emplace_back(&page,cascadeMask);
 #endif
         };
         for (auto& [key,page] : terrainPages) collectPage(page);
         for (auto& [key,page] : modelPages) collectPage(page);
         for (auto& page : retiringTerrain) collectPage(page);
+        prepareSnowPages(snowPages);
+#if VOXEL_PROFILING
+        for (const auto& [page,mask]:shadowPageStats) perfShadowPage(*page,mask,useSnowMesh(*page));
+#endif
         const auto drawBatch=[&](const D3D12_VERTEX_BUFFER_VIEW& view,UINT count,UINT& primitiveBase) {
             if (!count) return;
             const UINT primitiveData[]{primitiveBase,count/3};
@@ -3309,6 +3320,7 @@ void Dx12Renderer::stageTerrainPage(Key page, Box bounds, const std::vector<GpuV
     if (snow) {
         entry.snowSource=vertices;
         entry.snowDivisions=unsigned(std::clamp(std::lround(16*gridSpacing(page.densityShift)),2l,16l));
+        entry.snowSelectionRevision=0;
         entry.snowMeshRevision=0;
     }
     entry.bounds = bounds;

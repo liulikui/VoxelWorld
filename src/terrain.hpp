@@ -215,6 +215,12 @@ private:
     template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing,
                                                      double fieldSpacing=0) const;
     template<bool withGradient> SnowpackSample sampleSnowpack(Vec direction, double elevation, Vec& gradient) const;
+    struct SnowSlopeGrid {
+        double step{};
+        int half{};
+        std::vector<float> retention;
+        double sample(double x, double y, Vec* gradient) const;
+    };
     template<bool withGradient> double geologyNoise(Vec p, Vec& gradient, unsigned layer) const;
     void buildGeology(std::uint64_t seed);
     TerrainPreset preset_;
@@ -230,7 +236,9 @@ private:
     std::array<Vec, biomes.size()> ecologySites_{};
     Vec snowBasinDirection_{};
     Vec snowWind_{};
+    Vec snowCrossWind_{};
     EcologyClimate snowBasinClimate_{};
+    SnowSlopeGrid snowBasinSlopes_, snowTrailSlopes_;
     std::vector<AlpineRegion> alpineRegions_;
     std::vector<unsigned> alpineOffsets_, alpineIndices_;
     std::size_t alpineLookout_{};

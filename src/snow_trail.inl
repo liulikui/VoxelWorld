@@ -63,12 +63,30 @@ struct SnowTrail {
 
 struct SnowTrailScenery {
     static constexpr auto id=std::numeric_limits<std::uint64_t>::max()-9;
+    struct RockRange { Box bounds; std::size_t first,count; };
     Box bounds{};
     std::vector<GpuVertex> vertices;
+    std::vector<Triangle> rockTriangles;
+    std::vector<RockRange> rocks;
+
+    double hitFraction(Vec from,Vec to) const {
+        double fraction=1;
+        const Vec delta=to-from;
+        for (const auto& rock:rocks) {
+            double entry=0,exit=fraction;
+            if (!clip(rock.bounds,from,delta,entry,exit)) continue;
+            for (std::size_t i=rock.first;i<rock.first+rock.count;++i) {
+                const auto hit=triangleRay(rockTriangles[i],from,to);
+                if (hit.state==Hit::State::Contact) fraction=std::min(fraction,hit.fraction);
+            }
+        }
+        return fraction;
+    }
 };
 
 SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
     std::vector<Vertex> mesh;
+    SnowTrailScenery result;
     struct Rock { double x,y,width,length,height,phase; };
     constexpr Rock rocks[]{
         {-3.7,2.7,1.29,1.46,1.09,.6}, {-5.1,5.1,2.58,2.35,2.42,2.5},
@@ -84,6 +102,7 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
     };
     constexpr int sides=28;
     const auto rockAt=[&](const Rock& rock) {
+        const auto first=mesh.size();
         const Vec center=trail.position(planet,rock.x,rock.y);
         const auto ringPoint=[&](int i,double h,double radius) {
             const double theta=i*(2*pi/sides)+rock.phase;
@@ -109,7 +128,7 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
         };
         const auto pack=planet.snowpack(unit(center),length(center)-planetRadius);
         const auto climate=planet.climate(unit(center),length(center)-planetRadius);
-        const double thickness=std::clamp(.065+rock.height*.095+pack.thickness*.55,.23,1.20);
+        const double thickness=std::clamp(.05+rock.height*.061+pack.thickness*.33,.16,.78);
         const auto cap=[&](int i,int row) {
             const double angle=i*(2*pi/sides);
             const double overhang=.79+.085*std::sin(3*angle+rock.phase)+.06*std::cos(7*angle-rock.phase);
@@ -145,6 +164,14 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
             }
             for (int row=0;row<5;++row) emitRing(cap,row,5,i,snow,true);
         }
+        Box bounds{center,center};
+        const auto start=result.rockTriangles.size();
+        for (std::size_t i=first;i<mesh.size();i+=3) {
+            const Triangle triangle{{mesh[i].position,mesh[i+1].position,mesh[i+2].position}};
+            for (const auto p:triangle.vertices) { bounds.lo=min(bounds.lo,p); bounds.hi=max(bounds.hi,p); }
+            result.rockTriangles.push_back(triangle);
+        }
+        result.rocks.push_back({bounds,start,result.rockTriangles.size()-start});
     };
     for (const auto& rock:rocks) rockAt(rock);
 
@@ -190,7 +217,6 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
             branch(base,base+trail.up*(.13+.15*(.5+.5*std::cos(i+j*1.4)))+direction*.14,.009,.002,wood);
         }
     }
-    SnowTrailScenery result;
     result.bounds={trail.origin,trail.origin};
     result.vertices.reserve(mesh.size());
     for (const auto& v:mesh) {

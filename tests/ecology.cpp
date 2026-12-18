@@ -70,7 +70,10 @@ int main() {
                 std::memcmp(points.data(), again.data(), points.size() * sizeof(EcologyGpuInstance)) == 0),
                 "tile placements repeat byte for byte");
             for (const auto& p : points) {
-                check(ecologyTileAt(unit(position(p))) == tile && std::abs(first.sdf(position(p))) < .5,
+                const Vec point=position(p), up=unit(point);
+                const double depth=-double(first.sdf(point));
+                const bool buriedTree=biome==Biome::Snow && ecologyTree(PlantKind(p.kind));
+                check(ecologyTileAt(up)==tile && (buriedTree ? depth>=first.snowpack(up,first.elevation(up)).thickness : std::abs(depth)<.5),
                       "unique tile ownership and radial ground placement");
             }
         }
@@ -114,6 +117,20 @@ int main() {
             check(thin.sink>0 && thin.sink<thinPack.thickness*.6 && thick.sink>thin.sink*4 &&
                   thick.sink<thickPack.thickness && tracks.lifts().empty(),
                   "thin snow limits the depression and resting in powder emits no snow burst");
+            tracks.stepInvoker(thick,ground,tangent,thickPack,1.0/60,0);
+            check(thick.sink==0 && !thick.stampId,"steep terrain releases an invoker without lowering it into the rock");
+            const auto key=ecologyTileAt(up);
+            unsigned rooted=0;
+            for (int y=-1;y<=1;++y) for (int x=-1;x<=1;++x) {
+                for (const auto& tree:generateEcologyTile(first,42,{key.face,key.u+x,key.v+y},1)) {
+                    const Vec p=position(tree), d=unit(p);
+                    const double h=first.elevation(d), snow=first.snowpack(d,h).thickness;
+                    if (snow<.08) continue;
+                    check(length(p)-planetRadius<h-snow-.08,"snowy tree trunks start below the underlying soil");
+                    ++rooted;
+                }
+            }
+            check(rooted>0,"the snow scene has buried trees to verify");
             std::cout << "Winter basin snow depth " << thinnest << " to " << deepest << " m, snow scene origin "
                       << here.thickness << " m.\n";
         }
