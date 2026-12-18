@@ -106,7 +106,7 @@
     脚掌与 Invoker 怎么把雪压出坑和雪埂、压痕怎么变成真正被细分的三角面、雪粉怎么抛起来、
     雪面又怎么在延迟着色里被认出“这是雪”。中间有一节专门讲<b>雪地交互上线后紧接着的那次修复</b>——
     同一份交互计算原来在顶点着色器里被算了 N 遍，最后被搬到了 Compute 队列。
-    所有数字都来自 <code>a70905c</code> 的代码，不靠猜（之后三个提交的改动见下面的版本说明）。
+    所有数字均取自 <code>a70905c</code> 的代码，未做估算（其后三个提交的改动见正文开头的版本说明）。
   </p>
 </header>
 
@@ -128,15 +128,15 @@
 
   <div class="callout">
     <p>
-      <b>版本说明（重要）</b>：本文档对应当前代码 <code>a70905c</code>，也就是 <code>0add183</code>（雪地交互 + 雪粉）
-      和 <code>5446cd8</code>（把草/树交互姿态搬到 Compute 队列，第 7 节那次修复）之后的实现。
-      之后 <code>0bb06c8</code> / <code>38ac128</code> / <code>2446063</code> 三个提交又对这块做了迭代，主要差异：
+      <b>版本说明（维护前必读）</b>：本文档描述的是提交 <code>a70905c</code> 时的实现，覆盖
+      <code>0add183</code>（雪地交互 + 雪粉）与 <code>5446cd8</code>（把草/树交互姿态搬到 Compute 队列，即第 7 节那次修复）。
+      其后的 <code>0bb06c8</code> / <code>38ac128</code> / <code>2446063</code> 三个提交又迭代了这块，主要差异：
       雪层厚度从“基厚 0.385 m + 风积 ±0.095 m”换成了
       <code>thickness = base(0.40 + .19·moisture + .30·elevation + .14·cold) × shape(.44 + .94·deposit + .095·ripple) × coverage × edge × retention</code>，
       并新增了一条 <code>powder</code>（松软度）通道；压痕深度也改成由 <code>pack.thickness</code> 和 <code>pack.powder</code> 共同决定
       （脚掌 <code>min(scale·(.138+.085·powder+.036·|rise|), thickness·(.40+.23·powder))</code>），
       <code>loadedFraction</code> 的加载时长从固定 115 ms 变成 <code>0.065 + 0.37·depth</code> 秒。
-      本文档第 1～6 节讲的是结构与方法，公式里的系数以文末“常量表”为准；如果两者冲突，以仓库最新代码为准。
+      第 1～6 节讲的是结构与数据流，这些结论没有变；具体系数以文末“常量表”和仓库最新代码为准。
     </p>
   </div>
 
@@ -737,12 +737,12 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
   </p>
 
   <div class="callout">
-    <p><b>关于“大气 shader 也跟着改了”：</b>你记的其实是两件事。①<code>sky_lighting.hlsli</code>（天光/环境光模块，
-    里面是 <code>pbrDirect</code> 与 <code>skyIrradiance</code>）确实新增了 <code>snowFill</code>，并让
-    <code>skyIrradiance</code> 的强度改由 <code>skyLightWeight</code> 驱动（可以做天光强弱的 A/B）；
-    ②<code>atmosphere.hlsl</code> 只改了 <code>cbuffer Camera</code>：加了 <code>grassField</code> /
-    <code>grassFieldBounds</code> 两个 float4。所有 pass 共用这个 cbuffer，所以“改大气文件”看起来像改了大气，
-    其实只是加了两条数据通道。</p>
+    <p><b>容易混淆的两处改动：雪面补光不在大气文件里。</b>
+    ① <code>sky_lighting.hlsli</code>（天光/环境光模块，内含 <code>pbrDirect</code> 与 <code>skyIrradiance</code>）新增了
+    <code>snowFill</code>，并让 <code>skyIrradiance</code> 的强度改由 <code>skyLightWeight</code> 驱动（可做天光强弱的 A/B）；
+    ② <code>atmosphere.hlsl</code> 只在 <code>cbuffer Camera</code> 里加了 <code>grassField</code> /
+    <code>grassFieldBounds</code> 两个 float4——那是交互区域的数据通道，所有 pass 共用这份 cbuffer。
+    两个文件出现在同一批提交里，但大气散射本身没有改动。</p>
   </div>
 
   <p class="sub">
@@ -892,7 +892,7 @@ return albedo * scatter * (powder * day * hemi);</code></pre>
   <h2><span class="no">8</span>怎么验证：四个可复现的离线用例</h2>
 
   <p>
-    雪地这种东西最容易“看着像、其实没接上”。所以两次提交都配了可在 CI / 本地跑的离线捕获，
+    雪地交互最容易出现“画面看着像、数据其实没接上”的问题，所以两次提交都配了可在 CI / 本地跑的离线捕获，
     它们不看截图好不好看，只断言几何与光照的<b>数值关系</b>。
   </p>
 
