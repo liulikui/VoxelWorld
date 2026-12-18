@@ -77,6 +77,22 @@ Ecology 在 Compute 队列缓存受交互影响的草叶枢轴以及 PP2 的关�
 
 `--capture-ecology-deformation <目录>` 使用 WARP 和 DX12 Debug Layer 运行固定场景，输出缓存开关的截图、关节缓存使用量和逐阶段耗时。硬件提速以显卡实机 A/B 采样为准。
 
+#### 复测 Ctrl+3 雪谷
+
+```powershell
+.\VoxelWorldViewer.exe --capture-live-snow .\snow-run --perf-capture .\snow-run\snow.vperf --flight-resolution 1280x720 --invokers 2 --voxel-density 1 --sdf-threads 8
+```
+
+采集会等植被淡入结束，记录 16 帧停留和 50 帧移动，然后单独生成截图与雪槽深度读回。对比帧率时使用相同的分辨率、Invoker 数量和画质设置，观察移动段的 GPU span、CPU DX12 record、Ecology G-Buffer 和 Clouds。此模式关闭垂直同步。
+
+`--ecology-depth-prepass all` 会先绘制植被深度，再以 `EQUAL` 绘制材质。默认 `off`。比较时看父阶段 **Ecology G-Buffer** 的耗时，因为它包含深度预通道。`Ecology opaque` 和 `Ecology dither` 的流水线计数覆盖各自的材质绘制。
+
+RTX 4070 Ti SUPER 的雪谷移动段里，材质批次的像素着色器调用中位数从 17.4 万降到 6.3 万，但第二次绘制约 2,235 万个图元，使父阶段中位耗时从 5.28 ms 增到 9.73 ms。
+
+`--no-cloud-short-ray-sampling` 可恢复近景短射线的完整云采样。使用相同的云质量设置和视角，比较采集目录中的 `after.cloud-opacity.bmp` 和 `after.pipeline.txt`。
+
+在 768×432 的同路线截图测试中，锁定云风并关闭动态生态物体。用默认云参数，以及覆盖率 0.95、密度 3.5 的浓云参数复测，两组优化前后的成像与云不透明度差异都在 8 位图像的一个灰阶以内。
+
 ## 编译和发行
 
 ```powershell

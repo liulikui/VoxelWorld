@@ -183,3 +183,13 @@ GBuffer ecologyShade(EcoSurface input) {
 }
 GBuffer ecologyOpaquePS(EcoSurface input) { return ecologyShade(input); }
 GBuffer ecologyPS(EcoSurface input) { clipEcologyCoverage(input); return ecologyShade(input); }
+
+void ecologyDepthPS(EcoSurface input) { clipEcologyCoverage(input); }
+
+[earlydepthstencil]
+GBuffer ecologyDepthEqualPS(EcoSurface input) {
+    // Different surfaces can share the same depth. Retain the coverage test
+    // so a discarded fragment cannot color a pixel another surface owns.
+    clipEcologyCoverage(input);
+    return ecologyShade(input);
+}

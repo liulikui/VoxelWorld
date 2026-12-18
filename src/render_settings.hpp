@@ -63,7 +63,7 @@ struct RenderSettings {
     double cloudWeatherKm{1400}, cloudFormationKm{45}, cloudWindSpeed{25};
     double cloudDetailStrength{1}, cloudSelfShadowStrength{1}, cloudStormStrength{};
     double cloudSeaStrength{};
-    bool tallCloudsEnabled{true};
+    bool tallCloudsEnabled{true}, cloudShortRaySampling{true};
     bool taaEnabled{true}, tsrEnabled{true}, cloudTemporalEnabled{true};
     int taaSamples{16}, cloudSampling{1}; // Full / two-phase checkerboard / four-phase 2x2.
     double taaHistoryWeight{0.9}, taaJitter{1}, taaVarianceGamma{1.25}, taaDepthThreshold{0.01};
@@ -76,6 +76,7 @@ struct RenderSettings {
     bool ecologyWind{true}, ecologyDistanceShadows{true}, ecologyContactShadows{true}, ecologyValleyFog{true};
     bool grassInteractionEnabled{true};
     bool ecologyDeformationCache{true};
+    bool ecologyDepthPrepass{};
     double grassInteractionRadiusM{45.0}, grassInteractionStrength{1.0};
 };
 
@@ -181,7 +182,8 @@ inline bool sameHistorySettings(const RenderSettings& a, const RenderSettings& b
     if (a.shadowsEnabled != b.shadowsEnabled || a.shadowResolution != b.shadowResolution ||
         a.atmosphereEnabled != b.atmosphereEnabled || a.skyLightEnabled != b.skyLightEnabled ||
         a.renderDebug != b.renderDebug || a.cloudsEnabled != b.cloudsEnabled || a.tallCloudsEnabled != b.tallCloudsEnabled ||
-        a.cloudSteps != b.cloudSteps || a.taaEnabled != b.taaEnabled || a.tsrEnabled != b.tsrEnabled ||
+        a.cloudSteps != b.cloudSteps || a.cloudShortRaySampling != b.cloudShortRaySampling ||
+        a.taaEnabled != b.taaEnabled || a.tsrEnabled != b.tsrEnabled ||
         a.taaSamples != b.taaSamples || a.cloudTemporalEnabled != b.cloudTemporalEnabled ||
         a.cloudSampling != b.cloudSampling || a.grassInteractionEnabled != b.grassInteractionEnabled) return false;
     const auto equal = [&](const auto& parameters) {

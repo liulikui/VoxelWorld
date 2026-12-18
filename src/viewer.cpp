@@ -228,6 +228,17 @@ Options readOptions() {
             }
             return false;
         };
+        if (option == L"--ecology-depth-prepass") {
+            const auto mode=next();
+            if (mode==L"off") result.render.ecologyDepthPrepass=false;
+            else if (mode==L"all") result.render.ecologyDepthPrepass=true;
+            else throw std::invalid_argument("--ecology-depth-prepass requires off or all");
+            continue;
+        }
+        if (option == L"--no-cloud-short-ray-sampling") {
+            result.render.cloudShortRaySampling=false;
+            continue;
+        }
         if (option == L"--warp") result.warp = true;
         else if (option == L"--d3d-debug") result.d3dDebug = true;
         else if (option == L"--vsync") result.render.vsyncEnabled = true;
@@ -500,7 +511,7 @@ Options readOptions() {
         throw std::invalid_argument("--perf-invoker exceeds the invoker count");
     if (result.perfPath.empty() && (result.perfFrames || result.perfMarkers || result.perfInvoker))
         throw std::invalid_argument("Performance options require --perf-capture FILE");
-    if (!result.perfPath.empty() && ((!result.captures.empty() && !result.ecologyPoseCapture) || result.flightExport.enabled ||
+    if (!result.perfPath.empty() && ((!result.captures.empty() && !result.ecologyPoseCapture && !result.liveSnowCapture) || result.flightExport.enabled ||
         !result.birdCloseupCapture.empty() || !result.saveOrbitToCtrl6.empty() || result.cloudFlight))
         throw std::invalid_argument("Use performance capture in interactive mode");
 #endif
@@ -2519,7 +2530,18 @@ private:
 
     int captureLiveSnow() {
         renderer_->setCaptureResolution(opts_.flightExport.width,opts_.flightExport.height);
-        opts_.render.taaEnabled=false;
+#if VOXEL_PROFILING
+        std::optional<perf::Recorder> snowRecording;
+        if (!opts_.perfPath.empty()) {
+            snowRecording.emplace(opts_.perfPath,*renderer_,opts_.seed,opts_.perfMarkers);
+            renderer_->setFramePipelining(true);
+        }
+        const bool profiling=snowRecording.has_value();
+        std::uint64_t saved=0;
+#else
+        constexpr bool profiling=false;
+#endif
+        if (!profiling) opts_.render.taaEnabled=false;
         shapes_.clear();
         std::ofstream report(opts_.captures/"live-snow.txt");
         report << "hardware=" << !renderer_->isWarp() << '\n';
@@ -2527,22 +2549,59 @@ private:
         const auto page=terrainPages_.find(renderPage(support));
         if (page!=terrainPages_.end()) report << "support_page_base_vertices=" << page->second.triangles*3 << '\n';
         drawTerrain(camera(),{},opts_.captures/"before.png");
-        for (int i=0;i<16;++i) {
-            buildObjects(1.0/60);
+        if (profiling) {
+            // Let newly streamed plants finish fading in before measuring steady rendering.
+            const auto warmup=Clock::now();
+            do { drawTerrain(camera(),{}); } while (milliseconds(warmup)<1000*(ecologyFadeSeconds+.3));
+        }
+        const auto step=[&](int movingFrame) {
+#if VOXEL_PROFILING
+            trace=snowRecording && (!opts_.perfFrames || saved<opts_.perfFrames) ? snowRecording->begin(perf::now()) : nullptr;
+            PERF_STAMP(cpu[perf::Physics].start);
+#endif
+            if (movingFrame>=0) moveInvoker(1,movingFrame<23 ? .30 : -.22,1.0/30,false);
+            PERF_STAMP(cpu[perf::Physics].end);
+            PERF_STAMP(cpu[perf::Objects].start);
+            buildObjects(movingFrame>=0 ? 1.0/30 : 1.0/60);
+            PERF_STAMP(cpu[perf::Objects].end);
+#if VOXEL_PROFILING
+            if (trace) {
+                trace->terrain=unsigned(opts_.terrain);
+                trace->invokers=invokers_.size();
+                trace->selected=selected_+1;
+                trace->vertices=objects_.size();
+            }
+            renderer_->setPerfFrame(trace);
+#endif
             drawTerrain(camera(),objects_);
+#if VOXEL_PROFILING
+            if (trace) {
+                trace->pages=renderer_->cpuTiming().visiblePages;
+                trace->wall.end=perf::now();
+                saved=snowRecording->submit(*renderer_);
+                trace=nullptr;
+            }
+#endif
+        };
+        for (int i=0;i<16;++i) {
+            step(-1);
         }
         const auto settledVertices=renderer_->snowDrawVertices();
         std::size_t peakPowder=0;
         for (int i=0;i<50;++i) {
-            moveInvoker(1,i<23 ? .30 : -.22,1.0/30,false);
-            buildObjects(1.0/30);
-            drawTerrain(camera(),objects_);
+            step(i);
             const auto powder=renderer_->snowPowderQuads();
             if (powder>peakPowder) {
                 peakPowder=powder;
-                drawTerrain(camera(),objects_,opts_.captures/"powder.png");
+                if (!profiling) drawTerrain(camera(),objects_,opts_.captures/"powder.png");
             }
         }
+#if VOXEL_PROFILING
+        if (snowRecording) {
+            snowRecording->finish(*renderer_);
+            renderer_->setFramePipelining(false);
+        }
+#endif
         drawTerrain(camera(),objects_,opts_.captures/"after.png",true);
         const auto reportAfter=renderer_->diagnostics();
         const auto followVertices=renderer_->snowDrawVertices();

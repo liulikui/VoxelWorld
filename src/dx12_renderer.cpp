@@ -1078,6 +1078,19 @@ struct Dx12Renderer::Impl {
         const auto ecoShadowVS = compile("ecologyShadowVS", "vs_5_0");
         build(ecologyDrawDescription, ecoVS, "ecologyPS", ecologyDraw);
         build(ecologyDrawDescription, ecoVS, "ecologyOpaquePS", ecologyDrawOpaque);
+        auto ecologyDepth=ecologyDrawDescription;
+        ecologyDepth.NumRenderTargets=0;
+        std::fill(std::begin(ecologyDepth.RTVFormats),std::end(ecologyDepth.RTVFormats),DXGI_FORMAT_UNKNOWN);
+        build(ecologyDepth,ecoVS,"ecologyDepthPS",ecologyDepthDither);
+        ecologyDepth.InputLayout={inputs,UINT(std::size(inputs))};
+        ecologyDepth.VS=ecoVS.bytecode();
+        require(device->CreateGraphicsPipelineState(&ecologyDepth,IID_PPV_ARGS(&ecologyDepthOpaque)),
+                "Create opaque ecology depth prepass");
+        auto ecologyEqual=ecologyDrawDescription;
+        ecologyEqual.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+        ecologyEqual.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_EQUAL;
+        build(ecologyEqual,ecoVS,"ecologyDepthEqualPS",ecologyEqualDither);
+        build(ecologyEqual,ecoVS,"ecologyOpaquePS",ecologyEqualOpaque);
         {
             auto ecoWire = ecologyDrawDescription;
             ecoWire.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
@@ -1466,13 +1479,28 @@ struct Dx12Renderer::Impl {
         }
     }
 
-    void drawEcology(bool shadowPass, bool countFragments=false, UINT shadowCascade=0, bool wireframe=false) {
+    void bindEcologyGeometry() {
         list->SetGraphicsRootShaderResourceView(5, ecologyInput->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(6, ecologyVisible->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(9, ecologyPivots->GetGPUVirtualAddress());
         list->SetGraphicsRootShaderResourceView(18,ecologyPoseWork->GetGPUVirtualAddress());
         list->IASetVertexBuffers(0, 1, &ecologyVertexView);
         list->IASetIndexBuffer(&ecologyIndexView);
+    }
+
+    void drawEcologyDepth() {
+        bindEcologyGeometry();
+        constexpr UINT bucketCommands=ecologyMeshTiers*plantKinds;
+        list->SetPipelineState(ecologyDepthOpaque.Get());
+        list->ExecuteIndirect(ecologySignature.Get(),bucketCommands,ecologyArgs.Get(),0,nullptr,0);
+        list->SetPipelineState(ecologyDepthDither.Get());
+        list->ExecuteIndirect(ecologySignature.Get(),bucketCommands,ecologyArgs.Get(),
+                              UINT64(bucketCommands)*sizeof(EcologyDrawCommand),nullptr,0);
+    }
+
+    void drawEcology(bool shadowPass, bool countFragments=false, UINT shadowCascade=0, bool wireframe=false,
+                     bool depthEqual=false) {
+        bindEcologyGeometry();
         if (shadowPass) {
             const UINT baseGroup = 2 * ecologyMeshTiers + (shadowCascade == 0 ? 0u : 2u);
             const UINT64 opaqueOffset = UINT64(baseGroup * plantKinds) * sizeof(EcologyDrawCommand);
@@ -1488,7 +1516,8 @@ struct Dx12Renderer::Impl {
             if (!countFragments) perfBoundary(perf::Opaque,true);
 #endif
             list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
-                                   wireframe ? ecologyWireframeOpaque.Get() : ecologyDrawOpaque.Get());
+                                   wireframe ? ecologyWireframeOpaque.Get() :
+                                   depthEqual ? ecologyEqualOpaque.Get() : ecologyDrawOpaque.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), 0, nullptr, 0);
 #if VOXEL_PROFILING
             if (!countFragments) {
@@ -1497,7 +1526,8 @@ struct Dx12Renderer::Impl {
             }
 #endif
             list->SetPipelineState(countFragments ? ecologyOverdraw.Get() :
-                                   wireframe ? ecologyWireframe.Get() : ecologyDraw.Get());
+                                   wireframe ? ecologyWireframe.Get() :
+                                   depthEqual ? ecologyEqualDither.Get() : ecologyDraw.Get());
             list->ExecuteIndirect(ecologySignature.Get(), bucketCommands, ecologyArgs.Get(), ditherOffset, nullptr, 0);
 #if VOXEL_PROFILING
             if (!countFragments) perfBoundary(perf::Dither,false);
@@ -2348,6 +2378,7 @@ struct Dx12Renderer::Impl {
         frame.cloudTemporal[2] = float(settings.cloudHistoryWeight); frame.cloudTemporal[3] = float(settings.cloudSampling);
         frame.cloudTemporalFilter[0] = float(settings.cloudDepthThreshold);
         frame.cloudTemporalFilter[1] = cloudAccumulation ? float(settings.cloudRayJitter) : 0.0f;
+        frame.cloudTemporalFilter[2] = settings.cloudShortRaySampling ? 1.0f : 0.0f;
         void* mapped = nullptr; const D3D12_RANGE noReads{0,0};
         require(frameUpload->Map(0, &noReads, &mapped), "Map frame constants");
         std::memcpy(mapped, &frame, sizeof(frame));
@@ -2572,7 +2603,15 @@ struct Dx12Renderer::Impl {
         list->EndQuery(materialTimestamps.Get(),D3D12_QUERY_TYPE_TIMESTAMP,9);
         perfBoundary(perf::Plants,true);
 #endif
-        if (drawPlants) drawEcology(false, false, 0, camera.wireframe);
+        if (drawPlants) {
+            const bool prepass=settings.ecologyDepthPrepass && !camera.wireframe;
+            if (prepass) {
+                list->OMSetRenderTargets(0,nullptr,FALSE,&sceneDsv);
+                drawEcologyDepth();
+                list->OMSetRenderTargets(4,targets,FALSE,&sceneDsv);
+            }
+            drawEcology(false,false,0,camera.wireframe,prepass);
+        }
         transition(*list.Get(), albedo.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), normal.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         transition(*list.Get(), motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2918,6 +2957,7 @@ struct Dx12Renderer::Impl {
     ComPtr<ID3D12PipelineState> stormOpticalPipeline;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> ecologyCull, ecologyDraw, ecologyDrawOpaque, ecologyWireframe, ecologyWireframeOpaque, ecologyShadow, ecologyShadowOpaque;
+    ComPtr<ID3D12PipelineState> ecologyDepthOpaque,ecologyDepthDither,ecologyEqualOpaque,ecologyEqualDither;
     ComPtr<ID3D12PipelineState> ecologyDeform;
     ComPtr<ID3D12PipelineState> renderDebugPipeline, surfaceOverdraw, ecologyOverdraw;
     ComPtr<ID3D12CommandSignature> ecologySignature;

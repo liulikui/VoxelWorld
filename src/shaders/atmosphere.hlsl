@@ -21,7 +21,7 @@ cbuffer Camera : register(b0) {
     float4 taaParams; // enabled, history valid, maximum feedback, variance gamma
     float4 taaFilter; // motion response, depth rejection, sharpening, frame index
     float4 cloudTemporal; // enabled, history valid, feedback, sparse sampling pattern
-    float4 cloudTemporalFilter; // depth rejection, ray jitter strength
+    float4 cloudTemporalFilter; // depth rejection, ray jitter strength, short-ray sampling
     float4 cloudWindDelta; // inverse wind rotation between this frame and the previous one
     float4 materialMode; // sampling method, atlas method, variance compensation, shading rate
     float4 materialDetail; // period meters, normal strength, contrast, mip bias
