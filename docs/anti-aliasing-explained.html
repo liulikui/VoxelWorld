@@ -519,6 +519,100 @@ footer{margin-top:70px;padding-top:22px;border-top:1px solid var(--line);color:#
     <figcaption><b>看这里：</b>两边都是先在 50% 分辨率下渲染。左边是单帧直接放大——细线和圆圈的边缘全是台阶，而且因为每帧采样点位置在抖，边缘的台阶每分钟都在变。右边每帧把采样点抖一点点再累积 64 帧，细节被一帧一帧"补"回来，边缘变成平滑的连续过渡。<b>这就是 TAA/TSR 家族共用的核心机制</b>：一帧的信息不够，那就用 64 帧凑。</figcaption>
   </figure>
 
+  <h3>差异①：同样是"混合历史"，为什么一个永远脏、一个越攒越干净</h3>
+
+  <p>TAA 的混合公式是这样的（w 通常取 0.1）：</p>
+
+  <p class="fml">H<sub>新</sub> = (1 − w) · H<sub>旧</sub> + w · C<sub>当前</sub></p>
+
+  <p>这是一个<b>指数移动平均</b>（一阶 IIR）：记忆长度永远是"最近约 1/w 帧"，历史权重按 0.9、0.9²、0.9³… 等比衰减。注意 <b>w 是常数</b>——它不知道这个像素的历史是攒了 8 帧还是 200 帧，也不知道这份历史刚才有没有被判定为可疑。</p>
+
+  <p>后果可以直接算出来。设每帧输入带方差 σ² 的噪声，这个递推的稳态输出方差是：</p>
+
+  <p class="fml">σ<sub>out</sub>² = [ w / (2 − w) ] · σ²</p>
+
+  <p>w = 0.1 时只剩 5.3% 的方差，也就是噪声标准差压到 <b>0.23σ</b>——<span class="hl">再等多久都不会更好了</span>。屏幕上看到的就是：静止画面的细小颗粒永远在轻微跳动（俗称 shimmer / 沸腾），因为它每帧都雷打不动地吃进 10% 的新噪声。</p>
+
+  <p>TSR 把"常数 w"换成了"按有效样本数加权"。它给每个像素维护一个计数 n（这个像素历史上积累了多少<b>通过验证</b>的样本），混合式变成：</p>
+
+  <p class="fml">H<sub>新</sub> = ( n · H<sub>旧</sub> + C<sub>当前</sub> ) / ( n + 1 )</p>
+
+  <p>这其实就是"增量求平均"：n 越大，新样本的权重 1/(n+1) 越小。<b>噪声按 1/√n 下降</b>——n=64 时只剩 1/8，n=256 时只剩 1/16。于是静止画面会真的"洗干净"，然后基本冻结，而不是永远在 0.23σ 的噪声里晃。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-tsr-weight"></canvas>
+    <figcaption><b>看这里：</b>上下两条色带是同一个静止像素、同一份抖动输入的结果。上排 TAA 的抖动幅度<b>恒定在 0.23σ</b>，权重永远是 0.10；下排 TSR 的幅度按 <b>1/√n</b> 一路收缩，权重从 1.0 掉到 0.004，n 攒到 256 时已经几乎看不出跳动。右侧曲线把这件事画成一条水平线和一条衰减曲线：<b>TAA 永远卡在同一档，TSR 会收敛</b>。</figcaption>
+  </figure>
+
+  <div class="note">
+    <b>别误会成"那就把 n 累到无穷大"。</b>n 太大画面会变得"迟钝"——物体已经动了，它还死死抱着旧历史（这叫迟滞），表现就是拖尾。所以 TSR 里 n 有上限，而且一旦重投影验证失败、或检测到画面内容变化，就<b>把 n 清零</b>，逼它重新开始累积。换句话说，①和②是配套的：<span class="hl">只有能可靠判断"这份历史该不该信"，才敢按样本数去加权。</span>
+  </div>
+
+  <h3>差异②：判断"这块历史还属不属于同一个表面"，TSR 查得更狠</h3>
+
+  <p>TAA 要回答"上一帧的这个像素能不能拿来用"，通常只有三样武器：</p>
+  <ul class="tight">
+    <li><b>运动矢量（motion vector）</b>：把上一帧对应的采样位置搬过来；</li>
+    <li><b>深度差</b>：新旧深度差得太多就丢弃；</li>
+    <li><b>邻域钳制</b>：把历史颜色夹到当前 3×3 邻域的最小/最大值之间（就是前面那两节讲的 clamp / variance clipping）。</li>
+  </ul>
+
+  <p>这三样足够处理<b>平移</b>，但处理不了三类情况，而它们恰好是鬼影的主要来源：</p>
+  <ul class="tight">
+    <li><b>旋转与形变。</b>运动矢量是逐像素的近似，物体转过一个角度时，MV 会把"其实来自另一个朝向表面"的样本搬过来，深度还恰好差不多，钳制也拦不住 → 鬼影。</li>
+    <li><b>遮挡与脱离。</b>上一帧被前景挡住的背景，这一帧露出来了；那块历史里存的是<b>前景的颜色</b>，MV 指过去位置刚好对得上 → 拖影。这是最常见的鬼影类型。</li>
+    <li><b>相似但不同的表面。</b>两面墙、两片叶子、一层玻璃后面的物体——颜色相近、深度接近，任何只看颜色和深度的判据都会判"通过"。</li>
+  </ul>
+
+  <p>TSR 把这一步做成了一串<b>接受/拒绝测试</b>，任何一项不过，这块历史整份作废：</p>
+  <ul class="tight">
+    <li><b>深度</b>：新旧深度差，并允许按局部深度梯度解释的斜面；</li>
+    <li><b>法线</b>：从深度重建法线比较夹角——<b>旋转的表面会在这里露馅</b>；</li>
+    <li><b>速度一致性</b>：当前 MV 和周围 MV 场是否自洽——形变、旋转，以及"MV 本身就算错了"的情况在这里被发现；</li>
+    <li><b>遮挡关系</b>：结合上一帧的深度判断这块当时到底可不可见，不可见就直接拒；</li>
+    <li><b>颜色差</b>：最后一道，配合邻域钳制兜底。</li>
+  </ul>
+
+  <p>关键在于被拒之后的动作：不是"这一帧少混一点"，而是<b>把 n 清零、这帧直接用当前帧的颜色</b>——这个像素的历史重新开始。<span class="hl">TSR 宁愿丢掉一段本来还能用的历史，也不肯让一个来路不明的样本留在画面里。</span>这就是它鬼影明显少于 TAA 的原因。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-tsr-verify"></canvas>
+    <figcaption><b>看这里：</b>同一个快速横移的物体，左边只做"运动矢量 + 深度"检查，于是旧样本全被接受，物体身后拖出一串琥珀色鬼影；右边多查了法线、速度一致性、遮挡关系，判据不过就把历史作废，所以只有极淡的一帧残影。<b>下角的判据清单标红的两项，就是 TAA 结构上根本看不到的信息。</b></figcaption>
+  </figure>
+
+  <div class="note">
+    <b>为什么 TAA 不能也这么干？</b>能，而且不少实现确实加了深度/法线拒绝和方差裁剪（variance clipping 本身就是为此发明的）。真正的差别在<b>数据结构</b>：TSR 围绕"样本数 + 验证结果"设计，拒绝一次是干净的（n 归零即可）；TAA 的常数权重结构里，拒绝只能靠钳制把颜色"拉回来"，一旦钳制盒被撑大，鬼影就从缝里漏出来。
+  </div>
+
+  <h3>差异③：一个在"模糊"，一个在"重建"</h3>
+
+  <p>这条是观感差距最大的，也是很多人第一次看 UE5 画面时觉得"怎么又锐又不闪"的原因。</p>
+
+  <p>TAA 的累积本质是<b>平均</b>，而平均就是<b>低通滤波</b>。当内部渲染分辨率低于输出分辨率（TAAU / TSR 的常态）时，把 N 帧抖动样本加起来，等价于对每个输出像素做一次盒式滤波：噪声被压掉了，<b>高频也被一起压掉了</b>。表现就是"越看越软"——细纹理、小字、远处的栅栏和铁丝网最先糊。</p>
+
+  <p>TSR 在累积之外多做一件事：<b>用当前帧的邻域把高频重建回来</b>。要点是"平均的时候知道自己在平均什么"：平坦区域放开手滤（消噪），高对比、跨边界的区域收着（保边），最后拿邻域极值把过冲夹回去（反振铃）。机制细节在下一节展开，这里先只看结果差别。</p>
+
+  <figure class="demo">
+    <div class="swipe-hint">← 左右滑动查看完整图解 →</div>
+    <canvas id="cv-tsr-rebuild"></canvas>
+    <figcaption><b>看这里：</b>同一块画面（细竖线 + 斜边 + 一个圆点），同样的抖动采样，帧数一模一样从 1 累积到 72。左边只做累积平均：随帧数增加，细线逐渐糊成一片平均灰，<b>对比度一路掉</b>；右边在累积结果上做保边重建并用邻域极值反振铃：噪声同样被压掉，但细线的<b>对比度基本不降</b>。下方两个百分比就是同一块区域的峰谷差。</figcaption>
+  </figure>
+
+  <p>把三条差别并排放，它们其实是一句话的三种说法：<b>TAA 相信"平均"，TSR 相信"知道自己在平均什么"</b>。</p>
+
+  <div class="tbl-scroll">
+  <table>
+    <tr><th>环节</th><th>TAA</th><th>TSR</th></tr>
+    <tr><td>混合权重</td><td>常数 w ≈ 0.1</td><td>1/(n+1)，随有效样本数变化</td></tr>
+    <tr><td>稳态噪声</td><td>卡在 0.23σ，不再下降</td><td>按 1/√n 下降，可到 1/16 σ</td></tr>
+    <tr><td>历史验证</td><td>运动矢量 + 深度 + 邻域钳制</td><td>再加 法线 / 速度一致性 / 遮挡关系</td></tr>
+    <tr><td>累积之后</td><td>直接输出，等价一次低通</td><td>保边重建 + 反振铃，守住高频</td></tr>
+    <tr><td>观感</td><td>静止也轻微沸腾，越看越软</td><td>快速收敛，静止极干净且边缘锐利</td></tr>
+  </table>
+  </div>
+
   <h3>空间重建：细节到底是怎么被"补"回来的</h3>
 
   <p>先看清问题。TAA 这一套"抖动 + 累积"，本质是在做<b>平均</b>，而平均就是<b>低通滤波</b>——它把台阶抹平的同时，也会把真正的高频细节（细纹理、锐利边缘、小字）一起削掉。这就是为什么很多游戏的 TAA 看起来"糊、油、像贴了层膜"。</p>
@@ -1826,6 +1920,376 @@ function paintScene(g,W,H,ang,lw){
   });
 })();
 
+
+/* =========================================================
+   DEMO A —— TSR 差异①：固定权重 vs 按样本数加权
+   ========================================================= */
+(function(){
+  mount('cv-tsr-weight',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12'; ctx.fillRect(0,0,w,h);
+
+      var CYC=20;
+      var ph=(t%CYC)/CYC;
+      var n=Math.max(1, Math.round(1+ph*255));          // 1 → 256
+      var eT=0.23;                                       // TAA 稳态残差（相对单帧噪声）
+      var eS=Math.min(1, 1/Math.sqrt(n));                 // TSR 残差
+
+      var lx=28, sw=Math.min(268, (w-300)*0.42);
+      var rows=[
+        {y:64,  amp:eT, name:'TAA：w 恒为 0.10', col:'#ffb454', wgt:'w = 0.10', n:0},
+        {y:214, amp:eS, name:'TSR：w = 1/(n+1)', col:'#5ad1e0', wgt:'w = '+(1/(n+1)).toFixed(3), n:n}
+      ];
+
+      for(var r=0;r<rows.length;r++){
+        var R=rows[r], Y=R.y;
+        ctx.font='700 13px "Noto Sans SC",sans-serif';
+        ctx.fillStyle=R.col;
+        ctx.fillText(R.name, lx, Y-22);
+
+        // 一小块像素噪声：每格的灰度在 0.5 附近随机，抖动幅度 = 残差
+        var cols=18, rws=4, cw=sw/cols, ch=60/rws;
+        for(var ci=0;ci<cols;ci++){
+          for(var cj=0;cj<rws;cj++){
+            var hsh=Math.sin(ci*12.9898 + cj*78.233 + t*7.3)*43758.5453;
+            hsh=hsh-Math.floor(hsh);
+            var v=0.5 + R.amp*1.7*(hsh*2-1);
+            v=Math.max(0.05, Math.min(0.96, v));
+            ctx.fillStyle='rgba(233,238,251,'+v.toFixed(3)+')';
+            ctx.fillRect(lx+ci*cw, Y+cj*ch, cw-1.2, ch-1.2);
+          }
+        }
+        ctx.strokeStyle='rgba(255,255,255,.12)';
+        ctx.lineWidth=1;
+        ctx.strokeRect(lx+0.5, Y+0.5, sw-1, 60);
+
+        // 文字读数
+        var tx=lx+sw+22;
+        ctx.font='500 12px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#8b97ab';
+        ctx.fillText('混合权重', tx, Y+16);
+        ctx.font='700 12.5px "Noto Sans SC",sans-serif';
+        ctx.fillStyle=R.col;
+        ctx.fillText(R.wgt, tx, Y+36);
+
+        ctx.font='500 12px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#8b97ab';
+        ctx.fillText('残留噪声', tx, Y+60);
+        ctx.font='700 12.5px "Noto Sans SC",sans-serif';
+        ctx.fillStyle= R.amp<0.1 ? '#7ee787' : R.col;
+        ctx.fillText((R.amp).toFixed(2)+' σ', tx, Y+80);
+
+        if(R.n){
+          ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+          ctx.fillStyle='#66748c';
+          ctx.fillText('已累积 n = '+R.n, tx, Y+102);
+        }
+      }
+
+      /* ---- 右侧：残差随时间曲线 ---- */
+      var px=lx+sw+150, pw=w-px-30, py=58, phh=h-140;
+      if(pw>120 && phh>90){
+        ctx.strokeStyle='rgba(255,255,255,.10)';
+        ctx.lineWidth=1;
+        ctx.strokeRect(px+0.5, py+0.5, pw, phh);
+
+        var ymax=0.95;
+        function X(nn){ return px + (nn/256)*pw; }
+        function Yv(v){ return py+phh - Math.min(1,v/ymax)*phh; }
+
+        ctx.font='400 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#5d6a80';
+        ctx.fillText('残留噪声', px, py-8);
+        ctx.fillText('帧数 n →', px+pw-46, py+phh+16);
+
+        // TAA 水平线
+        ctx.strokeStyle='rgba(255,180,84,.85)';
+        ctx.lineWidth=1.8;
+        ctx.beginPath(); ctx.moveTo(px, Yv(eT)); ctx.lineTo(px+pw, Yv(eT)); ctx.stroke();
+
+        // TSR 1/sqrt(n)
+        ctx.strokeStyle='#5ad1e0';
+        ctx.lineWidth=2;
+        ctx.beginPath();
+        for(var s=0;s<=120;s++){
+          var nn=1+s/120*255;
+          var yy=Yv(1/Math.sqrt(nn));
+          if(s===0) ctx.moveTo(X(nn),yy); else ctx.lineTo(X(nn),yy);
+        }
+        ctx.stroke();
+
+        // 当前点
+        ctx.beginPath(); ctx.arc(X(n), Yv(eS), 4.5, 0, TAU);
+        ctx.fillStyle='#5ad1e0'; ctx.fill();
+        ctx.beginPath(); ctx.arc(X(n), Yv(eT), 4.5, 0, TAU);
+        ctx.fillStyle='#ffb454'; ctx.fill();
+
+        ctx.font='500 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#ffb454';
+        ctx.fillText('TAA 永远卡在这一档', px+8, Yv(eT)-9);
+      }
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('同一个静止像素、同样抖动的输入，两种累积方式的残留噪声', lx, 30);
+      if(h>386){
+        ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#5d6a80';
+        ctx.fillText('n 攒得越多，越敢信历史；一旦验证失败，n 立刻归零重来', lx, h-16);
+      }
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO B —— TSR 差异②：重投影验证
+   ========================================================= */
+(function(){
+  mount('cv-tsr-verify',{
+    frame:function(d,t){
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12'; ctx.fillRect(0,0,w,h);
+
+      var gap=16, pw=(w-30-gap-20)/2, phh=h-124;
+      var y0=58;
+
+      var cyc=4.6, ph=(t%cyc)/cyc;
+      var bx=ph*1.18-0.09;
+
+      function panel(x0,title,sub,checks,ghost){
+        ctx.fillStyle='#0d1320';
+        ctx.fillRect(x0,y0,pw,phh);
+        ctx.strokeStyle='rgba(255,255,255,.09)';
+        ctx.lineWidth=1;
+        ctx.strokeRect(x0+0.5,y0+0.5,pw,phh);
+
+        // 背景细纹（越靠右略亮）
+        ctx.save();
+        ctx.beginPath(); ctx.rect(x0,y0,pw,phh); ctx.clip();
+        var i;
+        for(i=0;i<pw;i+=9){
+          ctx.fillStyle='rgba(255,255,255,'+(0.010+0.014*(i/pw)).toFixed(3)+')';
+          ctx.fillRect(x0+i,y0,4,phh);
+        }
+        ctx.restore();
+
+        function bar(x,alpha,col){
+          var bw=pw*0.13, bx2=x0+x*pw;
+          ctx.fillStyle='rgba('+col+','+alpha+')';
+          ctx.fillRect(bx2, y0+phh*0.18, bw, phh*0.64);
+        }
+
+        // 鬼影（旧样本没被作废）
+        if(ghost){
+          for(var k=6;k>=1;k--){
+            var gp=bx-k*0.047;
+            if(gp>-0.15) bar(gp, 0.42*Math.pow(0.62,k-1), '255,180,84');
+          }
+        } else {
+          var gp2=bx-0.030;
+          if(gp2>-0.15) bar(gp2, 0.12, '255,180,84');
+        }
+        bar(bx, 1, '233,238,251');
+
+        // 标题
+        ctx.font='700 12.5px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#dfe6f2';
+        ctx.fillText(title, x0, y0-12);
+
+        // 判据清单
+        var cy=y0+phh-8-checks.length*17;
+        ctx.fillStyle='rgba(8,11,18,.80)';
+        ctx.fillRect(x0+1, cy-14, pw-2, checks.length*17+16);
+        for(var c=0;c<checks.length;c++){
+          var ck=checks[c];
+          ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+          ctx.fillStyle='#5d6a80';
+          ctx.fillText(ck[0], x0+8, cy+c*17);
+          ctx.font='700 11.5px "Noto Sans SC",sans-serif';
+          ctx.fillStyle= ck[1] ? '#7ee787' : '#ff7a9c';
+          ctx.fillText(ck[1]?'✓ 通过':'✗ 不通过', x0+pw-62, cy+c*17);
+        }
+
+        ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#66748c';
+        ctx.fillText(sub, x0, y0+phh+20);
+      }
+
+      panel(14,'TAA：只查 运动矢量 + 深度','旧样本照样混进来 → 拖出一条鬼影',
+        [['运动矢量',true],['深度差',true]], true);
+
+      panel(14+pw+gap,'TSR：再加 法线 / 速度 / 遮挡','判据不过 → n 清零，直接用当前帧',
+        [['运动矢量',true],['深度差',true],['法线夹角',false],['速度一致性',false],['遮挡关系',false]], false);
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('同一个快速横移的物体：琥珀色是没被作废的历史样本留下的残影', 14, 26);
+    }
+  });
+})();
+
+/* =========================================================
+   DEMO C —— TSR 差异③：时间模糊 vs 累积后重建
+   ========================================================= */
+(function(){
+  var LW=84, LH=42, MAXN=72, K=4.2;
+  var acc=null, cnt=0, lastT=-1, mA=0, mB=0, since=0;
+  var cA=null,cB=null,gA=null,gB=null,imgA=null,imgB=null;
+
+  // 低分辨率世界里的场景：细竖线 + 斜边 + 一个小圆点
+  function scene(x,y){
+    var v=0;
+    if(Math.sin(x*Math.PI*2/2.5) > 0.42) v=1;
+    if(x*0.55 + y*0.83 > LW*0.56) v=Math.max(v,0.60);
+    var dx=x-LW*0.17, dy=y-LH*0.50;
+    if(dx*dx+dy*dy < 30) v=Math.max(v,0.95);
+    return v;
+  }
+  function halton(i,b){
+    var f=1,r=0;
+    while(i>0){ f/=b; r+=f*(i%b); i=Math.floor(i/b); }
+    return r;
+  }
+  function ensure(){
+    if(acc) return;
+    acc=new Float32Array(LW*LH);
+    cA=document.createElement('canvas'); cA.width=LW; cA.height=LH;
+    cB=document.createElement('canvas'); cB.width=LW; cB.height=LH;
+    gA=cA.getContext('2d'); gB=cB.getContext('2d');
+    imgA=gA.createImageData(LW,LH); imgB=gB.createImageData(LW,LH);
+  }
+
+  mount('cv-tsr-rebuild',{
+    frame:function(d,t){
+      ensure();
+      var ctx=d.ctx,w=d.w,h=d.h;
+      ctx.clearRect(0,0,w,h);
+      ctx.fillStyle='#080b12'; ctx.fillRect(0,0,w,h);
+
+      if(lastT<0) lastT=t;
+      if(t-lastT > 0.10){
+        lastT=t;
+        var k=cnt+1;
+        var jx=halton(k,2)-0.5, jy=halton(k,3)-0.5;
+        for(var y=0;y<LH;y++){
+          for(var x=0;x<LW;x++) acc[y*LW+x] += scene(x+0.5+jx, y+0.5+jy);
+        }
+        cnt++;
+        if(cnt>=MAXN){ acc.fill(0); cnt=0; }
+      }
+      if(cnt<1) return;
+
+      var inv=1/cnt, tmp=new Float32Array(LW*LH), i2;
+      for(i2=0;i2<LW*LH;i2++) tmp[i2]=acc[i2]*inv;
+
+      /* 左：纯累积（等价一次低通） */
+      for(i2=0;i2<LW*LH;i2++){
+        var o=i2*4, v=Math.max(0,Math.min(1,tmp[i2]));
+        imgA.data[o]=imgA.data[o+1]=imgA.data[o+2]=v*255;
+        imgA.data[o+3]=255;
+      }
+      gA.putImageData(imgA,0,0);
+
+      /* 右：累积 + 保边重建（反锐化 + 邻域极值反振铃） */
+      for(var j=0;j<LH;j++){
+        for(var i=0;i<LW;i++){
+          var idx=j*LW+i, sum=0, mn=1, mx=0;
+          for(var dy=-1;dy<=1;dy++){
+            for(var dx2=-1;dx2<=1;dx2++){
+              var nx=i+dx2<0?0:(i+dx2>LW-1?LW-1:i+dx2);
+              var ny=j+dy<0?0:(j+dy>LH-1?LH-1:j+dy);
+              var vv=tmp[ny*LW+nx];
+              sum+=vv;
+              if(vv<mn) mn=vv;
+              if(vv>mx) mx=vv;
+            }
+          }
+          var sp=tmp[idx] + K*(tmp[idx]-sum/9);
+          sp=Math.max(mn-0.10, Math.min(mx+0.10, sp));
+          sp=Math.max(0,Math.min(1,sp));
+          var o2=idx*4;
+          imgB.data[o2]=imgB.data[o2+1]=imgB.data[o2+2]=sp*255;
+          imgB.data[o2+3]=255;
+        }
+      }
+      gB.putImageData(imgB,0,0);
+
+      /* 布局 */
+      var gap=16, pw=(w-34-gap)/2, py=56, phh=Math.min(h-140, pw/2);
+      ctx.imageSmoothingEnabled=true;
+      ctx.drawImage(cA, 16, py, pw, phh);
+      ctx.drawImage(cB, 16+pw+gap, py, pw, phh);
+
+      ctx.strokeStyle='rgba(255,255,255,.12)';
+      ctx.lineWidth=1;
+      ctx.strokeRect(16.5,py+0.5,pw,phh);
+      ctx.strokeRect(16.5+pw+gap,py+0.5,pw,phh);
+
+      ctx.font='700 12.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#ffb454';
+      ctx.fillText('TAA：只累积平均（低通）', 16, py-12);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillText('TSR：累积 + 保边重建', 16+pw+gap, py-12);
+
+      /* 直接在画布上量对比度，所见即所测 */
+      if(since===0 || cnt%10===1){
+        var r=d.cv.width/d.w;
+        function contrast(x0){
+          var gx=Math.round((x0+pw*0.28)*r), gy=Math.round((py+phh*0.12)*r);
+          var gw=Math.round(pw*0.2*r), gh=Math.round(phh*0.55*r);
+          var dd=ctx.getImageData(gx,gy,gw,gh).data;
+          var lo=255, hi=0;
+          for(var q=0;q<dd.length;q+=4){
+            if(dd[q]<lo) lo=dd[q];
+            if(dd[q]>hi) hi=dd[q];
+          }
+          return (hi-lo)/255;
+        }
+        mA=contrast(0);
+        mB=contrast(16+pw+gap-0);
+        since=1;
+      }
+
+      ctx.font='400 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle= mA<0.7 ? '#ffb454':'#8b97ab';
+      ctx.fillText('细纹理对比度 '+(mA*100).toFixed(0)+'%', 16, py+phh+20);
+      ctx.fillStyle='#a7f3ff';
+      ctx.fillText('细纹理对比度 '+(mB*100).toFixed(0)+'%', 16+pw+gap, py+phh+20);
+
+      // 下方：同一块细节的 8 倍放大，把差别顶到眼前
+      var zy=py+phh+44, zw=Math.min(230, (w-60)/2);
+      var zh=Math.min(zw*0.5, h-zy-36);
+      if(zh>44){
+        ctx.drawImage(cA, Math.round(LW*0.30), Math.round(LH*0.26), 24, 12, 16, zy, zw, zh);
+        ctx.drawImage(cB, Math.round(LW*0.30), Math.round(LH*0.26), 24, 12, 16+pw+gap, zy, zw, zh);
+        ctx.strokeStyle='rgba(255,255,255,.14)';
+        ctx.lineWidth=1;
+        ctx.strokeRect(16.5,zy+0.5,zw,zh);
+        ctx.strokeRect(16.5+pw+gap,zy+0.5,zw,zh);
+        ctx.font='400 11px "Noto Sans SC",sans-serif';
+        ctx.fillStyle='#66748c';
+        ctx.fillText('同一块细节 · 放大 8 倍', 16, zy-7);
+        ctx.fillText('同一块细节 · 放大 8 倍', 16+pw+gap, zy-7);
+      }
+
+      var bw2=w-32, by=h-16;
+      ctx.fillStyle='rgba(255,255,255,.08)';
+      ctx.fillRect(16, by, bw2, 5);
+      ctx.fillStyle='#5ad1e0';
+      ctx.fillRect(16, by, bw2*(cnt/MAXN), 5);
+      ctx.font='400 11px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('累积 n = '+cnt+' / '+MAXN+'（内部只有输出分辨率的 1/2）', 16, by-7);
+
+      ctx.font='500 11.5px "Noto Sans SC",sans-serif';
+      ctx.fillStyle='#66748c';
+      ctx.fillText('同一场景、同一帧数：左边越攒越糊，右边把高频重建回来', 16, 26);
+    }
+  });
+})();
 
 /* =========================================================
    DEMO 8 —— neighborhood clamping
