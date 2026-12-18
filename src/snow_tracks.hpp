@@ -18,26 +18,26 @@ public:
         Vec position, forward;
         double halfWidth, halfLength, depth, time, loadedUntil;
         std::uint64_t id;
-        double bank{};
+        double bank{}, powder{.5};
         bool swept{};
     };
 
     struct Paw {
         Vec lastStamp{}, ground{}, previousGround{};
-        double clearance{}, sink{}, depth{}, plantedAt{};
+        double clearance{}, lowestClearance{}, sink{}, depth{}, plantedAt{}, releaseUntil{}, powder{};
         std::uint64_t stampId{};
         bool observed{}, planted{};
     };
 
     struct Invoker {
         Vec ground{}, lastStamp{}, direction{};
-        double sink{}, settledAt{}, powderTravel{}, lastPowder{}, speed{}, turn{}, pitch{};
+        double sink{}, depth{}, settledAt{}, powderTravel{}, lastPowder{}, speed{}, turn{}, pitch{};
         std::uint64_t stampId{};
     };
 
     struct Lift {
         Vec position, up, forward;
-        double scale, strength, time, side{};
+        double scale, strength, time, side{}, powder{}, momentum{};
         std::uint32_t seed;
     };
 
@@ -55,13 +55,11 @@ public:
         return dot(center_,center_)>0 && dot(offset,offset)<areaRadius*areaRadius;
     }
 
-    bool canCompress(const Planet& planet, Vec position) const {
+    SnowpackSample contactSnowpack(const Planet& planet, Vec position) const {
         const Vec offset=position-center_;
-        if (dot(center_,center_)==0 || dot(offset,offset)>compressionRadius*compressionRadius) return false;
-        const double elevation=length(position)-planetRadius;
-        const auto climate=planet.climate(unit(position),elevation);
-        return elevation > length(center_)-planetRadius-75 &&
-               elevation > climate.snowline-70 && climate.temperature<4;
+        if (dot(center_,center_)==0 || dot(offset,offset)>compressionRadius*compressionRadius) return {};
+        const auto pack=planet.snowpack(unit(position),length(position)-planetRadius);
+        return pack.thickness>=.055 ? pack : SnowpackSample{};
     }
 
     bool overlapsCompression(Box box) const {
@@ -70,52 +68,63 @@ public:
     }
 
     std::uint64_t stamp(Vec position, Vec forward, double width, double length, double depth,
-                        double preload = 0, bool swept = false, double bank = 0) {
+                        double preload = 0, bool swept = false, double bank = 0, double powder = .5) {
         if (stamps_.size() == 4096) stamps_.pop_front();
-        stamps_.push_back({position,forward,width,length,depth,time_-preload,time_,++nextStamp_,bank,swept});
+        stamps_.push_back({position,forward,width,length,depth,time_-preload,time_,++nextStamp_,bank,powder,swept});
         return nextStamp_;
     }
 
-    static double loadedFraction(double seconds) {
-        const double t=std::clamp(seconds/.115,0.0,1.0);
-        return .24+.76*t*t*(3-2*t);
+    static double loadedFraction(double seconds,double depth) {
+        const double t=std::clamp(seconds/(.065+.37*depth),0.0,1.0);
+        return .20+.80*t*t*(3-2*t);
     }
 
     // The support height comes from the undeformed terrain. Keep the motion
     // controller there and return the extra downward displacement for skinning.
-    void stepPaw(Paw& paw,Vec ground,Vec up,Vec forward,double clearance,double scale,double dt) {
+    void stepPaw(Paw& paw,Vec ground,Vec up,Vec forward,double clearance,double scale,SnowpackSample pack,double dt) {
+        if (pack.thickness<=0) { paw={}; return; }
         if (paw.observed && length(ground-paw.previousGround)>1.15*scale) paw={};
         const double distance=length(ground-paw.ground);
         const double rise=paw.observed && dt>0 ? (clearance-paw.clearance)/dt : 0;
-        if (paw.planted && (clearance>.105*scale || distance>.26*scale)) {
-            if (clearance>.105*scale && rise>.27 && time_-paw.plantedAt>.035 &&
-                length(paw.ground-paw.lastStamp)<.44*scale) {
-                emitPowder(paw.ground,up,forward,scale,std::clamp(.45+rise*.23,.5,1.0));
-            }
+        if (paw.planted) paw.lowestClearance=std::min(paw.lowestClearance,clearance);
+        if (paw.planted && (clearance>.083*scale || distance>.26*scale)) {
+            if (time_-paw.plantedAt>.028) paw.releaseUntil=time_+.12;
             paw.planted=false;
         }
+        // The projected sole can leave its footprint before its upward swing.
+        // Keep the released contact briefly so powder follows that swing.
+        if (!paw.planted && paw.releaseUntil>time_ && distance<.70*scale && rise>.11*scale &&
+            clearance>std::max(.043*scale,paw.lowestClearance+.025*scale)) {
+            emitPowder(paw.ground+up*(.21*paw.depth),up,forward,scale,
+                       std::clamp(.40+rise*.22,.35,1.0),0,paw.powder,rise);
+            paw.releaseUntil=0;
+        }
         const double landingHeight=.063*scale;
-        if (!paw.planted && clearance<=landingHeight && clearance>-.23*scale) {
+        if (!paw.planted && clearance<=landingHeight && clearance>-.23*scale && rise<=.10*scale) {
             paw.planted=true;
             paw.plantedAt=time_;
+            paw.lowestClearance=clearance;
+            paw.releaseUntil=0;
             paw.ground=ground;
-            paw.depth=std::min(.235,scale*(.147+.036*std::clamp(-rise/.8,0.0,1.0)));
+            paw.powder=pack.powder;
+            const double weight=scale*(.138+.085*pack.powder+.036*std::clamp(-rise/.8,0.0,1.0));
+            paw.depth=std::min(weight,pack.thickness*(.40+.23*pack.powder));
             const auto* previous=findStamp(paw.stampId);
             if (!previous || time_-previous->loadedUntil>=recoverySeconds || length(ground-paw.lastStamp)>.12*scale) {
-                paw.stampId=stamp(ground,forward,.115*scale,.155*scale,paw.depth);
+                paw.stampId=stamp(ground,forward,.115*scale,.155*scale,paw.depth,0,false,0,paw.powder);
                 paw.lastStamp=ground;
             }
         }
         if (paw.planted) {
             auto* footprint=findStamp(paw.stampId);
             if (!footprint) {
-                paw.stampId=stamp(paw.ground,forward,.115*scale,.155*scale,paw.depth);
+                paw.stampId=stamp(paw.ground,forward,.115*scale,.155*scale,paw.depth,0,false,0,paw.powder);
                 paw.lastStamp=paw.ground;
                 footprint=&stamps_.back();
             }
             footprint->loadedUntil=time_;
             paw.depth=footprint->depth;
-            paw.sink=std::max(0.0,clearance+paw.depth*loadedFraction(time_-paw.plantedAt));
+            paw.sink=std::max(0.0,clearance+paw.depth*loadedFraction(time_-paw.plantedAt,paw.depth));
         } else {
             paw.sink*=std::exp(-dt*23);
         }
@@ -124,8 +133,11 @@ public:
         paw.observed=true;
     }
 
-    void stepInvoker(Invoker& contact,Vec ground,Vec heading,double dt) {
-        constexpr double depth=.188, halfWidth=.38, halfLength=.28, spacing=.17;
+    void stepInvoker(Invoker& contact,Vec ground,Vec heading,SnowpackSample pack,double dt) {
+        if (pack.thickness<=0) { contact={}; return; }
+        constexpr double spacing=.17;
+        const double targetDepth=std::min(.59,pack.thickness*(.32+.36*pack.powder));
+        const double halfWidth=.365+.15*targetDepth, halfLength=.27+.13*targetDepth;
         const Vec up=unit(ground);
         const Vec motion=ground-contact.ground;
         const double moved=length(motion);
@@ -133,7 +145,8 @@ public:
             contact={};
             contact.ground=contact.lastStamp=ground;
             contact.direction=heading;
-            contact.stampId=stamp(ground,heading,halfWidth,halfLength,depth,0,true);
+            contact.depth=targetDepth;
+            contact.stampId=stamp(ground,heading,halfWidth,halfLength,contact.depth,0,true,0,pack.powder);
             contact.settledAt=contact.lastPowder=time_;
         } else {
             const double speed=dt>0 ? moved/dt : 0;
@@ -142,6 +155,7 @@ public:
             const double turn= speed>.48 ? dot(cross(contact.direction,tangent),up) : 0;
             const double acceleration=dt>0 ? (speed-contact.speed)/dt : 0;
             contact.speed+=(speed-contact.speed)*blend;
+            contact.depth=std::min(pack.thickness*.76,contact.depth+(targetDepth-contact.depth)*blend);
             contact.turn+=(std::clamp(turn*2.4,-1.0,1.0)-contact.turn)*blend;
             contact.pitch+=(std::clamp(acceleration*.085,-1.0,1.0)-contact.pitch)*blend;
             if (speed>.24) contact.direction=unit(contact.direction*(1-blend)+tangent*blend,tangent);
@@ -153,7 +167,7 @@ public:
                 for (int step=0; step<int(distance/spacing); ++step) {
                     contact.lastStamp=contact.lastStamp+direction*spacing;
                     const double bank=std::clamp(contact.turn,-1.0,1.0);
-                    contact.stampId=stamp(contact.lastStamp,tangent,halfWidth,halfLength,depth,.115,true,bank);
+                    contact.stampId=stamp(contact.lastStamp,tangent,halfWidth,halfLength,contact.depth,.30,true,bank,pack.powder);
                 }
             }
             contact.ground=ground;
@@ -164,18 +178,20 @@ public:
                 const Vec across=unit(cross(tangent,up));
                 const double side=shove && std::abs(turn)>.09 ? std::copysign(1.0,turn) :
                                   (nextLift_%2==0 ? -1.0 : 1.0);
-                const double strength=std::clamp(.43+speed*.07+(shove?.24:0),.50,.95);
-                emitPowder(ground+tangent*.12+across*(side*halfWidth*.72),up,tangent,1.03,strength,side);
+                const double strength=std::clamp(.31+contact.depth*.57+speed*.09+(shove?.22:0),.40,1.0);
+                const Vec crest=ground+tangent*.19+across*(side*halfWidth*.80)+up*(.018+.30*contact.depth);
+                emitPowder(crest,up,tangent,
+                           .67+contact.depth*1.22,strength,side,pack.powder,speed);
                 contact.lastPowder=time_;
                 contact.powderTravel=0;
             }
         }
         if (auto* footprint=findStamp(contact.stampId)) footprint->loadedUntil=time_;
         else {
-            contact.stampId=stamp(ground,contact.direction,halfWidth,halfLength,depth,.115,true,contact.turn);
+            contact.stampId=stamp(ground,contact.direction,halfWidth,halfLength,contact.depth,.30,true,contact.turn,pack.powder);
             contact.lastStamp=ground;
         }
-        contact.sink=depth*loadedFraction(time_-contact.settledAt);
+        contact.sink=contact.depth*loadedFraction(time_-contact.settledAt,contact.depth);
     }
 
     void expire(double time) {
@@ -192,9 +208,9 @@ public:
     const std::deque<Lift>& lifts() const { return lifts_; }
 
 private:
-    void emitPowder(Vec point,Vec up,Vec forward,double scale,double strength,double side = 0) {
+    void emitPowder(Vec point,Vec up,Vec forward,double scale,double strength,double side,double powder,double momentum) {
         if (lifts_.size()==32) lifts_.pop_front();
-        lifts_.push_back({point+up*.026,up,forward,scale,strength,time_,side,++nextLift_});
+        lifts_.push_back({point+up*.026,up,forward,scale,strength,time_,side,powder,std::clamp(momentum,0.0,8.0),++nextLift_});
     }
 
     Stamp* findStamp(std::uint64_t id) {

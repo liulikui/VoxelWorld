@@ -1191,6 +1191,12 @@ private:
         return groundInvoker(position, world_->chunks, planet_.elevationRange(), ground, world_->terrainDag());
     }
 
+    double snowTravelScale(std::size_t invoker) const {
+        if (invoker>=invokerSnow_.size()) return 1;
+        const double t=std::clamp((invokerSnow_[invoker].sink-.10)/.43,0.0,1.0);
+        return 1-.28*t*t*(3-2*t);
+    }
+
     void detachInvoker() {
         if (controlling_ && manualControl_) returning_[selected_] = true;
         controlling_ = false;
@@ -1430,7 +1436,7 @@ private:
             auto nextRoute = invokerRoutes_[i];
             if (!returning_[i]) nextRoute.advance(dt, opts_.invoker);
             const Vec route = planet_.surface(nextRoute.direction(opts_.invoker));
-            const double speed = returning_[i] ? opts_.invoker.returnSpeed : opts_.invoker.cruiseSpeed;
+            const double speed = (returning_[i] ? opts_.invoker.returnSpeed : opts_.invoker.cruiseSpeed)*snowTravelScale(i);
             if (speed <= 0) continue;
             // Navigation uses the analytical surface, independently of render
             // residency. Missing LOD0 must not silently reduce the stress load.
@@ -1500,7 +1506,8 @@ private:
         const Vec forward = unit(view - up * dot(view, up), frameAt(up)[0]);
         const Vec right = cross(forward, up);
         const Vec direction = unit(forward * ahead + right * sideways);
-        position = moveOnPlanet(planet_, position, direction, opts_.invoker.controlSpeed * elapsed * (faster ? 3 : 1));
+        position = moveOnPlanet(planet_, position, direction,
+                                opts_.invoker.controlSpeed * elapsed * (faster ? 3 : 1)*snowTravelScale(selected_));
         invokerLodSources_[selected_] = position;
         groundOnTerrain(position, invokerGround_[selected_]);
     }
@@ -2101,12 +2108,13 @@ private:
         for (std::size_t i=0; i<invokers_.size(); ++i) {
             const Vec now=invokers_[i];
             auto& contact=invokerSnow_[i];
-            if (!invokerGround_[i].ready || invokerGround_[i].owner.level!=0 || !snowTracks_.canCompress(planet_,now)) {
+            if (!invokerGround_[i].ready || invokerGround_[i].owner.level!=0) {
                 contact={};
                 continue;
             }
             const Vec ground=now-unit(now)*invokerGroundClearance;
-            snowTracks_.stepInvoker(contact,ground,invokerRoutes_[i].heading(opts_.invoker),std::min(elapsed,.05));
+            snowTracks_.stepInvoker(contact,ground,invokerRoutes_[i].heading(opts_.invoker),
+                                    snowTracks_.contactSnowpack(planet_,ground),std::min(elapsed,.05));
         }
     }
 
@@ -2488,6 +2496,7 @@ private:
     int captureLiveSnow() {
         renderer_->setCaptureResolution(opts_.flightExport.width,opts_.flightExport.height);
         opts_.render.taaEnabled=false;
+        shapes_.clear();
         std::ofstream report(opts_.captures/"live-snow.txt");
         report << "hardware=" << !renderer_->isWarp() << '\n';
         const auto support=invokerGround_[selected_].owner;
@@ -2504,7 +2513,11 @@ private:
             moveInvoker(1,i<23 ? .30 : -.22,1.0/30,false);
             buildObjects(1.0/30);
             drawTerrain(camera(),objects_);
-            peakPowder=std::max(peakPowder,renderer_->snowPowderQuads());
+            const auto powder=renderer_->snowPowderQuads();
+            if (powder>peakPowder) {
+                peakPowder=powder;
+                drawTerrain(camera(),objects_,opts_.captures/"powder.png");
+            }
         }
         drawTerrain(camera(),objects_,opts_.captures/"after.png",true);
         const auto reportAfter=renderer_->diagnostics();
@@ -2513,7 +2526,9 @@ private:
         drawTerrain(camera(),objects_,opts_.captures/"wide.png");
         const auto wideVertices=renderer_->snowDrawVertices();
         const auto& contact=invokerSnow_.at(selected_);
+        const auto pack=snowTracks_.contactSnowpack(planet_,contact.ground);
         report << "stamps=" << snowTracks_.stamps().size() << "\nsink_m=" << contact.sink
+               << "\nsnowpack_m=" << pack.thickness << "\npowder_fraction=" << pack.powder
                << "\nsettled_vertices=" << settledVertices << "\nfollow_vertices=" << followVertices
                << "\nwide_vertices=" << wideVertices << "\npeak_powder_quads=" << peakPowder
                << "\nd3d12_debug_layer=" << reportAfter.debugLayer << "\ninvalid_gpu_values=" << reportAfter.invalidValues << std::endl;
@@ -2524,7 +2539,7 @@ private:
         probe.right=across;
         probe.up=cross(probe.right,probe.forward);
         probe.nearPlane=.12;
-        constexpr std::array offsets{0.0,.40,.46,.52};
+        constexpr std::array offsets{0.0,.42,.49,.56,.63};
         std::array<double,offsets.size()> compressed{};
         auto readDepth=[&](double offset) {
             probe.eye=contact.lastStamp+across*offset+up*2.7;
@@ -2542,7 +2557,8 @@ private:
             else bank=std::max(bank,-difference);
         }
         report << "groove_m=" << groove << "\nraised_bank_m=" << bank << '\n';
-        if (!settledVertices || !followVertices || !wideVertices || groove<.08 || bank<.012 || !peakPowder || reportAfter.invalidValues)
+        if (!settledVertices || !followVertices || !wideVertices || groove<.72*contact.sink || groove>pack.thickness ||
+            bank<.08*groove || !peakPowder || reportAfter.invalidValues)
             throw std::runtime_error("Live snow did not draw a continuous recess, bank and powder at both camera distances");
         return 0;
     }
@@ -2945,14 +2961,15 @@ private:
                << "\nbefore_camera_depth_m=" << close.nearPlane/before << std::endl;
         const Vec contact=close.eye+close.forward*(close.nearPlane/before);
         SnowTracks::Paw paw;
-        snowTracks_.stepPaw(paw,contact,up,along,.02,1,1.0/60);
+        const auto localPack=planet_.snowpack(up,length(ground)-planetRadius);
+        snowTracks_.stepPaw(paw,contact,up,along,.02,1,localPack,1.0/60);
         for (int step=-6; step<=9; ++step) {
             if (step==0) continue;
             const Vec offset=along*(step*.48)+axes[0]*(step%2==0 ? -.23 : .26);
             snowTracks_.stamp(planet_.surface(unit(ground+offset)),along,.115,.155,.155);
         }
         snowTracks_.expire(.18);
-        snowTracks_.stepPaw(paw,contact,up,along,.013,1,1.0/60);
+        snowTracks_.stepPaw(paw,contact,up,along,.013,1,localPack,1.0/60);
         renderer_->draw(close,{},opts_.captures/"snow-after.bmp");
         const double after=renderer_->readSceneCenterDepth();
         if (after<=0) throw std::runtime_error("Tessellated snow did not cover the center pixel.");
@@ -2974,7 +2991,7 @@ private:
         report << "raised_rim_m=" << largestRim << '\n';
         if (largestRim<.004) throw std::runtime_error("Snow capture did not find a raised rim.");
         snowTracks_.expire(.20);
-        snowTracks_.stepPaw(paw,contact,up,along,.16,1,.02);
+        snowTracks_.stepPaw(paw,contact,up,along,.16,1,localPack,.02);
         if (paw.planted || snowTracks_.lifts().size()!=1) throw std::runtime_error("Snow paw lift did not emit one burst.");
         snowTracks_.expire(.31);
         renderer_->draw(close,{},opts_.captures/"snow-lift.bmp");
@@ -3013,7 +3030,8 @@ private:
             for (std::size_t i=0; i<contacts.size(); ++i) {
                 const double lateral=i==0 ? -.85 : .85;
                 const Vec target=ground+axes[0]*lateral+along*(-1.55+frame*.041);
-                snowTracks_.stepInvoker(contacts[i],planet_.surface(unit(target)),along,1.0/60);
+                const Vec p=planet_.surface(unit(target));
+                snowTracks_.stepInvoker(contacts[i],p,along,snowTracks_.contactSnowpack(planet_,p),1.0/60);
             }
         }
         auto invokerView=close;
@@ -3124,7 +3142,8 @@ private:
                 const double simTime=double(tick)/simHz;
                 const Vec p=motion(simTime);
                 snowTracks_.expire(simTime);
-                snowTracks_.stepInvoker(contact,trail.position(planet_,p.x,p.y),trail.forward,1.0/simHz);
+                const Vec ground=trail.position(planet_,p.x,p.y);
+                snowTracks_.stepInvoker(contact,ground,trail.forward,snowTracks_.contactSnowpack(planet_,ground),1.0/simHz);
             }
             const Vec p=motion(t);
             const double angle=.18+.16*std::sin(t*.58);

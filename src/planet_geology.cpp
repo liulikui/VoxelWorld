@@ -447,8 +447,10 @@ void Planet::buildGeology(std::uint64_t seed) {
             }
         }
         const Vec snowSite=ecologySite(Biome::Snow);
-        snowBasinElevation_=elevation(snowSite);
+        snowBasinClimate_=climate(snowSite,elevation(snowSite));
         snowBasinDirection_=snowSite;
+        constexpr Vec prevailing{.69,-.16,.68};
+        snowWind_=unit(prevailing-snowSite*dot(prevailing,snowSite));
         return;
     }
     craterSeed_ = craterHash(std::uint32_t(seed) ^ craterHash(std::uint32_t(seed >> 32)));
@@ -576,6 +578,56 @@ double Planet::geologyNoise(Vec p, Vec& gradient, unsigned layer) const {
 }
 
 template<bool withGradient>
+SnowpackSample Planet::sampleSnowpack(Vec d,double height,Vec& gradient) const {
+    const Vec offset=d-snowBasinDirection_;
+    constexpr double reach=snowBasinRadius/planetRadius;
+    const double square=dot(offset,offset);
+    if (square>=reach*reach) return {};
+    const double aboveSnowline=height-snowBasinClimate_.snowline;
+    double coverageSlope{}, elevationSlope{}, coldSlope{}, edgeSlope{};
+    const double coverage=ramp<withGradient>(-52,150,aboveSnowline,coverageSlope);
+    if (coverage<=0) return {};
+    const double elevation=ramp<withGradient>(20,690,aboveSnowline,elevationSlope);
+    const double temperature=snowBasinClimate_.temperature-.0064*(height-snowBasinClimate_.elevation);
+    const double cold=ramp<withGradient>(1,13,-temperature,coldSlope);
+    const double distance=std::sqrt(square)*planetRadius;
+    const double edge=1-ramp<withGradient>(1950,snowBasinRadius,distance,edgeSlope);
+    const double moisture=smooth(.15,.66,snowBasinClimate_.moisture);
+
+    // Wind stretches the same deposit along the slope. A finer field breaks
+    // the broad drift into soft shoulders and exposed patches.
+    constexpr double stretch=.66, driftFrequency=planetRadius/51, rippleFrequency=planetRadius/9.5;
+    const Vec streak=d-snowWind_*(stretch*dot(offset,snowWind_));
+    Vec driftGradient, rippleGradient;
+    const double drift=geologyNoise<withGradient>(streak*driftFrequency+Vec{41,19,37},driftGradient,9);
+    const double ripple=geologyNoise<withGradient>(streak*rippleFrequency+Vec{12,53,16},rippleGradient,4);
+    double driftSlope{};
+    const double deposit=ramp<withGradient>(-.48,.58,.78*drift+.22*ripple,driftSlope);
+    const double base=.45+.22*moisture+.35*elevation+.16*cold;
+    const double shape=.46+1.02*deposit+.10*ripple;
+    const double thickness=base*shape*coverage*edge;
+    if constexpr (withGradient) {
+        const double baseSlope=.35*elevationSlope+.16*.0064*coldSlope;
+        gradient=gradient*(1+shape*edge*(baseSlope*coverage+base*coverageSlope));
+        const auto stretchGradient=[&](Vec g) { return g-snowWind_*(stretch*dot(g,snowWind_)); };
+        const Vec accumulation=stretchGradient(driftGradient)*(.78*1.02*driftSlope*driftFrequency)+
+            stretchGradient(rippleGradient)*((.22*1.02*driftSlope+.10)*rippleFrequency);
+        gradient=gradient+accumulation*(base*coverage*edge);
+        if (distance>.01) gradient=gradient-offset*(planetRadius*planetRadius/distance*edgeSlope*base*shape*coverage);
+    }
+    const double powder=std::clamp(.42+.36*cold+.24*deposit-.19*moisture,.18,.93);
+    return {thickness,powder};
+}
+
+SnowpackSample Planet::snowpack(Vec direction,double surfaceElevation) const {
+    Vec unused;
+    const auto approximate=sampleSnowpack<false>(direction,surfaceElevation,unused);
+    // Contacts start on the covered surface. Evaluate accumulation at the
+    // underlying ground height, as the SDF does when it builds the cover.
+    return approximate.thickness>0 ? sampleSnowpack<false>(direction,surfaceElevation-approximate.thickness,unused) : approximate;
+}
+
+template<bool withGradient>
 double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double spacing,double fieldSpacing) const {
     const auto layer = [&](unsigned index, double frequency, Vec offset, double amplitude) {
         Vec slope;
@@ -594,41 +646,7 @@ double Planet::sampleGeology(Vec d,Vec& gradient,double* craterMaterial,double s
         return (crest * crest * crest - 0.35) * amplitude;
     };
     if (preset_ == TerrainPreset::Ecology) {
-        const auto withSnowpack=[&](double height) {
-            if (dot(snowBasinDirection_,snowBasinDirection_)==0) return height;
-            const Vec offset=d-snowBasinDirection_;
-            constexpr double angularReach=snowBasinRadius/planetRadius;
-            const double square=dot(offset,offset);
-            if (square>=angularReach*angularReach) return height;
-            const double distance=std::sqrt(square)*planetRadius;
-            double outerSlope{}, altitudeSlope{};
-            const double outer=1-ramp<withGradient>(1900,snowBasinRadius,distance,outerSlope);
-            const double altitude=ramp<withGradient>(snowBasinElevation_-220,snowBasinElevation_-75,height,altitudeSlope);
-            Vec driftGradient;
-            constexpr double frequency=planetRadius/19;
-            const double drift=geologyNoise<withGradient>(d*frequency+Vec{41,19,37},driftGradient,9);
-            double thickness=.385+.095*drift;
-            Vec thicknessGradient=driftGradient*(.095*frequency);
-            if (distance<150) {
-                double bankSlope{};
-                const double bank=1-ramp<withGradient>(72,150,distance,bankSlope);
-                Vec rippleGradient;
-                constexpr double rippleFrequency=planetRadius/7.5;
-                const double ripple=geologyNoise<withGradient>(d*rippleFrequency+Vec{12,53,16},rippleGradient,4);
-                const double driftHeight=.21*(ripple+.63);
-                thickness+=bank*driftHeight;
-                if constexpr (withGradient) {
-                    thicknessGradient=thicknessGradient+rippleGradient*(.21*bank*rippleFrequency);
-                    if (distance>.01)
-                        thicknessGradient=thicknessGradient-offset*(planetRadius*planetRadius/distance*bankSlope*driftHeight);
-                }
-            }
-            if constexpr (withGradient) {
-                gradient=gradient*(1+thickness*outer*altitudeSlope)+thicknessGradient*(outer*altitude);
-                if (distance>.01) gradient=gradient-offset*(planetRadius*planetRadius/distance*outerSlope*thickness*altitude);
-            }
-            return height+thickness*outer*altitude;
-        };
+        const auto withSnowpack=[&](double height) { return height+sampleSnowpack<withGradient>(d,height,gradient).thickness; };
         const double base=520 + layer(0, 10, {13, 27, 31}, 1120) + ridge(1, 37, {51, 27, 4}, 2250)
              + layer(2, planetRadius / 14700, {16, 31, 27}, 390)
              + layer(3, planetRadius / 2550, {42, 13, 93}, 152)

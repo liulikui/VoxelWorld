@@ -912,14 +912,15 @@ int main(int argc, char** argv) {
                 check(winterTracks.stamps().empty() && winterTracks.lifts().empty(),"snow contacts and powder expire");
                 SnowTracks::Paw standingPaw;
                 const auto snowForward=frameAt(snowDir)[0];
+                constexpr SnowpackSample shallowSnow{.39,.50};
                 winterTracks.reset(snowSite);
-                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,1.0/60);
+                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,shallowSnow,1.0/60);
                 winterTracks.expire(SnowTracks::recoverySeconds-.5);
-                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,1.0/60);
+                winterTracks.stepPaw(standingPaw,snowSite,snowDir,snowForward,.012,1,shallowSnow,1.0/60);
                 winterTracks.expire(SnowTracks::recoverySeconds+.5);
                 check(winterTracks.stamps().size()==1 && winterTracks.lifts().empty(),
                       "a stationary paw keeps its depression without spawning powder");
-                winterTracks.stepPaw(standingPaw,snowSite+snowForward*3,snowDir,snowForward,.2,1,1.0/60);
+                winterTracks.stepPaw(standingPaw,snowSite+snowForward*3,snowDir,snowForward,.2,1,shallowSnow,1.0/60);
                 check(winterTracks.lifts().empty(),"a teleported paw does not kick up powder");
                 std::array<SnowTracks::Invoker,2> invokersInSnow{};
                 winterTracks.reset(snowSite);
@@ -927,14 +928,14 @@ int main(int argc, char** argv) {
                     winterTracks.expire(double(frame)/60);
                     for (std::size_t i=0; i<invokersInSnow.size(); ++i) {
                         const Vec position=snowSite+snowForward*(frame*.042)+cross(snowDir,snowForward)*double(i);
-                        winterTracks.stepInvoker(invokersInSnow[i],position,snowForward,1.0/60);
+                        winterTracks.stepInvoker(invokersInSnow[i],position,snowForward,shallowSnow,1.0/60);
                     }
                 }
                 check(invokersInSnow[0].sink>.15 && invokersInSnow[1].sink>.15 &&
                       winterTracks.stamps().size()>=14 && !winterTracks.lifts().empty(),
                       "both default invokers settle and move through the snow");
                 const auto powderCount=winterTracks.lifts().size();
-                winterTracks.stepInvoker(invokersInSnow[0],snowSite+snowForward*20,snowForward,1.0/60);
+                winterTracks.stepInvoker(invokersInSnow[0],snowSite+snowForward*20,snowForward,shallowSnow,1.0/60);
                 check(winterTracks.lifts().size()==powderCount && invokersInSnow[0].sink<.05,
                       "a teleported invoker starts a new contact without a long trail or a powder burst");
 

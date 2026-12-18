@@ -1,6 +1,7 @@
 #include "ecology.hpp"
 #include "ecology_mesh.hpp"
 #include "ecology_shadow.hpp"
+#include "snow_tracks.hpp"
 #include "world.hpp"
 
 #include <cstring>
@@ -75,6 +76,47 @@ int main() {
         }
         check(first.climate({1,0,0}, 0).temperature - first.climate({0,0,1}, 0).temperature > 44,
               "pole is substantially colder than equator");
+        {
+            const Vec up=first.ecologySite(Biome::Snow);
+            const double height=first.elevation(up);
+            const auto here=first.snowpack(up,height);
+            const auto lower=first.snowpack(up,height-380);
+            const auto higher=first.snowpack(up,height+480);
+            const Vec tangent=unit(cross(up,abs(up).z<.9?Vec{0,0,1}:Vec{0,1,0}));
+            double thinnest=here.thickness, deepest=here.thickness;
+            for (int x=-150;x<=150;x+=6) {
+                const Vec d=unit(up+tangent*(x/planetRadius));
+                const double h=first.elevation(d);
+                const auto pack=first.snowpack(d,h);
+                thinnest=std::min(thinnest,pack.thickness);
+                deepest=std::max(deepest,pack.thickness);
+                check(pack.thickness==repeat.snowpack(d,h).thickness,"snow deposition repeats for a seed");
+            }
+            check(here.thickness>.50 && higher.thickness>here.thickness+.06 && lower.thickness<here.thickness*.4 &&
+                  deepest-thinnest>.15 && first.snowpack(first.ecologySite(Biome::Grassland),height).thickness==0,
+                  "snow depth follows elevation, winter ecology and local wind drifts");
+            const double step=.08/planetRadius;
+            const double difference=(first.elevation(unit(up+tangent*step))-first.elevation(unit(up-tangent*step)))/.16;
+            const auto surface=first.sampleSurface(up);
+            const double slope=-dot(tangent,surface.normal)/dot(up,surface.normal)*(planetRadius+height)/planetRadius;
+            check(std::abs(difference-slope)<.045,"snow accumulation contributes to the same analytical surface normal");
+
+            const Vec ground=first.surface(up);
+            SnowTracks tracks;
+            tracks.reset(ground);
+            SnowTracks::Invoker thin, thick;
+            constexpr SnowpackSample thinPack{.17,.30}, thickPack{1.06,.82};
+            for (int tick=0;tick<=30;++tick) {
+                tracks.expire(tick/60.0);
+                tracks.stepInvoker(thin,ground,tangent,thinPack,1.0/60);
+                tracks.stepInvoker(thick,ground+tangent*2,tangent,thickPack,1.0/60);
+            }
+            check(thin.sink>0 && thin.sink<thinPack.thickness*.6 && thick.sink>thin.sink*4 &&
+                  thick.sink<thickPack.thickness && tracks.lifts().empty(),
+                  "thin snow limits the depression and resting in powder emits no snow burst");
+            std::cout << "Winter basin snow depth " << thinnest << " to " << deepest << " m, snow scene origin "
+                      << here.thickness << " m.\n";
+        }
         const auto verifyAlpine=[](const Planet& planet) {
             const auto& region=planet.alpineRegion();
             Vec summit;

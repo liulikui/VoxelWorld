@@ -140,6 +140,10 @@ struct EcologyClimate {
     double temperature, moisture, rock, elevation, snowline;
     Biome biome() const;
 };
+struct SnowpackSample {
+    double thickness{};
+    double powder{};
+};
 struct AlpineRegion {
     struct Summit {
         double x,y,across,along,relief,shear;
@@ -189,6 +193,7 @@ public:
     double elevation(Vec direction) const;
     PlanetSurfaceSample sampleSurface(Vec direction, double spacing = 0, bool sampleNormal = true) const;
     EcologyClimate climate(Vec direction, double elevation) const;
+    SnowpackSample snowpack(Vec direction, double surfaceElevation) const;
     double vegetationClustering(Vec direction) const;
     Vec ecologySite(Biome biome) const { return ecologySites_[std::size_t(biome)]; }
     const AlpineRegion& alpineRegion() const { return alpineRegions_.at(alpineLookout_); }
@@ -209,6 +214,7 @@ private:
     template<bool withGradient> double sampleElevation(Vec direction, Vec& gradient) const;
     template<bool withGradient> double sampleGeology(Vec direction, Vec& gradient, double* craterMaterial, double spacing,
                                                      double fieldSpacing=0) const;
+    template<bool withGradient> SnowpackSample sampleSnowpack(Vec direction, double elevation, Vec& gradient) const;
     template<bool withGradient> double geologyNoise(Vec p, Vec& gradient, unsigned layer) const;
     void buildGeology(std::uint64_t seed);
     TerrainPreset preset_;
@@ -223,7 +229,8 @@ private:
     std::uint64_t geologyGeneration_{};
     std::array<Vec, biomes.size()> ecologySites_{};
     Vec snowBasinDirection_{};
-    double snowBasinElevation_{};
+    Vec snowWind_{};
+    EcologyClimate snowBasinClimate_{};
     std::vector<AlpineRegion> alpineRegions_;
     std::vector<unsigned> alpineOffsets_, alpineIndices_;
     std::size_t alpineLookout_{};

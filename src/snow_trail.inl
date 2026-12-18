@@ -107,14 +107,19 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
             default: return ringPoint(i,edge(i),.775);
             }
         };
-        const double thickness=std::min(.54,.095+rock.height*.123);
+        const auto pack=planet.snowpack(unit(center),length(center)-planetRadius);
+        const auto climate=planet.climate(unit(center),length(center)-planetRadius);
+        const double thickness=std::clamp(.065+rock.height*.095+pack.thickness*.55,.23,1.20);
         const auto cap=[&](int i,int row) {
+            const double angle=i*(2*pi/sides);
+            const double overhang=.79+.085*std::sin(3*angle+rock.phase)+.06*std::cos(7*angle-rock.phase);
+            const double lee=thickness*(.86+.20*std::sin(angle+rock.phase));
             switch (row) {
             case 0: return side(i,4);
-            case 1: return ringPoint(i,edge(i)+.045,.81)+trail.up*(thickness*.48);
-            case 2: return ringPoint(i,.83+.23*(edge(i)-.65),.695)+trail.up*thickness;
-            case 3: return ringPoint(i,.96,.43)+trail.up*thickness;
-            case 4: return ringPoint(i,1.016,.21)+trail.up*thickness;
+            case 1: return ringPoint(i,edge(i)+.035,overhang)+trail.up*(lee*.42);
+            case 2: return ringPoint(i,.83+.32*(edge(i)-.65),.61+.11*overhang)+trail.up*lee;
+            case 3: return ringPoint(i,.96,.43)+trail.up*(.63*thickness+.37*lee);
+            case 4: return ringPoint(i,1.016,.21)+trail.up*(.85*thickness+.15*lee);
             default: return ringPoint(0,1.042,0)+trail.up*thickness;
             }
         };
@@ -135,8 +140,8 @@ SnowTrailScenery snowTrailScenery(const Planet& planet,const SnowTrail& trail) {
         for (int i=0;i<sides;++i) {
             for (int row=0;row<4;++row) {
                 const double mineral=.83+.12*std::cos(i*(10*pi/sides)+rock.phase)+.12*std::sin(2.18*row+i*.51);
-                const Vec stone{.32,.346,.371};
-                emitRing(side,row,4,i,color(stone*mineral,254),false);
+                const Vec stone{(climate.temperature+25)/55,climate.moisture,.54+.31*mineral};
+                emitRing(side,row,4,i,color(stone,0),false);
             }
             for (int row=0;row<5;++row) emitRing(cap,row,5,i,snow,true);
         }

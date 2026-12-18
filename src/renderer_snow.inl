@@ -48,7 +48,7 @@
                 const double age=std::max(0.0,time-stamp.loadedUntil)/SnowTracks::recoverySeconds;
                 if (age>=1) continue;
                 const double remaining=(1-std::clamp((age-.12)/.88,0.0,1.0))*
-                                       SnowTracks::loadedFraction(time-stamp.time);
+                                       SnowTracks::loadedFraction(time-stamp.time,stamp.depth);
                 const Vec forward=unit(stamp.forward-axes[2]*dot(stamp.forward,axes[2]),axes[1]);
                 const double fx=dot(forward,axes[0]), fy=dot(forward,axes[1]);
                 minimum=min(minimum,{double(x0-1),double(y0-1),p.z-.7});
@@ -65,14 +65,16 @@
                     if (stamp.swept) {
                         // Form a broad slot with a continuous floor. World-fixed
                         // variation in each bank avoids a repeat at stamp spacing.
-                        const double variation=std::sin((origin[1]+y)*.81+(origin[0]+x)*.19);
+                        const double u=origin[0]+x,v=origin[1]+y;
+                        const double variation=.63*std::sin(v*.81+u*.19)+.37*std::sin(u*1.67-v*1.27);
                         const double across=std::abs(lateral);
                         const double run=smooth((1.31-std::abs(along))/.63);
                         const double base=smooth((.97-across)/.70);
-                        const double shoulder=smooth(1-std::abs(across-(1.10+.056*variation))/.56);
+                        const double shoulder=smooth(1-std::abs(across-(1.11+.083*variation))/.54);
                         const double outside=std::clamp(lateral*stamp.bank,-1.0,1.0);
                         const double nose=smooth(1-std::abs(along-1.10)/.59)*smooth((1.12-across)/.55);
-                        profile=run*(shoulder*(.34+.082*variation+.12*outside)-base)+.21*nose;
+                        const double berm=.24+.14*stamp.powder+(.064+.044*stamp.powder)*variation+.13*outside;
+                        profile=run*(shoulder*berm-base)+(.17+.12*stamp.powder)*nose;
                     } else {
                         const double r=std::hypot(lateral,along);
                         const double nx=lateral/std::max(r,.01), ny=along/std::max(r,.01);
@@ -118,10 +120,12 @@
             vertex.position=vertex.position+up*displacement;
             const Vec gradient=(axes[0]*blend(b-a,d-c,fy)+axes[1]*blend(c-a,d-b,fx))*(support/cell);
             vertex.normal=unit(vertex.normal-gradient,up);
-            // Ecology terrain reserves the low alpha values for LOD. Use the
-            // higher range here to retain snow material on the compressed walls.
+            // The terrain material reads separate amounts for loose berms and
+            // pressure-polished snow. Codes up to 32 remain available for LOD.
             const double disturbance=std::abs(displacement)+length(gradient)*.035;
-            const auto coverage=std::uint32_t(std::lround(224*std::clamp(disturbance/.035,0.0,1.0)));
+            const double cover=104*std::clamp(disturbance/.041,0.0,1.0);
+            const double compression=112*std::clamp((-displacement-.012)/.14,0.0,1.0);
+            const auto coverage=std::uint32_t(std::lround(cover+compression));
             vertex.color=(vertex.color&0x00ffffffu)|(std::max(vertex.color>>24,coverage)<<24);
             return vertex;
         }
@@ -172,30 +176,34 @@
                 return double(random&65535u)/65535;
             };
             const bool thrown=lift->side!=0;
-            for (int i=0; i<(thrown ? 19 : 12) && puffs.size()<maxPuffs; ++i) {
-                const bool dust=i<(thrown ? 7 : 5);
-                const double lifetime=dust ? .36+.29*vary() : .21+.29*vary();
-                const double progress=age/lifetime;
+            const int dustCount=int((thrown ? 11 : 7)*lift->powder)+2;
+            const int clods=thrown ? 13 : 7;
+            for (int i=0; i<dustCount+clods && puffs.size()<maxPuffs; ++i) {
+                const bool dust=i<dustCount;
+                const double delay=(dust?.046:.024)*vary();
+                const double flight=age-delay;
+                const double lifetime=dust ? .38+.25*vary() : .19+.28*vary();
+                const double progress=flight/lifetime;
                 const double lateral=vary()*2-1;
                 const double speed=.18+.59*vary();
                 const double phase=vary();
-                if (progress>=1) continue;
+                if (progress<=0 || progress>=1) continue;
                 const double scale=lift->scale;
-                const double rise=dust ? (.32+.33*phase)*age-.46*age*age :
-                                         (.64+.54*phase)*age-2.4*age*age;
+                const double rise=dust ? (.26+.40*phase)*flight-.44*flight*flight :
+                                         (.86+.70*phase)*flight-3.85*flight*flight;
                 const double plumeHeight=rise*(thrown ? 1.40 : 1.0);
                 if (plumeHeight<-.016) continue;
-                const double spread=(.07+age*speed)*lateral+
-                                    (thrown ? lift->side*(.035+age*(.56+.75*phase)) : 0);
+                const double spread=(.07+flight*speed)*lateral+
+                                    (thrown ? lift->side*(.025+flight*(.50+.82*phase+.064*lift->momentum)) : 0);
                 const Vec pos=lift->position+side*(spread*scale)-
-                              forward*((.015+age*(.16+.43*phase))*scale)+lift->up*(plumeHeight*scale);
+                              forward*((.012+flight*(.14+.43*phase+.045*lift->momentum))*scale)+lift->up*(plumeHeight*scale);
                 const double viewDepth=dot(pos-camera.eye,camera.forward);
                 if (viewDepth<=camera.nearPlane+.03) continue;
-                const double halfWidth=(dust ? .078+(.16+.12*phase)*progress : .008+.018*phase)*scale;
+                const double halfWidth=(dust ? .064+(.19+.13*phase)*progress : .009+.025*phase)*scale;
                 const double halfHeight=halfWidth*(dust ? .78+.3*phase : .48+.34*phase);
-                const double onset=std::min(1.0,age/(dust ? .045 : .016));
+                const double onset=std::min(1.0,flight/(dust ? .063 : .013));
                 const double fade=1-progress;
-                const double opacity=onset*fade*fade*lift->strength*(dust ? .31 : .92);
+                const double opacity=onset*fade*fade*lift->strength*(dust ? .25+.29*lift->powder : .96);
                 const auto channel=[](double value) { return std::uint32_t(std::lround(255*std::clamp(value,0.0,1.0))); };
                 const std::uint32_t tint=channel(day*.91) | (channel(day*.96)<<8) |
                                          (channel(day)<<16) | (channel(opacity)<<24);

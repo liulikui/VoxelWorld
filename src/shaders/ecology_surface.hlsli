@@ -13,7 +13,7 @@ float ecologyCoverageNoise(float3 relative,float scale,float footprint) {
 // Four exposed surfaces share continuous climate and topographic weights.
 // Small texture heights perturb those weights without creating a hard contour.
 float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,float2 pixel,
-                              float3 climate,float footprint,float stoneExposure,float packedSnow,
+                              float3 climate,float footprint,float stoneExposure,float packedSnow,float snowCompression,
                               inout float3 normal,inout float roughness,out float canopy) {
     const float3 position=planetEyeHi.xyz+(planetEyeLo.xyz+relative);
     const float altitude=length(position)-atmosphere.x;
@@ -122,7 +122,8 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     const float iceCover=crust*smoothstep(.49-.10*closeFace,.75,iceShelter)*lerp(.69+.31*blueIce,1,closeFace);
     const float3 ice=lerp(float3(.156,.304,.391),float3(.499,.663,.716),.21+.65*patch);
     const float3 powder=lerp(float3(.835,.875,.916),float3(.967,.983,.997),patch);
-    const float3 snowTint=lerp(powder,ice,saturate(.45*blueIce+.13*escarpment));
+    const float3 snowTint=lerp(lerp(powder,ice,saturate(.45*blueIce+.13*escarpment)),
+                              powder*float3(.71,.79,.88),.83*snowCompression);
     const float3 palette[4]={growth,rubble,stone,snowTint};
 
     float3 gradient=0;
@@ -156,7 +157,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
                 const float grainWeight=normalWeight*(1-iceCover*.90)*(1-.42*glacial);
                 gradient+=tex.gradient*grainWeight;
                 variance+=max(0,tex.moment-dot(tex.gradient,tex.gradient))*grainWeight*grainWeight;
-                const float layerRough=layer==3 ? lerp(.87,.50,blueIce) : tex.color.a;
+                const float layerRough=layer==3 ? lerp(.88,.54,max(blueIce,.67*snowCompression)) : tex.color.a;
                 const float rw=resolved*refined;
                 texRoughSum+=layerRough*rw;
                 texRoughWeight+=rw;
@@ -226,6 +227,7 @@ float3 ecologyTerrainMaterial(float3 relative,float3 radial,float3 dx,float3 dy,
     }
     gradient+=(1-iceCover*.78)*(cliffNormal+beds.normal*(beds.slope*weights.z)+
                                radial*((.063*strata.y+.035*laminations.y)*weights.z*beddingDetail));
+    roughness=lerp(roughness,.60,snowCompression*weights.w*.65);
     normal=normalize(normal-(gradient-normal*dot(gradient,normal)));
     roughness=saturate(roughness+.37*variance*materialMode.z);
     return color;
