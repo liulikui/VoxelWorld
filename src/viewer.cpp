@@ -3464,6 +3464,7 @@ private:
 
     int captureEcology() {
         std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width, opts_.flightExport.height);
         std::ofstream report(opts_.captures / "ecology-views.csv");
         report << "biome,elevation_m,latitude_deg,temperature_c,moisture,rock,active_tiles,candidates,near_instances,middle_instances,"
                   "far_instances,shadow_instances,distance_casters,shadow_resolution\n";
