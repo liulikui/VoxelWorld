@@ -1,6 +1,6 @@
 # 体积云改进路线：向 Star Citizen / MSFS 观感靠拢
 
-分析对象：`src/shaders/clouds.hlsl`、`src/cloud_noise.cpp`、`src/dx12_renderer.cpp` 中的云常量与资源绑定，以及 README 的「行星体积云原型」「TAA 与体积云时域重建」两节。
+分析对象：`src/shaders/clouds.hlsl`、`src/cloud_noise.cpp`、`src/dx12_renderer.cpp` 中的云常量与资源绑定，以及 `docs/rendering.md` 的「行星体积云原型」「TAA 与体积云时域重建」两节。
 结论面向观感收益与改动成本排序，不是穷举清单。
 
 ## 现状（已经做到的部分）
