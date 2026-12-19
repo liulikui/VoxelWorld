@@ -4366,6 +4366,7 @@ private:
 
     int captureShadows() {
         std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width, opts_.flightExport.height);
         SetWindowPos(window_, nullptr, 0, 0, 1280, 800, SWP_NOMOVE | SWP_NOZORDER);
         renderer_->setClipmapLines({});
         surface_ = controlling_ = true; freeView_ = false;
@@ -4881,6 +4882,7 @@ private:
             return settings;
         };
         std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width, opts_.flightExport.height);
         std::ofstream report(opts_.captures / "validation.txt");
         report.exceptions(std::ios::badbit | std::ios::failbit);
         report << "Direct3D 12 " << (renderer_->isWarp() ? "WARP" : "hardware") << '\n';
