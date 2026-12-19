@@ -1,6 +1,6 @@
 # 基准、验证与离线工具
 
-无窗口 CLI 的测量口径、Invoker/LOD 压测入口、浏览器预览、胶囊 ShapeCast 压力测试。完整数值见 [BENCHMARK.md](../BENCHMARK.md) 与 [CAST_BENCHMARK.md](../CAST_BENCHMARK.md)。
+无窗口 CLI 的测量口径、Invoker/LOD 压测入口、浏览器预览、胶囊 ShapeCast 压力测试。碰撞算法本身见 [collision.md](collision.md)，完整数值见 [BENCHMARK.md](../BENCHMARK.md) 与 [CAST_BENCHMARK.md](../CAST_BENCHMARK.md)。
 
 
 ## 验证脚本

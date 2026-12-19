@@ -21,6 +21,7 @@
 | 坐标精度 | CPU 与 Bullet 全程 double；GPU 用 df64 拆分高低位，深度为 reverse Z |
 | 渲染 | 延迟着色 + HDR、4 级 CSM、TAA、单次散射大气、半分辨率体积云 |
 | 生态 | 23 类程序化资产、三档 LOD、`ExecuteIndirect` 实例绘制、草浪与四层枢轴风动 |
+| 碰撞 | 直接查询体素 SDF：三线性场解析射线、球/胶囊/盒连续扫掠、Bullet 自定义算法生成接触，无地形三角网格 |
 | 可执行程序 | `VoxelWorldViewer.exe`（DX12 查看器）、`voxel_world.exe`（无窗口 CLI）、`VoxelModelViewer.exe`（模型体素查看器） |
 
 ## 特色功能
@@ -126,6 +127,17 @@
 ![G-buffer 四通道：材质底色、世界法线、粗糙度、对数视深](docs/screenshots/gbuffer-debug.jpg)
 
 *`--render-debug gbuffer`：左上材质底色、右上世界法线、左下粗糙度、右下对数视深。*
+
+### 9. 基于体素的碰撞检测
+
+- 地形**不生成三角网格碰撞体**：射线拾取、球/胶囊/盒扫掠和刚体接触都直接读渲染用的同一份体素 SDF，改精度或换星球时碰撞自动跟着变。
+- 射线在单元内把三线性场代入得到 t 的三次方程，按导数根切分后用 Newton + 二分收敛到 1e-10 量级，法线取解析梯度；八叉树按扫掠管裁剪，长射线只访问真正经过的块。
+- 连续扫掠先用支撑点射线拿到可确认的上界，再用零等面包围盒在扫掠体内裁剪候选、按进入时间排序求解；预算内判不出来就返回 `Unresolved`，不谎报安全。
+- 刚体侧是自定义 `btCollisionAlgorithm`：地形以表面包围盒代理进 broadphase，接触点由场直接写进 Bullet 持久流形，60 Hz 定步长 + 径向重力。
+- 树木、石头、生态实例与地面寻路共用这套场，命中结果带 `instance` / `ecology` 标识，所以"能走的路"和"能撞的墙"永远一致。
+- 1 m 精度下球/胶囊/盒扫掠 P50 约 12 µs、静态碰撞只占 1.4 MiB；同条件三角网格方案要 462 MiB，胶囊扫掠 31 µs，0.125 m 时涨到 877 µs。
+
+细节见 **[docs/collision.md](docs/collision.md)**，完整数值见 [CAST_BENCHMARK.md](CAST_BENCHMARK.md)。
 
 ## 渲染特性
 
@@ -251,6 +263,7 @@ Debug + PDB：加 `-Configuration Debug -Test`；发行包：`.\scripts\publish-
 | [docs/materials.md](docs/materials.md) | 分层表面、铺贴去重复、材质图集 |
 | [docs/ecology.md](docs/ecology.md) | 生态植被、草浪、雪山峡谷、积雪交互 |
 | [docs/models-and-navigation.md](docs/models-and-navigation.md) | 模型体素、场景摆放、地面寻路 |
+| [docs/collision.md](docs/collision.md) | 体素碰撞：射线/扫掠算法、Bullet 接触生成、性能与边界 |
 | [docs/optimization.md](docs/optimization.md) | 多 Invoker 流式加载、内存优化与实测数据 |
 | [docs/benchmarks.md](docs/benchmarks.md) | 基准口径、压测入口、验证脚本、对照图集 |
 | [docs/build.md](docs/build.md) | Windows/Linux 构建、测试程序与验证 |

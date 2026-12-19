@@ -1,6 +1,6 @@
 # 模型体素与地面寻路
 
-独立模型查看器（`VoxelModelViewer.exe`）、模型体素化档位、场景内摆放与区域地面导航。
+独立模型查看器（`VoxelModelViewer.exe`）、模型体素化档位、场景内摆放与区域地面导航。模型与地形共用的碰撞查询见 [collision.md](collision.md)。
 
 ## 独立模型查看器
 
