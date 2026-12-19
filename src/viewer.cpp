@@ -2566,7 +2566,8 @@ private:
 #else
         constexpr bool profiling=false;
 #endif
-        if (!profiling) opts_.render.taaEnabled=false;
+        // Snow captures keep TAA on: the trench and powder only read as geometry
+        // when their edges are resolved, off-line or not.
         shapes_.clear();
         std::ofstream report(opts_.captures/"live-snow.txt");
         report << "hardware=" << !renderer_->isWarp() << '\n';
