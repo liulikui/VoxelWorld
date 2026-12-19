@@ -1,22 +1,15 @@
-# VoxelWorld 技术原理深析（readme-detail）
+# VoxelWorld 技术原理深析
 
-> 本文是 `README.md` 的展开版，面向需要通读代码、二次开发或技术评审的读者。
-> `README.md` 仍由 Codex 使用，本文不替代它；命令行与快捷键以两份文档一致为准。
-> 内容依据 `src/`、`tests/`、`scripts/`、`CMakeLists.txt` 与 `PLAN.md` / `MATERIALS.md` / `BENCHMARK.md` 整理；外部链接归类见 [`ref/references.md`](ref/references.md)。
->
-> 阅读方式：**Part I** 逐模块讲技术路径与数学原理（数据结构 → 算法 → 代码流 → 不变量 → 边界）；**Part II** 是目录、构建、CLI、快捷键、默认参数等速查附录。
->
-> 配套矢量图解统一放在 [`ref/diagrams/`](ref/diagrams/README.md)，共 21 张，按章节嵌入下文；SVG 可直接用浏览器打开缩放。
+> 代码级走读：数据结构 → 算法 → 代码流 → 不变量 → 边界，面向二次开发与技术评审。
+> 以 2026-11-30 的代码为基线整理，函数行号可能已漂移，行为以当前代码为准；使用方式、命令行与快捷键见 [README](../README.md)、[controls.md](controls.md)、[cli-reference.md](cli-reference.md)、[build.md](build.md)。
+> 配套矢量图解在 [ref/diagrams](../ref/diagrams/README.md)，共 21 张，按章节嵌入下文。
 
----
-
-# Part I 技术原理深析
 
 ## 1. 项目定位与两条对照链路
 
-![图 1 总体架构](ref/diagrams/01-architecture.svg)
+![图 1 总体架构](../ref/diagrams/01-architecture.svg)
 
-VoxelWorld 是一个 **C++17 + Bullet3（双精度）的行星尺度体素地形实验**。最初计划是读取第三方 UE 体素插件的字段做对照（`PLAN.md`），插件源码不可得后，改为独立工程：用同一套程序化星球字段，复现“网格碰撞基线”和“字段直接碰撞”两条链路。
+VoxelWorld 是一个 **C++17 + Bullet3（双精度）的行星尺度体素地形实验**。最初计划是读取第三方 UE 体素插件的字段做对照（初版 PLAN.md 已归档在 git 历史中），插件源码不可得后，改为独立工程：用同一套程序化星球字段，复现“网格碰撞基线”和“字段直接碰撞”两条链路。
 
 四种方案共享同一个程序化星球、同一套 SDF 采样与同一套 MC 网格提取流程，差别只在**字段存储方式**和**碰撞查询入口**：
 
@@ -103,7 +96,7 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 
 ## 3. 体素场数据模型：Key、Chunk、Layout、邻接
 
-![图 4 块与网格提取](ref/diagrams/04-chunk-mesh.svg)
+![图 4 块与网格提取](../ref/diagrams/04-chunk-mesh.svg)
 
 ### 3.1 坐标与层级换算（`terrain.hpp`）
 
@@ -137,7 +130,7 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 
 ### 3.5 块构建 `buildChunk` 流程（`terrain.cpp:614`）
 
-![图 16 Chunk 内存结构](ref/diagrams/16-chunk-layout.svg)
+![图 16 Chunk 内存结构](../ref/diagrams/16-chunk-layout.svg)
 
 ```
 1. 盒与星球壳求交 intersectsPlanetShell；不相交 → 常量背景块（内实/外空）。
@@ -162,7 +155,7 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 - 每单元八角符号组 8-bit mask；查 `marching_cases.hpp`（VTK 9.3.1 表）得三角形边索引列表。
 - 边上交点按线性插值 `f = v_a/(v_a-v_b)`；三角形法向与单元梯度反向则交换后两点（保证朝外）。
 
-![图 20 MC 单元级：8 角符号 → 12 边表 → 交点插值](ref/diagrams/20-mc-cell.svg)
+![图 20 MC 单元级：8 角符号 → 12 边表 → 交点插值](../ref/diagrams/20-mc-cell.svg)
 
 - **行位掩码** `CellRow{surface, solid}`：
   - 八角全负且最大角 `< -1e-6` → `solid` 位；整行可被查询跳过。
@@ -182,7 +175,7 @@ variation = radius·(1 + 12·R/minRadius) + 0.01
 
 ## 4. 四种存储后端内部结构（`storage.cpp`）
 
-![图 5 四种存储后端](ref/diagrams/05-storage.svg)
+![图 5 四种存储后端](../ref/diagrams/05-storage.svg)
 
 统一接口：
 
@@ -202,7 +195,7 @@ class Storage {
 
 ### 4.2 `Dense`（Mesh / Grid）
 
-![图 13 Dense/Morton 布局](ref/diagrams/13-dense-layout.svg)
+![图 13 Dense/Morton 布局](../ref/diagrams/13-dense-layout.svg)
 
 - 线性布局 `(z·n+y)·n+x`。
 - **Morton 模式**：按 4×4×4 切块，块内 64 单元按 Z 序穿插低位；`index` 把 x/y/z 低位交错到 Morton 码，块坐标走线性。改善局部访问连续性。
@@ -210,7 +203,7 @@ class Storage {
 
 ### 4.3 `HashDag`
 
-![图 14 HashDAG 结构](ref/diagrams/14-hashdag-layout.svg)
+![图 14 HashDAG 结构](../ref/diagrams/14-hashdag-layout.svg)
 
 块内八叉 DAG，两层哈希去重：
 
@@ -223,7 +216,7 @@ class Storage {
 
 ### 4.4 `Vdb`（OpenVDB）
 
-![图 15 VDB 树层级](ref/diagrams/15-vdb-tree.svg)
+![图 15 VDB 树层级](../ref/diagrams/15-vdb-tree.svg)
 
 - 每块独立 `Grid<Tree4<float,3,2,2>>`；线性变换 `spacing` + 平移 `origin`。
 - accessor 逐格写入：背景值跳过；负背景用 `setValueOff`；写完 `tree().prune()` 剪枝。
@@ -246,7 +239,7 @@ Mars / 种子 42 / 2 Invoker + 1 相机 / 1 m / range=256 / 无刚体；CPU 地�
 
 ## 5. LOD 八叉树、Clipmap 与流式发布
 
-![图 3 八叉树 LOD 与 2:1 平衡](ref/diagrams/03-octree-lod.svg)
+![图 3 八叉树 LOD 与 2:1 平衡](../ref/diagrams/03-octree-lod.svg)
 
 ### 5.1 理想布局递归 `updatePlanetLayout`（`lod.cpp:65`）
 
@@ -282,7 +275,7 @@ Mars / 种子 42 / 2 Invoker + 1 相机 / 1 m / range=256 / 无刚体；CPU 地�
 
 ### 5.4 分批流式状态机 `streamingPlan`
 
-![图 6 分批流式状态机与发布时序](ref/diagrams/06-streaming.svg)
+![图 6 分批流式状态机与发布时序](../ref/diagrams/06-streaming.svg)
 
 多 Invoker 增量加载，状态 `0 queued → 1 center(LOD0) → 2 complete range`：
 
@@ -310,9 +303,9 @@ CPU 体素与网格全部驻留；GPU 只保留可能可见的页面及附近阴
 
 ## 6. 射线与扫掠查询（`collision.cpp`）
 
-![图 7 RayCast](ref/diagrams/07-raycast.svg)
+![图 7 RayCast](../ref/diagrams/07-raycast.svg)
 
-![图 8 ShapeCast](ref/diagrams/08-sweep.svg)
+![图 8 ShapeCast](../ref/diagrams/08-sweep.svg)
 
 ### 6.1 候选块遍历 `forChunks`
 
@@ -377,7 +370,7 @@ CPU 体素与网格全部驻留；GPU 只保留可能可见的页面及附近阴
 
 ## 7. Bullet 刚体对接（`collision.cpp` 后半）
 
-![图 9 Bullet 接触生成](ref/diagrams/09-physics.svg)
+![图 9 Bullet 接触生成](../ref/diagrams/09-physics.svg)
 
 ### 7.1 世界与形状
 
@@ -409,7 +402,7 @@ CPU 体素与网格全部驻留；GPU 只保留可能可见的页面及附近阴
 
 ## 8. 大世界坐标与 GPU 扩展精度（df64）
 
-![图 2 坐标精度链路](ref/diagrams/02-coordinates.svg)
+![图 2 坐标精度链路](../ref/diagrams/02-coordinates.svg)
 
 ### 8.1 为什么需要 double + df64
 
@@ -449,7 +442,7 @@ float3 relative = translated.hi + translated.lo;
 
 ## 9. 延迟着色渲染管线（DX12）
 
-![图 10 渲染帧流程](ref/diagrams/10-render-pipeline.svg)
+![图 10 渲染帧流程](../ref/diagrams/10-render-pipeline.svg)
 
 ### 9.1 帧流程
 
@@ -491,7 +484,7 @@ GBuffer 填充（地形/刚体/标记/线框）
 - **距离策略**：阴影距离随相机高度 10–200 km 调整；末级向无阴影光照渐变；轨道视角超出局部距离关闭局部 CSM。
 - 显存：四张贴图约 16 / 64 / 256 MiB（1024² / 2048² / 4096²）；切分辨率重建资源。
 
-![图 21 CSM 四级视锥划分与纹素对齐几何](ref/diagrams/21-csm.svg)
+![图 21 CSM 四级视锥划分与纹素对齐几何](../ref/diagrams/21-csm.svg)
 
 ### 9.5 大气单次散射（`atmosphere.hlsl`）
 
@@ -507,7 +500,7 @@ GBuffer 填充（地形/刚体/标记/线框）
 
 ### 9.6 行星体积云（`clouds.hlsl`）
 
-![图 11 行星体积云](ref/diagrams/11-clouds.svg)
+![图 11 行星体积云](../ref/diagrams/11-clouds.svg)
 
 **分层尺度**：
 
@@ -534,7 +527,7 @@ GBuffer 填充（地形/刚体/标记/线框）
 
 ### 10.1 场景 TAA
 
-![图 17 TAA 逐像素历史状态机](ref/diagrams/17-taa-state.svg)
+![图 17 TAA 逐像素历史状态机](../ref/diagrams/17-taa-state.svg)
 
 - **抖动**：Halton(2,3) 亚像素偏移；周期 8/16/32 帧，默认 16、1 像素范围。
 - **历史空间**：未曝光线性 HDR 累积；深度/材质拒绝、YCoCg 邻域方差裁剪、亮度加权混合；运动时降低历史权重；锐化只作用最终输出，不回灌历史。
@@ -547,9 +540,9 @@ GBuffer 填充（地形/刚体/标记/线框）
 
 ### 10.2 云时域重建（`temporal_resolve.hlsl`）
 
-![图 18 云稀疏采样模式](ref/diagrams/18-cloud-sampling.svg)
+![图 18 云稀疏采样模式](../ref/diagrams/18-cloud-sampling.svg)
 
-![图 19 云时域逐像素状态](ref/diagrams/19-cloud-temporal.svg)
+![图 19 云时域逐像素状态](../ref/diagrams/19-cloud-temporal.svg)
 
 - 独立半分辨率双缓冲历史；按贡献加权平均深度重投影，补偿局部云形风位移（`cloudPreviousPosition/cloudCurrentPosition` 正反风旋转）。
 - **采样模式**：全采样 / 二相棋盘格（约 1/2 像素）/ 四相 2×2（约 1/4 像素），默认二相；相位周期间轮换。
@@ -600,7 +593,7 @@ GBuffer 填充（地形/刚体/标记/线框）
 
 ### 11.5 图集：可见表面分区（`atlas_graph.hlsl`）
 
-![图 12 图集流水线](ref/diagrams/12-atlas-pipeline.svg)
+![图 12 图集流水线](../ref/diagrams/12-atlas-pipeline.svg)
 
 1. **可见性收集**：计算着色器只收集实际出现在深度结果中的三角形；原子槽位映射 triangle→slot。
 2. **顶点键与边哈希**：df64 星球位置拆格点 + 小数相位，哈希成 `uint4` 顶点键；共享边两端键排序后哈希成边键。
@@ -657,8 +650,6 @@ N 个 Invoker 各请求一套完整 LOD 层级，相机另加一个源；所有�
 - `Invoker LOD0 X/N`：逻辑位置实际有 LOD0 数据的数量；`LOD0 data pending` 不阻止移动。
 
 ---
-
-# Part II 速查附录
 
 ## 13. 目录与代码地图
 
@@ -717,149 +708,3 @@ N 个 Invoker 各请求一套完整 LOD 层级，相机另加一个源；所有�
 ### 13.4 校验脚本
 
 `build-windows.ps1`、`make-preview.py`；`validate-render/shadows/clouds/cloud-flight/cloud-grazing/invoker-streaming/lod-mesh/materials/surfaces/temporal-captures/temporal-stability.py`。
-
-## 14. 构建与依赖
-
-### 14.1 依赖
-
-| 依赖 | 版本 | 用途 |
-| --- | --- | --- |
-| C++ | C++17 | 核心库与可执行文件 |
-| Bullet3 | 3.24（Debian 源码包，SHA-256 校验；可系统 SDK `VOXEL_SYSTEM_BULLET=ON`） | 刚体/宽相/接触/求解；双精度编译 |
-| OpenVDB | Win 内置 13.0.0；WSL 系统包（如 6.2） | `vdb` 后端 |
-| oneTBB | 2022.3.0 | 地形分块并行 |
-| Imath | 3.2.1 | OpenVDB Half/数学 |
-| D3D12 | Windows 原生 | 查看器；测试用 D3D11 + d3dcompiler |
-
-### 14.2 Windows
-
-```powershell
-# Release
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1
-# Debug + CTest
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -Configuration Debug -Test
-
-.\build-windows-native\dist\VoxelWorldViewer.exe
-.\build-windows-native\dist\voxel_world.exe --scheme all --out results-windows
-```
-
-VS 打开 `build-windows-native/VoxelWorld.sln(.slnx)`，启动项目默认 `VoxelWorldViewer`；CLI 调试把 `voxel_world` 设启动项目，参数 `--self-test`。Debug 产物在 `dist-debug/`，Release 在 `dist/`。设备创建失败回退 WARP，`--warp` 强制。
-
-### 14.3 Linux / WSL
-
-```bash
-sudo apt-get install build-essential cmake ninja-build libopenvdb-dev libtbb-dev \
-  libboost-dev libboost-iostreams-dev
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-(cd build && ctest --output-on-failure)
-./build/voxel_world --scheme all --out results
-```
-
-### 14.4 CMake 目标
-
-`voxel_core`（静态库：terrain/planet_geology/lod/storage/collision/world）、`voxel_world`（CLI）、`VoxelWorldViewer`（Win32 GUI）、`voxel_gpu_precision`、`voxel_material_atlas`、`voxel_clipmap_distribution`、`voxel_invoker_streaming`、`voxel_terrain_sampling`。HLSL 在配置期读入生成 `generated/shaders.hpp`，改着色器触发重配置。
-
-## 15. CLI 参考
-
-### 15.1 `voxel_world`
-
-| 参数 | 说明 |
-| --- | --- |
-| `--scheme all\|mesh\|grid\|dag\|vdb` | 后端 |
-| `--seed N` | 种子 |
-| `--terrain classic\|mars\|volcanic` | 预设 |
-| `--frames N` / `--warmup N` | 测量帧 / 预热帧 |
-| `--invokers N` | 演员数 1–10000 |
-| `--queries N` | 每帧每类查询数（默认 12） |
-| `--bodies N` | 动态刚体（默认 48） |
-| `--stream-every N` | 帧间隔更新块覆盖（默认 6） |
-| `--morton` | Grid 块内 Morton 排布 |
-| `--global` | 全星球八叉树模式 |
-| `--voxel-density` / `--density` | LOD0 间距 0.125/0.25/0.5/1/2 m |
-| `--lod0-range N` | 每边单元数（2 的幂，≥32） |
-| `--obj` | 导出 MC OBJ |
-| `--out DIR` | 输出目录 |
-| `--capsule-stress` | 胶囊五类压力场景 |
-| `--self-test` / `--self-test-global` | 局部 / 全局集成自检 |
-
-输出：`summary.csv`（P50/P95/P99、命中/未判定/分歧/TOI 差）、`frames.csv`（块数/扫描/阶段）、`streaming.csv`（调度/内存分项）、`capsule-cases.csv`（五类场景）。
-
-### 15.2 Viewer 常用参数
-
-```powershell
-.\dist\VoxelWorldViewer.exe --terrain mars --exposure -0.5 --no-shadows
-.\dist\VoxelWorldViewer.exe --voxel-density 0.5 --lod0-range 256
-.\dist\VoxelWorldViewer.exe --cloud-coverage 0.5 --cloud-weather-km 1400 --cloud-steps 64
-.\dist\VoxelWorldViewer.exe --taa --taa-samples 16 --cloud-sampling checkerboard
-.\dist\VoxelWorldViewer.exe --terrain-material biplanar --material-atlas fastatlas `
-  --material-atlas-resolution 1024 --material-shading-rate 0.5
-```
-
-采集入口（配对应 `validate-*.py`）：`--capture-dir`、`--capture-shadows`、`--capture-clouds`、`--replay-cloud-flight` / `--capture-cloud-flight`、`--capture-temporal`、`--capture-stability`、`--capture-surfaces`、`--capture-materials`、`--capture-invokers`、`--capture-invoker-stress` / `-contract` / `-moving-load`、`--capture-cloud-grazing`、`--capture-lod-ranges`、`--capture-clipmaps` / `-loading`。
-
-## 16. 快捷键
-
-| 操作 | 按键 |
-| --- | --- |
-| 切后端 Mesh/Grid/DAG/VDB | `1` `2` `3` `4` |
-| 全星球/地表视角 | `F` |
-| 进入/退出自由相机 | `C` |
-| 自由相机前后左右/升降 | `W` `S` `A` `D` / `Q` `E` |
-| 转向/加速/调速 | 拖动 / `Shift`(5×) / 滚轮 |
-| 地表防穿入 | `F4`（默认开，0.3 m） |
-| 跟随下一 Invoker / 脱离 | `Tab` / `Esc` |
-| 受控调速 | 小键盘 `+` / `-` |
-| LOD 着色 / 窗口线框 | `L` / `K` |
-| 线框 / 垂直同步 | `F2` / `F3` |
-| 大气 / 云 / 阴影 | `H` / `V` / `J` |
-| 曝光 ±0.5 EV | `[` / `]` |
-| 涂刷 / 清除 | `P` / `Ctrl+P` |
-| 投放刚体 / 暂停 / 重置 | `B` / `Space` / `R` |
-
-## 17. 地形预设默认值
-
-| 预设 | 地形 | 材质 | 大气/云默认 |
-| --- | --- | --- | --- |
-| Classic | 球面起伏 + 撞击坑 | 灰色高度坡度 | 默认 |
-| Mars | 多级撞击坑（坑缘/抛射/中央峰） | 氧化铁红尘/深色坑缘/岩屑 | 大气 300 km；云底 6 km、厚 24 km、覆盖 0.35 |
-| Volcanic | 山脊/熔岩沟槽/火山口 | 玄武岩/火山灰/氧化岩 | 默认 |
-
-命令行显式参数优先于启动预设，与顺序无关；切星球恢复各自预设大气/云值。
-
-## 18. 关键默认参数（`render_settings.hpp`）
-
-- 阴影：1024²，距离 200 km，近级 64 m，分割混合 0.85，法线/深度偏移 1。
-- 大气：100 km，Rayleigh 高 8 km / Mie 高 1.2 km，Mie 各向异性 0.76。
-- 云：64 步，底 6 km、厚 8 km，覆盖 0.5，天气 1400 km、云团 45 km，风速 25，细节/自阴影 1。
-- TAA：开，16 帧周期，历史 0.9，抖动 1，方差 gamma 1.25，深度拒绝 0.01，运动响应 0.2，锐化 0.15，切场景 200 km / 45°。
-- 云时域：开，二相，历史 0.92，深度拒绝 0.2，射线抖动 0.85。
-- HDR：曝光 0，ACES。
-- 材质：Biplanar + Direct，分层表面开，去重复 histogram，两层，周期 2 m，宏观 48 m，LOD 0.08→0.65，刷径 3 m。
-
-## 19. 浏览器离线预览
-
-```bash
-./build/voxel_world --scheme mesh --global --frames 1 --warmup 0 --bodies 0 --obj --out results-preview
-python scripts/make-preview.py results-preview/mesh.obj results-preview/VoxelWorld.html
-python scripts/validate-lod-mesh.py results-preview/mesh.obj
-```
-
-预览保留 double 高低位顶点与相机相对消减；是导出快照，实时碰撞/动态更新/df64 大气由原生查看器执行。
-
-## 20. 原型边界（扩展前必读）
-
-1. 混合 LOD 边界 SDF 插值 + 细网格贴粗轮廓；交错符号鞍形面仍可能有缝。
-2. 碰撞以当前驻留块为准；未加载区域不代表空地。
-3. ShapeCast 固定朝向；细分有预算；`Unresolved` 计未判定。
-4. 刚体离散接触；高速/小于采样间距特征可能穿透；CCD 未实现。
-5. 无交互式 SDF 挖掘；材质涂刷不改 SDF；覆盖不保存/加载。
-6. 图集逐帧重建；无跨帧缓存/稀疏页表/反馈流送；投影数减少不保证帧率提升。
-7. 材质梯度/方差为实时近似，非完整 LEAN BRDF；实体纹理程序生成，非样例驱动合成。
-8. 云/大气单次散射 + 经验多次散射补光；低分辨率深度过滤与有限步数在复杂遮挡/掠射角有误差。
-9. HashDAG 仅块内去重；VDB 未窄带化；网格未合并重复顶点；多 CPU 驻留与新旧并存峰值仍是主要内存风险。
-10. 当前为独立 C++/DX12 实验，未接 UE；原生 LineTrace/Sweep/CharacterMovement 直接感知字段需额外适配层。
-
-## 21. 参考资料
-
-外部链接按主题归类见 [`ref/references.md`](ref/references.md)：UE 大世界坐标、Thall df64、Bruneton 大气、CSM、HDR/ACES、体积云（CIG/Guerrilla Nubis）、TAA（Karis/Salvi）、随机铺贴与 LEAN、FastAtlas/TABI、Bullet 碰撞接口与 SDF 接触优化、DXGI 显存统计等。Marching Cubes 查表数据来自 VTK 9.3.1，许可见 `third_party/VTK-Copyright.txt`。

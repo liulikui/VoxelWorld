@@ -102,6 +102,6 @@ Overview 的 `SDF build threads` 显示实时活跃数量、有效上限、自�
 .\build-windows-native\dist\voxel_world.exe --compare-terrain --voxel-density 0.0625 --lod0-range 64 --frames 21 --queries 96 --stream-every 2 --bodies 0 --out results-hashdag
 ```
 
-查看器和命令行默认开启 Clipmap。开启时 `--scheme dag` 使用 Clipmap 驱动的块内 HashDAG，关闭时启用世界级 HashDAG。命令行 `--compare-terrain` 对同一回放依次运行 Grid + 3D Clipmap、自适应 HashDAG。[模式对比和复跑参数](../BENCHMARK.md#自适应-hashdag-与-grid--3d-clipmap)
+查看器和命令行默认开启 Clipmap。开启时 `--scheme dag` 使用 Clipmap 驱动的块内 HashDAG，关闭时启用世界级 HashDAG。命令行 `--compare-terrain` 对同一回放依次运行 Grid + 3D Clipmap、自适应 HashDAG。[模式对比和复跑参数](benchmarks-full.md#自适应-hashdag-与-grid--3d-clipmap)
 
-更新时跨 LOD 复用世界格点，连续移动时按层保留粗块锚点。火星的自适应 HashDAG 对能证明远离表面的区域延迟求值，保留表面和接缝的精确距离。64 个 Invoker、0.0625 m 间距、LOD0 每边 128 个单元的压测中，初始加载单批 CPU 更新 P95 从 24.66 秒降到 4.36 秒。持续移动中的 LOD0 覆盖率单独记录。[实现细节、验证边界和压测命令](../BENCHMARK.md#火星-64-个-invoker-的-hashdag-流式加载)
+更新时跨 LOD 复用世界格点，连续移动时按层保留粗块锚点。火星的自适应 HashDAG 对能证明远离表面的区域延迟求值，保留表面和接缝的精确距离。64 个 Invoker、0.0625 m 间距、LOD0 每边 128 个单元的压测中，初始加载单批 CPU 更新 P95 从 24.66 秒降到 4.36 秒。持续移动中的 LOD0 覆盖率单独记录。[实现细节、验证边界和压测命令](benchmarks-full.md#火星-64-个-invoker-的-hashdag-流式加载)

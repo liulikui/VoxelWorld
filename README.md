@@ -137,7 +137,7 @@
 - 树木、石头、生态实例与地面寻路共用这套场，命中结果带 `instance` / `ecology` 标识，所以"能走的路"和"能撞的墙"永远一致。
 - 1 m 精度下球/胶囊/盒扫掠 P50 约 12 µs、静态碰撞只占 1.4 MiB；同条件三角网格方案要 462 MiB，胶囊扫掠 31 µs，0.125 m 时涨到 877 µs。
 
-细节见 **[docs/collision.md](docs/collision.md)**，完整数值见 [CAST_BENCHMARK.md](CAST_BENCHMARK.md)。
+细节见 **[docs/collision.md](docs/collision.md)**，完整数值见 [docs/benchmarks-cast.md](docs/benchmarks-cast.md)。
 
 ## 渲染特性
 
@@ -268,8 +268,17 @@ Debug + PDB：加 `-Configuration Debug -Test`；发行包：`.\scripts\publish-
 | [docs/benchmarks.md](docs/benchmarks.md) | 基准口径、压测入口、验证脚本、对照图集 |
 | [docs/build.md](docs/build.md) | Windows/Linux 构建、测试程序与验证 |
 | [docs/performance.md](docs/performance.md) | `.vperf` 离线分析、队列依赖、Nsight 硬件指标 |
-| [MATERIALS.md](MATERIALS.md) | 材质与图集算法细节、当前边界 |
-| [BENCHMARK.md](BENCHMARK.md) · [CAST_BENCHMARK.md](CAST_BENCHMARK.md) | 查询、流式与 ShapeCast 的完整数值 |
+| [docs/materials-algorithms.md](docs/materials-algorithms.md) | 材质与图集算法细节、当前边界 |
+| [docs/benchmarks-full.md](docs/benchmarks-full.md) · [docs/benchmarks-cast.md](docs/benchmarks-cast.md) | 查询、流式与 ShapeCast 的完整数值 |
+
+**专项记录**
+
+| 文档 | 内容 |
+| --- | --- |
+| [docs/internals.md](docs/internals.md) | 代码级技术深析：SDF、Chunk/Layout、接缝、四种后端、LOD、查询与渲染 |
+| [docs/cloud-upgrade.md](docs/cloud-upgrade.md) | 体积云升级分析：现状、外部对照与后续选项 |
+| [docs/ecology-optimization.md](docs/ecology-optimization.md) | 植被视野翻倍、远距停风与 GPU 耗时分析器 |
+| [docs/startup-optimization.md](docs/startup-optimization.md) | 启动 286 秒 → 8 秒：构建期预编译着色器 |
 
 **原理讲解（单文件 HTML，浏览器直接打开）**
 

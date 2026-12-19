@@ -1,6 +1,6 @@
-# VoxelField 查询性能
+# 查询与流式性能（全表）
 
-[2 m 到 0.0625 m 的 RayCast、ShapeCast 与内存对照](CAST_BENCHMARK.md)
+[2 m 到 0.0625 m 的 RayCast、ShapeCast 与内存对照](benchmarks-cast.md)
 
 ## 生态星球的植被实例与 GPU 剔除
 
@@ -12,7 +12,7 @@
 
 种子 42 生成 830 个山地区域，其中 798 个有峰顶超过当地雪线。自检记录了 2,896 个在横截面两侧均下降超过 90 m 的山脊鞍部。八个球面卦限均生成连通刃脊。
 
-用同一份相机轨迹复拍了两个 640 × 360 机位。相机坐标和朝向逐分量一致。原生 DX12 冷光样张使用 1280 × 720、−0.55 EV，Rayleigh 和 Mie 强度分别为 0.48、0.63。Win64 的 10 项测试全部通过。[机位一](docs/benchmarks/alpine-glaciation/same-camera-1.jpg) · [机位二](docs/benchmarks/alpine-glaciation/same-camera-2.jpg) · [冷光样张](docs/benchmarks/alpine-glaciation/ridge-cool-light.jpg) · [复拍轨迹](docs/benchmarks/alpine-glaciation/trajectory.csv)
+用同一份相机轨迹复拍了两个 640 × 360 机位。相机坐标和朝向逐分量一致。原生 DX12 冷光样张使用 1280 × 720、−0.55 EV，Rayleigh 和 Mie 强度分别为 0.48、0.63。Win64 的 10 项测试全部通过。[机位一](benchmarks/alpine-glaciation/same-camera-1.jpg) · [机位二](benchmarks/alpine-glaciation/same-camera-2.jpg) · [冷光样张](benchmarks/alpine-glaciation/ridge-cool-light.jpg) · [复拍轨迹](benchmarks/alpine-glaciation/trajectory.csv)
 
 ### 副角峰、节理岩壁和致密冰
 
@@ -20,9 +20,9 @@
 
 背风陡壁有局部致密冰，冰内裂纹和气泡区改变颜色、法线和粗糙度。雪线附近的近景陡壁逐步减弱通用土壤纹理，在岩面上用独立的矿物色带与细粒变化。裂纹和矿物细节随像素足迹过滤。山腰雾收窄，谷底雾保留，山脊之间的空间层次由遮挡和空气散射共同表达。
 
-用上一轮轨迹复拍可保持相机坐标和朝向一致。近景用 `--capture-alpine-cliff`，命令见 [README](README.md)。
+用上一轮轨迹复拍可保持相机坐标和朝向一致。近景用 `--capture-alpine-cliff`，命令见 [README](../README.md)。
 
-本轮用 Intel Core i7-13700KF 和 NVIDIA RTX 4070 Ti SUPER 在 DX12 硬件模式下抓图。同机位对照每行左侧为上一版，右侧为本版，每个画面为 640 × 360。冷光远景使用第二个机位，输出 1280 × 720。岩壁近景同为 1280 × 720，锚点海拔 3,973.61 m，距相机 14.02 m，网格间隔为 0.125 m。岩壁抓图的无效 GPU 数值为 0，并行抓图时记录的单帧 GPU 时间为 40.62 ms。Win64 的 10 项测试全部通过。[同机位对照](docs/benchmarks/alpine-glaciation/ridge-comparison.jpg) · [原生远景](docs/benchmarks/alpine-glaciation/ridge-native.jpg) · [原生岩壁近景](docs/benchmarks/alpine-glaciation/cliff-near.jpg)
+本轮用 Intel Core i7-13700KF 和 NVIDIA RTX 4070 Ti SUPER 在 DX12 硬件模式下抓图。同机位对照每行左侧为上一版，右侧为本版，每个画面为 640 × 360。冷光远景使用第二个机位，输出 1280 × 720。岩壁近景同为 1280 × 720，锚点海拔 3,973.61 m，距相机 14.02 m，网格间隔为 0.125 m。岩壁抓图的无效 GPU 数值为 0，并行抓图时记录的单帧 GPU 时间为 40.62 ms。Win64 的 10 项测试全部通过。[同机位对照](benchmarks/alpine-glaciation/ridge-comparison.jpg) · [原生远景](benchmarks/alpine-glaciation/ridge-native.jpg) · [原生岩壁近景](benchmarks/alpine-glaciation/cliff-near.jpg)
 
 ```powershell
 .\build-windows-native\Release\VoxelWorldViewer.exe --export-flight results-alpine-ridges --flight-route alpine --flight-trajectory docs/benchmarks/alpine-glaciation/trajectory.csv --flight-resolution 640x360 --flight-fps 2 --flight-seconds 1 --clipmap off --voxel-density 0.5 --lod0-range 64 --invokers 1 --no-vsync
@@ -30,7 +30,7 @@
 
 ### 不规则细沟、接地碎石和积雨云
 
-[崖缘沟槽前后对照](docs/benchmarks/weathering-and-storms/rill-comparison.jpg) · [岩壁碎石前后对照](docs/benchmarks/weathering-and-storms/scree-comparison.jpg)
+[崖缘沟槽前后对照](benchmarks/weathering-and-storms/rill-comparison.jpg) · [岩壁碎石前后对照](benchmarks/weathering-and-storms/scree-comparison.jpg)
 
 每条细沟使用独立的中心偏移、间距、宽度和纵向衰减。沿坡向的不规则噪声决定沟线弯曲和断续，三档细沟的基准深度从 43、14、3.4 m 收浅到 16、5.4、1.3 m。粗采样按体素间隔和沟槽波长抑制解析不出的细沟。粗细边界沿用共享粗格采样，距离补算也使用所在体素块的间隔，跨档只在滤波尺度相同时复用旧 SDF 样本。材质中的周期岩层改为两档随机分层，远景法线和颜色用像素足迹逐步过滤。
 
@@ -40,7 +40,7 @@
 
 积雨云由球面上随风移动的稀疏对流单元生成。局部有多个体积云团叠成云塔，顶端沿风向铺展。只有射线穿过云塔包围体时才进行独立积分，并按深度与背景云层合成。遮挡、云内自阴影和地面投影共用当前单元数据。[NOAA 雷暴云结构](https://www.nssl.noaa.gov/education/svrwx101/thunderstorms/)
 
-[积雨云开关对照](docs/benchmarks/weathering-and-storms/storm-comparison.jpg) · [云塔、砧顶和进入云内](docs/benchmarks/weathering-and-storms/cumulonimbus.jpg)
+[积雨云开关对照](benchmarks/weathering-and-storms/storm-comparison.jpg) · [云塔、砧顶和进入云内](benchmarks/weathering-and-storms/cumulonimbus.jpg)
 
 种子 42 的积雨云探针基底海拔为 4.09 km，顶部约 15.01 km。原生 DX12、1324 × 527 视口的七个抓图均无无效 GPU 数值。轨道视角开关积雨云的 RGB 像素逐个相同。23 km 处云塔的同镜头开关使 47,561 个像素的 8 位亮度变化超过 5。该镜头开关积雨云的 GPU 帧时间单次采样分别为 12.70 ms 与 5.78 ms。
 
@@ -76,7 +76,7 @@ Intel Core i7-13700KF、RTX 4070 Ti SUPER、原生 DX12、种子 42、1324 × 52
 
 关闭局部云后，五种配置的 209 帧往返回放、固定云内镜头与自阴影对照共输出 1,069 个 BMP，均与上一版的对应文件逐字节一致。现有普通云回放通过轨道、双向过渡、近景细节和自阴影检查。
 
-种子 42 的 700 km 轨道镜头与上一版逐像素一致。原生 DX12 在 1324 × 527 视口复拍四种约 21–34 km 的轮廓。另记录一条 60 帧双塔穿云轨迹和六张关键帧，肉眼检查云缘平顺。18 张局部云验证图的无效 GPU 数值为 0。Win64 的 10 项测试全部通过。[四种中距轮廓](docs/benchmarks/cloud-forms/midrange-forms.jpg) · [主塔与低层伴生云](docs/benchmarks/cloud-forms/cloud-sea.jpg) · [穿云六帧](docs/benchmarks/cloud-forms/cloud-crossing.jpg) · [原尺寸云缘](docs/benchmarks/cloud-forms/near-edge.png)
+种子 42 的 700 km 轨道镜头与上一版逐像素一致。原生 DX12 在 1324 × 527 视口复拍四种约 21–34 km 的轮廓。另记录一条 60 帧双塔穿云轨迹和六张关键帧，肉眼检查云缘平顺。18 张局部云验证图的无效 GPU 数值为 0。Win64 的 10 项测试全部通过。[四种中距轮廓](benchmarks/cloud-forms/midrange-forms.jpg) · [主塔与低层伴生云](benchmarks/cloud-forms/cloud-sea.jpg) · [穿云六帧](benchmarks/cloud-forms/cloud-crossing.jpg) · [原尺寸云缘](benchmarks/cloud-forms/near-edge.png)
 
 下表记录两组抓图并行执行时的 DX12 时间。原塔和原穿云镜头沿用上一节的相机轨迹。
 
@@ -106,7 +106,7 @@ Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle H
 | Volcanic Highlands | 17.83 | 5,143 |
 | Ecology | 37.89 | 7,147 |
 
-原生 DX12 以 1280 × 720 在四个星球分别抓取轨道和中距画面，再记录 Ecology 的 60 帧穿云轨迹。五张天气图在后台单线程生成，各用 159.57–162.36 ms。Ecology 的轨道镜头切换近景细节后 RGB 逐像素一致。在同一机位改用种子 `11562461410679940101` 后，有 702,434 个像素的最大 RGB 通道差值超过 5/255。关闭大云海的原有普通云回放仍通过各项时序检查，1,069 张 BMP 与上一版逐字节一致。17 张诊断抓图均无无效 GPU 数值。Win64 的 10 项测试全部通过。[四星轨道](docs/benchmarks/planet-cloud-seas/orbit-worlds.jpg) · [四星中距](docs/benchmarks/planet-cloud-seas/midrange-worlds.jpg) · [同机位换种子](docs/benchmarks/planet-cloud-seas/seed-comparison.jpg) · [Ecology 穿云](docs/benchmarks/planet-cloud-seas/crossing.jpg)
+原生 DX12 以 1280 × 720 在四个星球分别抓取轨道和中距画面，再记录 Ecology 的 60 帧穿云轨迹。五张天气图在后台单线程生成，各用 159.57–162.36 ms。Ecology 的轨道镜头切换近景细节后 RGB 逐像素一致。在同一机位改用种子 `11562461410679940101` 后，有 702,434 个像素的最大 RGB 通道差值超过 5/255。关闭大云海的原有普通云回放仍通过各项时序检查，1,069 张 BMP 与上一版逐字节一致。17 张诊断抓图均无无效 GPU 数值。Win64 的 10 项测试全部通过。[四星轨道](benchmarks/planet-cloud-seas/orbit-worlds.jpg) · [四星中距](benchmarks/planet-cloud-seas/midrange-worlds.jpg) · [同机位换种子](benchmarks/planet-cloud-seas/seed-comparison.jpg) · [Ecology 穿云](benchmarks/planet-cloud-seas/crossing.jpg)
 
 并行抓图时，Ecology 启用大云海的轨道、中距、穿云三组整帧 GPU P95 分别为 3.99、3.05、6.00 ms。同一轨道机位关闭大云海时为 2.40 ms。穿云关键帧的云缘没有明显台阶。Mars 的厚云层在中距仍可见轻微的积分条纹。
 
@@ -118,7 +118,7 @@ Start-Process .\build-windows-native\Release\VoxelWorldViewer.exe -WindowStyle H
 
 Mars 的默认云壳厚度为 24 km。原机位关闭 TAA 时，中距离的长积分区段会在相邻视线上产生相关的亮暗条纹。新版在厚云壳和长交段同时出现时增加最多 45% 的主积分区间。对较长区间用两个不同深度的密度样本替代中央样本。关闭 TAA 时，给相邻射线分配稳定的不同采样相位，减少跨像素的同相条纹。附加预算随距离淡出。
 
-Core i7-13700KF 和 RTX 4070 Ti SUPER，种子 42，原生 DX12，1280 × 720，关闭 VSync。Mars 的中距离固定机位每版计时 48 帧，关闭 TAA。对照图上旧下新。四个星球的轨道抓图与修改前逐像素一致。[Mars 云层对照](docs/benchmarks/cloud-lighting-debug/mars-cloud-bands.jpg) · [Mars 云采样热图](docs/benchmarks/cloud-lighting-debug/mars-cloud-steps.jpg)
+Core i7-13700KF 和 RTX 4070 Ti SUPER，种子 42，原生 DX12，1280 × 720，关闭 VSync。Mars 的中距离固定机位每版计时 48 帧，关闭 TAA。对照图上旧下新。四个星球的轨道抓图与修改前逐像素一致。[Mars 云层对照](benchmarks/cloud-lighting-debug/mars-cloud-bands.jpg) · [Mars 云采样热图](benchmarks/cloud-lighting-debug/mars-cloud-steps.jpg)
 
 | Mars 中景版本 | 诊断帧主射线密度采样总数（次） | 云积分 P50 / P95（ms） | 整帧 GPU P50 / P95（ms） |
 |---|---:|---:|---:|
@@ -126,13 +126,13 @@ Core i7-13700KF 和 RTX 4070 Ti SUPER，种子 42，原生 DX12，1280 × 720，
 | 第一轮厚云积分 | 55,293,246 | 8.17 / 8.31 | 8.66 / 8.79 |
 | 最终版本 | 30,042,118 | 5.72 / 5.80 | 6.19 / 6.29 |
 
-Ecology 的同一路线回放 60 帧，开启 TAA。云积分 P95 从 3.30 ms 变为 5.18 ms，包含本版的云形与积分改动。记录的 DX12 管线诊断中无效 GPU 数值均为 0。Win64 的 10 项测试通过，最终积分调整后复跑 GPU 精度测试通过。[穿云关键帧](docs/benchmarks/cloud-lighting-debug/cloud-crossing.jpg)
+Ecology 的同一路线回放 60 帧，开启 TAA。云积分 P95 从 3.30 ms 变为 5.18 ms，包含本版的云形与积分改动。记录的 DX12 管线诊断中无效 GPU 数值均为 0。Win64 的 10 项测试通过，最终积分调整后复跑 GPU 精度测试通过。[穿云关键帧](benchmarks/cloud-lighting-debug/cloud-crossing.jpg)
 
 深对流云按星球种子和纬度分布。云体包含较宽的低层供给区、不同高度的上冲塔、砧顶和超顶云帽，在原有局部云体积分与光学深度缓存中计算。**Sky Light** 开关用于对比大气散射驱动的漫反射补光和粗糙度相关反射。**Overdraw** 额外绘制一个关闭深度测试的加法片元计数通道。
 
-原生 DX12 在种子 42 的 Ecology 生成了高约 16.49 km 的深对流云。相机距目标约 39.99 km。在 1324 × 527 固定机位各计时 80 帧，关闭与开启深对流时云积分 P95 为 0.322 ms 和 0.416 ms。图左关闭，图右开启。[深对流云对照](docs/benchmarks/cloud-lighting-debug/deep-cloud-toggle.jpg)
+原生 DX12 在种子 42 的 Ecology 生成了高约 16.49 km 的深对流云。相机距目标约 39.99 km。在 1324 × 527 固定机位各计时 80 帧，关闭与开启深对流时云积分 P95 为 0.322 ms 和 0.416 ms。图左关闭，图右开启。[深对流云对照](benchmarks/cloud-lighting-debug/deep-cloud-toggle.jpg)
 
-草原的天空光与调试视图在 1280 × 720、固定风相位、关闭云和 TAA 下抓取。天空光改变背光表面的明度和颜色，天空背景保持一致。Overdraw 图中约 30.05 万像素覆盖至少 8 个片元，热点主要沿草层交叠的区域分布。天空光对照图上关下开，调试图上为 G-buffer，下为 Overdraw。[天空光](docs/benchmarks/cloud-lighting-debug/sky-light.jpg) · [G-buffer 和 Overdraw](docs/benchmarks/cloud-lighting-debug/gbuffer-overdraw.jpg)
+草原的天空光与调试视图在 1280 × 720、固定风相位、关闭云和 TAA 下抓取。天空光改变背光表面的明度和颜色，天空背景保持一致。Overdraw 图中约 30.05 万像素覆盖至少 8 个片元，热点主要沿草层交叠的区域分布。天空光对照图上关下开，调试图上为 G-buffer，下为 Overdraw。[天空光](benchmarks/cloud-lighting-debug/sky-light.jpg) · [G-buffer 和 Overdraw](benchmarks/cloud-lighting-debug/gbuffer-overdraw.jpg)
 
 ```powershell
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-cloud-seas results-thick-cloud-balanced --terrain ecology --cloud-seed 42 --seed 42 --clipmap off --scheme dag --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync
@@ -142,9 +142,9 @@ Ecology 的同一路线回放 60 帧，开启 TAA。云积分 P95 从 3.30 ms �
 
 ### 下坡排水、自动地形加密与三段云景
 
-![峡谷谷底视角的山体对照](docs/benchmarks/drainage-and-clouds/slope-comparison.jpg)
+![峡谷谷底视角的山体对照](benchmarks/drainage-and-clouds/slope-comparison.jpg)
 
-[岩壁近景](docs/benchmarks/drainage-and-clouds/rock-detail.jpg)
+[岩壁近景](benchmarks/drainage-and-clouds/rock-detail.jpg)
 
 参考研究分别讨论了分支水系、坡降与汇水面积对侵蚀的影响，以及以多尺度条纹补充侵蚀细节。工程内每片隆起山地生成一张有扰动的 65 × 65 高程网格，用严格下降的邻接边形成无环排水图。按海拔从高到低累积汇水面积，再把由坡降及汇水面积确定的沟床截面烘焙成 193 × 193 的八位深度场。主沟床由双三次 B 样条重建。陡坡沿排水图中的下坡方向再生成约 267、83、24 m 三档细沟，接缝处在四个采样节点间平滑混合，地形法线由同一场求导。[水系约束地貌](https://perso.liris.cnrs.fr/eric.galin/Articles/2013-river-networks.pdf) · [流水侵蚀和抬升](https://doi.org/10.1111/cgf.12820) · [物理侵蚀的解析求解](https://doi.org/10.1111/cgf.15033) · [多尺度侵蚀地形细节](https://doi.org/10.1111/cgf.14992)
 
@@ -156,7 +156,7 @@ Ecology 的同一路线回放 60 帧，开启 TAA。云积分 P95 从 3.30 ms �
 
 初轮原生 DX12 抓图使用 1264 × 577 视口，覆盖 18 个视角。旧版 `4a2a075` 与初轮新版的 632 × 289 轨道云不透明度图有 1 个像素相差 1 个灰度级。生态星在两版中均触发通用云截图脚本的轨道区域连通率阈值。22 km 中距和穿云连帧的无效 GPU 数值为 0。
 
-[轨道、中距和掠入云缘](docs/benchmarks/drainage-and-clouds/cloud-range.jpg) · [21.2 km 中距细节开关对照](docs/benchmarks/drainage-and-clouds/cloud-midrange-comparison.jpg)
+[轨道、中距和掠入云缘](benchmarks/drainage-and-clouds/cloud-range.jpg) · [21.2 km 中距细节开关对照](benchmarks/drainage-and-clouds/cloud-midrange-comparison.jpg)
 
 最终往返回放隔离球面大气和云，每种配置 209 帧，DX12 硬件视口 1084 × 477。二相采样在近距离补齐缺失射线。相机大幅位移时，过渡距离带也补齐射线，并减弱射线抖动和历史权重。最终轨道细节开关差值 RMS 为 0，固定云内镜头时序波动 RMS 为 0.118，高速过渡附加波动 RMS 从初次隔离回放的 2.895 降至 0.621，均使用 8 位亮度单位。终版通过 `validate-cloud-flight.py` 的轨道、双向过渡、近景细节和自阴影检查。开启细节时云积分与重建总耗时 P95 为 3.51 ms，关闭细节时为 1.91 ms。
 
@@ -167,9 +167,9 @@ py scripts/validate-cloud-flight.py results-cloud-volume-approach-final
 
 ### 雪山网格、地表材质与草阴影交接
 
-![同一路线的旧版与新版飞行终点](docs/benchmarks/alpine-detail/snow-flight-comparison.jpg)
+![同一路线的旧版与新版飞行终点](benchmarks/alpine-detail/snow-flight-comparison.jpg)
 
-[岩壁近景](docs/benchmarks/alpine-detail/rock-detail.jpg) · [草阴影同视角三组对照](docs/benchmarks/alpine-detail/grass-shadow-comparison.jpg)
+[岩壁近景](benchmarks/alpine-detail/rock-detail.jpg) · [草阴影同视角三组对照](benchmarks/alpine-detail/grass-shadow-comparison.jpg)
 
 雪山的斜向支脊、岩壁凸肩和六档侵蚀起伏写入地形 SDF，尺度从 1.68 km 到 2.65 m。近景陡坡加密到 1 m 级，远处有明显地形起伏的山脊延长对应 LOD 的覆盖距离。不同网格精度采样同一个 SDF，粗网格按间隔滤除难以表示的细法线。岩壁近景 `rock-detail` 和跨谷的 `overlook` 观察网格起伏、碎石和雪岩交界。`alpine-mesh.csv` 记录镜头锚点和主峰处实际发布的网格间隔。
 
@@ -224,7 +224,7 @@ Windows x64 Release、RTX 4070 Ti SUPER、DX12 1920×773、自适应 SVDAG、关
 | 崖缘观景点 | 5.10 | 113,906 | 0 |
 | 云上群峰 | 3.48 | 95,423 | 0 |
 
-沿主剖面以 420 m 间隔探测实例，另取谷底和两座峰顶。703 m 探针所在瓦片有 21 棵树、42 簇灌木、1,018 簇草本和 5 处碎石。2,375 m 探针所在瓦片有 4 簇灌木、55 簇草本和 237 处碎石。3,145 m 探针以碎石为主，共有 320 处。两座峰顶探针的实例计数均为 0。坡度和局部湿度也参与布点，因此同一海拔可同时包含裸岩和长有植物的缓坡。[地形采样](src/planet_geology.cpp) · [植被布点](src/ecology.cpp) · [谷雾积分](src/shaders/ecology_fog.hlsli)
+沿主剖面以 420 m 间隔探测实例，另取谷底和两座峰顶。703 m 探针所在瓦片有 21 棵树、42 簇灌木、1,018 簇草本和 5 处碎石。2,375 m 探针所在瓦片有 4 簇灌木、55 簇草本和 237 处碎石。3,145 m 探针以碎石为主，共有 320 处。两座峰顶探针的实例计数均为 0。坡度和局部湿度也参与布点，因此同一海拔可同时包含裸岩和长有植物的缓坡。[地形采样](../src/planet_geology.cpp) · [植被布点](../src/ecology.cpp) · [谷雾积分](../src/shaders/ecology_fog.hlsli)
 
 原始截图、剖面和实例计数可用 `--capture-alpine results-ecology-alpine-final --clipmap off --invokers 1 --voxel-density 0.5 --lod0-range 64 --no-vsync` 生成。
 
@@ -256,9 +256,9 @@ Epic 的 Fortnite 案例采用短程接触阴影来控制草地阴影深度，�
 | 阔叶树 | 498,928 | 14,784 | 2,022 |
 | 灌木 | 151,020 | 4,080 | 504 |
 
-LOD1 和 LOD2 的几何测试检查阔叶树、松树、垂柳及灌木的叶片总面积分别至少保留近档的 37% 和 17%。这是叶片网格面积，实际树冠轮廓还受叶片朝向和互相遮挡影响。模型查看器的图排列为左上阔叶树 LOD0、右上阔叶树 LOD1、左下松树 LOD0、右下浆果灌木 LOD0。原生模型预览的无效 GPU 数值均为 0。[模型查看器抓图](docs/benchmarks/foliage-lighting/model-inspector.jpg)
+LOD1 和 LOD2 的几何测试检查阔叶树、松树、垂柳及灌木的叶片总面积分别至少保留近档的 37% 和 17%。这是叶片网格面积，实际树冠轮廓还受叶片朝向和互相遮挡影响。模型查看器的图排列为左上阔叶树 LOD0、右上阔叶树 LOD1、左下松树 LOD0、右下浆果灌木 LOD0。原生模型预览的无效 GPU 数值均为 0。[模型查看器抓图](benchmarks/foliage-lighting/model-inspector.jpg)
 
-Win64 Release，原生 DX12，Core i7-13700KF 和 RTX 4070 Ti SUPER。两版草原使用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 间隔、关闭 Clipmap，1324 × 527，关闭云与 VSync。接触阴影对照使用同机位、固定风相位和关闭 TAA，分别记录每版开启与关闭时的 8 位亮度。森林用相同轨迹导出 1280 × 720。两张对照图均为上旧下新。[草原对照](docs/benchmarks/foliage-lighting/grass-same-camera.jpg) · [森林对照](docs/benchmarks/foliage-lighting/forest-same-camera.jpg) · [草原内的浆果灌木](docs/benchmarks/foliage-lighting/meadow-shrub.jpg)
+Win64 Release，原生 DX12，Core i7-13700KF 和 RTX 4070 Ti SUPER。两版草原使用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 间隔、关闭 Clipmap，1324 × 527，关闭云与 VSync。接触阴影对照使用同机位、固定风相位和关闭 TAA，分别记录每版开启与关闭时的 8 位亮度。森林用相同轨迹导出 1280 × 720。两张对照图均为上旧下新。[草原对照](benchmarks/foliage-lighting/grass-same-camera.jpg) · [森林对照](benchmarks/foliage-lighting/forest-same-camera.jpg) · [草原内的浆果灌木](benchmarks/foliage-lighting/meadow-shrub.jpg)
 
 | 版本 | 开启接触阴影后亮度下降超过 5/255 的像素数（像素） | 草原 CPU 帧时间 P50 / P95（ms） | 草原 GPU 帧时间 P50 / P95（ms） |
 |---|---:|---:|---:|
@@ -280,7 +280,7 @@ CPU 统计使用草层淡入完成后的 240 个计时帧。GPU 读取比 CPU �
 
 种子 42 在草原落点周围抽样 25 个 80 m 瓦片。在适合狗尾巴草的湿度范围内，普通草区、过渡边缘和群落核心的狗尾巴草占对应高草与基础草簇层实例的比例分别为 1.15%、27.53% 和 79.57%。另验证了分布在立方体面的边界连续。
 
-两版用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 体素间隔及关闭 Clipmap 的相同配置原生抓图。分辨率为 1324 × 527，关闭云与垂直同步。同机位图的上下两幅使用相同机位与固定风相位，上方为上一版，下方为本版。另拍摄抬高视角和草穗特写。[同机位对照](docs/benchmarks/meadow-communities/same-camera.jpg) · [草原眼高](docs/benchmarks/meadow-communities/meadow-eye-level.jpg) · [群落分布](docs/benchmarks/meadow-communities/meadow-overlook.jpg) · [狗尾巴草近景](docs/benchmarks/meadow-communities/foxtail-close.jpg)
+两版用种子 42、5 个 Invoker、自适应 HashDAG、0.5 m 体素间隔及关闭 Clipmap 的相同配置原生抓图。分辨率为 1324 × 527，关闭云与垂直同步。同机位图的上下两幅使用相同机位与固定风相位，上方为上一版，下方为本版。另拍摄抬高视角和草穗特写。[同机位对照](benchmarks/meadow-communities/same-camera.jpg) · [草原眼高](benchmarks/meadow-communities/meadow-eye-level.jpg) · [群落分布](benchmarks/meadow-communities/meadow-overlook.jpg) · [狗尾巴草近景](benchmarks/meadow-communities/foxtail-close.jpg)
 
 草层入场完成后，固定眼高镜头计时 240 帧。上一版与本版的 CPU 提交帧时间 P50 / P95 分别为 5.82 / 6.71 ms 与 5.59 / 6.14 ms，整帧 GPU P95 分别为 4.86 ms 和 4.54 ms。本版镜头 110 m 内有 2,729 簇狗尾巴草。诊断抓图的无效 GPU 数值均为 0。Win64 的 10 项测试全部通过。
 
@@ -290,7 +290,7 @@ CPU 统计使用草层淡入完成后的 240 个计时帧。GPU 读取比 CPU �
 
 ### 连续草原与行进草浪
 
-湿暖平缓地带约 80 根近景草叶/平方米。高密草层分为 20 m 瓦片，随视点流送。草簇的三档模型均为封闭网格，近景用带厚度的弯曲叶片，中远景减少叶片和截面。GPU 继续用 `ExecuteIndirect` 提交实例，基础草簇在约 305 m 内逐渐交接到连续的草甸地表材质。风场使用双精度世界相位驱动约 33 m 波长的行进阵风，近处草叶变形和远处地表明暗共用风场。[草叶模型](src/ecology_mesh.cpp) · [草层流送](src/ecology.cpp) · [阵风函数](src/shaders/ecology_meadow.hlsli)
+湿暖平缓地带约 80 根近景草叶/平方米。高密草层分为 20 m 瓦片，随视点流送。草簇的三档模型均为封闭网格，近景用带厚度的弯曲叶片，中远景减少叶片和截面。GPU 继续用 `ExecuteIndirect` 提交实例，基础草簇在约 305 m 内逐渐交接到连续的草甸地表材质。风场使用双精度世界相位驱动约 33 m 波长的行进阵风，近处草叶变形和远处地表明暗共用风场。[草叶模型](../src/ecology_mesh.cpp) · [草层流送](../src/ecology.cpp) · [阵风函数](../src/shaders/ecology_meadow.hlsli)
 
 Windows x64 Release，原生 DX12，Core i7-13700KF、RTX 4070 Ti SUPER，种子 42，1920×773，关闭 VSync。草原眼高镜头在实例淡入后独立计时 240 帧。该探针使用 5 个 Invoker、0.5 m 地形间隔及 64 个 LOD0 单元/边。64 Invoker 移动回放使用自适应 SVDAG 和 0.0625 m 间隔，关闭 Clipmap，128 个 LOD0 单元/边。两组均开启植被风动、三档网格、4096 × 4096 CSM 及远景阴影。
 
@@ -311,7 +311,7 @@ Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--terrain','
 
 ### 上一版草甸、分层风动与远景阴影
 
-在同一颗 Ecology 上拆分树林、灌木、基础草地、石块和近场草毯的流送。按品种保留近、中、远三套网格，远景阴影在光照二维网格中索引树冠、灌木和大石的解析距离代理。光照着色时计算遮挡物到接收点投向太阳的射线的最短有符号距离，用随距离增宽的半影估算可见度。[群落与流送](src/ecology.cpp) · [模型和枢轴生成](src/ecology_mesh.cpp) · [远影分桶](src/ecology_shadow.cpp)
+在同一颗 Ecology 上拆分树林、灌木、基础草地、石块和近场草毯的流送。按品种保留近、中、远三套网格，远景阴影在光照二维网格中索引树冠、灌木和大石的解析距离代理。光照着色时计算遮挡物到接收点投向太阳的射线的最短有符号距离，用随距离增宽的半影估算可见度。[群落与流送](../src/ecology.cpp) · [模型和枢轴生成](../src/ecology_mesh.cpp) · [远影分桶](../src/ecology_shadow.cpp)
 
 种子 42，固定镜头，硬件 DX12，1920×773。间隔约 180 ms 采集有风运动向量，再暂停风动采集静止对照，两种探针都关闭 TAA 抖动。树叶和分枝将自身枢轴之上的变换应用到当前和上一帧姿态。下表的位移是检测到的最大屏幕位移，表示探针所用的时间间隔。[风动分层参考](https://dev.epicgames.com/documentation/unreal-engine/pivot-painter-tool-2-0-in-unreal-engine)
 
@@ -356,7 +356,7 @@ Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList @('--terrain','
 | 荒漠 | 130 | 3.53 | 25.59 | 20.13 | 68,484 | 11 | 284 |
 | 戈壁 | 1,242 | −6.09 | 18.09 | 20.78 | 83,275 | 180 | 1,766 |
 
-CPU 后台生成按种子寻址的瓦片并保留淡出数据，实例快照只在瓦片集合或过渡状态变化时上传。GPU 先做粗距离拒绝，再用分量拆分的世界坐标处理近处实例。计算着色器把实例 ID 压入近景、远景和近场阴影的命令区，通过 `ExecuteIndirect` 实例化绘制。森林截帧的两级主视图提交合计 3,251 次，占候选数的约 2.7%。[瓦片生成和流送](src/ecology.cpp) · [GPU 剔除和渐隐](src/shaders/ecology.hlsl)
+CPU 后台生成按种子寻址的瓦片并保留淡出数据，实例快照只在瓦片集合或过渡状态变化时上传。GPU 先做粗距离拒绝，再用分量拆分的世界坐标处理近处实例。计算着色器把实例 ID 压入近景、远景和近场阴影的命令区，通过 `ExecuteIndirect` 实例化绘制。森林截帧的两级主视图提交合计 3,251 次，占候选数的约 2.7%。[瓦片生成和流送](../src/ecology.cpp) · [GPU 剔除和渐隐](../src/shaders/ecology.hlsl)
 
 ```powershell
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-ecology results-ecology-views --clipmap off --voxel-density 0.5 --lod0-range 64 --invokers 5
@@ -404,16 +404,16 @@ Windows x64 Release，Core i7-13700KF，火星，种子 42。CPU 测试从 2 个
 
 ### 火星场景的优化方法
 
-1. **用保守区间减少火星 SDF 采样。** 自适应 HashDAG 先计算子块中心 SDF，再用覆盖半径和地形梯度上界估算整个子块的最大 SDF 变化。设子块覆盖半径为 `r`，到星心的保守最小距离为 `r_min`，星球参考半径为 `R`，变化上界取 `r × (1 + 12 × R / r_min) + 0.01 m`。中心值的绝对值超过上界时，子块可以先保存确定的正负号。无法确定符号的子块递归细分，到每边 2 个单元后逐点采样。[区间判定与采样](src/terrain.cpp)
-2. **保留表面、接缝和查询所需的距离。** Marching Cubes 遇到跨零单元时，补算用于顶点插值的角点。跨 LOD 的边界值在新布局下由粗层插值，并覆盖对应的符号标记。DAG 对外的 `get` 和 `corners` 在读到标记时用原世界坐标精确求值，RayCast 和 ShapeCast 继续读取这些距离。全块同号可以共享一个节点和一份单元行掩码。压测的 `deferred_samples` 记录了每批留到查询时再求值的样本数。[采样和网格](src/terrain.cpp) · [DAG 读取](src/storage.cpp)
-3. **让移动中的粗层少换块。** LOD0 的锚点步长取名义半边长的一半与 LOD0 采样块边长中的较小值。Invoker 每轴仍在旧锚点的余量内时沿用旧锚点。外层步长随 LOD 每级翻倍，细层滚动时可继续复用粗层。选块仍由世界八叉树和 2:1 平衡决定，0.0625 m 的采样间距与 8 m 的名义 LOD0 边长保持原设置。[锚点与更新](src/world.cpp) · [分层选块](src/lod.cpp)
-4. **减少 Windows 堆争用和 DX12 顶点准备。** 长尾批次的线程栈显示多个地形工作线程在等待默认堆的分配或释放锁。MSVC 构建通过应用清单启用 Segment Heap，ASan 构建沿用原堆设置。DX12 地形页使用 CPU 已有的索引网格，每个唯一顶点只求一次火星材质与法线，随后按三角形索引生成上传流。网格上传就绪后，渲染数据和碰撞字段随同一批次发布。[构建设置](CMakeLists.txt) · [顶点准备](src/viewer.cpp) · [Windows 应用清单](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype)
+1. **用保守区间减少火星 SDF 采样。** 自适应 HashDAG 先计算子块中心 SDF，再用覆盖半径和地形梯度上界估算整个子块的最大 SDF 变化。设子块覆盖半径为 `r`，到星心的保守最小距离为 `r_min`，星球参考半径为 `R`，变化上界取 `r × (1 + 12 × R / r_min) + 0.01 m`。中心值的绝对值超过上界时，子块可以先保存确定的正负号。无法确定符号的子块递归细分，到每边 2 个单元后逐点采样。[区间判定与采样](../src/terrain.cpp)
+2. **保留表面、接缝和查询所需的距离。** Marching Cubes 遇到跨零单元时，补算用于顶点插值的角点。跨 LOD 的边界值在新布局下由粗层插值，并覆盖对应的符号标记。DAG 对外的 `get` 和 `corners` 在读到标记时用原世界坐标精确求值，RayCast 和 ShapeCast 继续读取这些距离。全块同号可以共享一个节点和一份单元行掩码。压测的 `deferred_samples` 记录了每批留到查询时再求值的样本数。[采样和网格](../src/terrain.cpp) · [DAG 读取](../src/storage.cpp)
+3. **让移动中的粗层少换块。** LOD0 的锚点步长取名义半边长的一半与 LOD0 采样块边长中的较小值。Invoker 每轴仍在旧锚点的余量内时沿用旧锚点。外层步长随 LOD 每级翻倍，细层滚动时可继续复用粗层。选块仍由世界八叉树和 2:1 平衡决定，0.0625 m 的采样间距与 8 m 的名义 LOD0 边长保持原设置。[锚点与更新](../src/world.cpp) · [分层选块](../src/lod.cpp)
+4. **减少 Windows 堆争用和 DX12 顶点准备。** 长尾批次的线程栈显示多个地形工作线程在等待默认堆的分配或释放锁。MSVC 构建通过应用清单启用 Segment Heap，ASan 构建沿用原堆设置。DX12 地形页使用 CPU 已有的索引网格，每个唯一顶点只求一次火星材质与法线，随后按三角形索引生成上传流。网格上传就绪后，渲染数据和碰撞字段随同一批次发布。[构建设置](../CMakeLists.txt) · [顶点准备](../src/viewer.cpp) · [Windows 应用清单](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype)
 
 ### DX12 与正确性验证
 
 DX12 查看器也跑了同样的间距、范围及人口，关闭云、大气、阴影和 TAA 以测地形加载。首次加载到 64/64 用时 59.15 秒，16 个更新批次最慢 4.96 秒。随后 64 个点以 1.5 m/s 同时移动 10 秒模拟时间，移动阶段 3 个发布批次为 6.27–7.05 秒，包含 GPU 准备与上传。移动过程中最低为 5/64 个点位于已发布细层，排空后恢复 64/64，逐点接地和 RayCast 通过。该测试覆盖 LOD0，结束时已有 10 个点发布完整外层范围。
 
-8 项 Windows Release 测试全部通过。火星窄带回归在同一布局下比较完整采样与延迟采样的三角形、单元分类、精确角点和形状扫掠结果。[窄带回归](tests/terrain_mesh_reuse.cpp)
+8 项 Windows Release 测试全部通过。火星窄带回归在同一布局下比较完整采样与延迟采样的三角形、单元分类、精确角点和形状扫掠结果。[窄带回归](../tests/terrain_mesh_reuse.cpp)
 
 ```powershell
 .\build-windows-native\Release\voxel_invoker_streaming.exe 64 128 --dag --voxel-density 0.0625 --centers-only --steady-batches 6
@@ -422,10 +422,10 @@ DX12 查看器也跑了同样的间距、范围及人口，关闭云、大气、
 
 ### 64 个 Invoker 同时换区与连续巡航
 
-- 在启用渐进流式加载且至少有 16 个 Invoker 的滚动 HashDAG 路径，按等待批数和当前位置距已发布锚点的距离调度。根据近期每个 Invoker 的构建和发布成本调整批量，新增中心和外层范围使用独立预算。每批在上传 fence 后同步发布字段、网格和碰撞。`moved_sources` 记录本批推进锚点的个数，`pending_sources` 记录同一个请求快照中仍待推进的个数。[更新调度](src/world.cpp)
-- 锚点前移时，根据巡航方向在主轴预取至多一个 LOD0 块宽的条带。保留中心的完整名义范围和采样间距。预测抖动或停止时继续保留条带，直至锚点再次移动，避免仅为更改预测删建块。[调度与预测](src/world.cpp) · [空间布局](src/lod.cpp)
-- 布局平衡按相邻父八分区检查粗层约束，每个叶最多定位 7 个相邻父区。发布时按有序键合并旧块和新块，直接从选块八叉树自底向上生成 HashDAG。相接的块共享同批的解析格点采样，接缝重建还会复用上一批未经过粗层插值的边界值。接地网格射线从近侧开始遍历，用当前最近命中裁剪剩余节点。[布局](src/lod.cpp) · [HashDAG](src/terrain_dag.cpp) · [采样](src/terrain.cpp) · [网格射线](src/collision.cpp)
-- DX12 将每帧上传配额用于有顶点数据的地形页。需要退出 GPU 常驻集的页面在批次发布时一并移除。[页面上传与发布](src/viewer.cpp)
+- 在启用渐进流式加载且至少有 16 个 Invoker 的滚动 HashDAG 路径，按等待批数和当前位置距已发布锚点的距离调度。根据近期每个 Invoker 的构建和发布成本调整批量，新增中心和外层范围使用独立预算。每批在上传 fence 后同步发布字段、网格和碰撞。`moved_sources` 记录本批推进锚点的个数，`pending_sources` 记录同一个请求快照中仍待推进的个数。[更新调度](../src/world.cpp)
+- 锚点前移时，根据巡航方向在主轴预取至多一个 LOD0 块宽的条带。保留中心的完整名义范围和采样间距。预测抖动或停止时继续保留条带，直至锚点再次移动，避免仅为更改预测删建块。[调度与预测](../src/world.cpp) · [空间布局](../src/lod.cpp)
+- 布局平衡按相邻父八分区检查粗层约束，每个叶最多定位 7 个相邻父区。发布时按有序键合并旧块和新块，直接从选块八叉树自底向上生成 HashDAG。相接的块共享同批的解析格点采样，接缝重建还会复用上一批未经过粗层插值的边界值。接地网格射线从近侧开始遍历，用当前最近命中裁剪剩余节点。[布局](../src/lod.cpp) · [HashDAG](../src/terrain_dag.cpp) · [采样](../src/terrain.cpp) · [网格射线](../src/collision.cpp)
+- DX12 将每帧上传配额用于有顶点数据的地形页。需要退出 GPU 常驻集的页面在批次发布时一并移除。[页面上传与发布](../src/viewer.cpp)
 
 CPU 回放中每次全员移动 6 m 后固定目标，`settled_move` 统计从目标改变到所有锚点追上并通过接地、字段 RayCast 验证的时间。DX12 回放以 1.5 m/s 连续移动 10 秒模拟时间，分别统计运行中有地形变更的单批 P50 / P95、最低 LOD0 覆盖和停下后到最新位置的追平时间。P50 / P95 按排序后的最近秩统计。首次全员覆盖和结束阶段均验证实际细层网格接地与字段碰撞。
 
@@ -461,9 +461,9 @@ DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 �
 
 两轮分别用 21.40 和 10.03 秒墙钟推进 10 秒模拟时间。巡航期间的单批更新 P95 为 4.92 → 2.84 秒，采样批数分别为 7 和 4。进程峰值工作集为 36.96 → 14.23 GiB。优化后移动期间最低有 31/64 个点保持 LOD0，停下后滚动批次用 12.21 秒让全部点追平，随后用 8.45 秒发布压测要求的非滚动验证快照。两轮最终快照均通过 64/64 的细层覆盖校验，三角形总数也一致。
 
-- 火星窄带块在网格和单元分类完成后，将可重算且远离活动单元的样本收为符号。活动单元角点与跨 LOD 插值边界保留精确值。无表面且无粗层接缝的块只用一个符号。DAG 的混合样本组用掩码和连续的精确值存储，读到省略样本时按世界格点重新求 SDF。刚体接触搜索先用已有的活动单元掩码筛出有表面的单元，再读取角点。[采样](src/terrain.cpp) · [块内 DAG](src/storage.cpp) · [刚体接触](src/collision.cpp)
-- 自适应 HashDAG 的 CPU 网格保存格点上的两个坐标和剩下一个坐标的原始 double 位。接缝上的通用顶点保留原始三个 double。能放进 16 位的顶点索引使用 16 位，其他网格保留 32 位索引。接地射线先查每组 64 个三角形的包围盒，再解码候选顶点。回归逐位比较解码后的三角形坐标。[网格存储](src/terrain.cpp) · [网格射线](src/collision.cpp) · [完整性测试](tests/terrain_mesh_reuse.cpp)
-- Overview 按当前后端显示 `Voxel data` 或 `Mesh AABB`，并列出 CPU 表面网格、进程内存和 GPU 用量。Memory 页给出细分。体素数据含 SDF、占用掩码及 HashDAG 世界索引，Mesh AABB 是 Mesh BVH 碰撞项中的树结构估算，GPU 数值是 DXGI 报告的进程用量。进程工作集已涵盖常驻的 CPU 地形分配。[内存显示](src/viewer.cpp) · [地形内存计量](src/world.cpp)
+- 火星窄带块在网格和单元分类完成后，将可重算且远离活动单元的样本收为符号。活动单元角点与跨 LOD 插值边界保留精确值。无表面且无粗层接缝的块只用一个符号。DAG 的混合样本组用掩码和连续的精确值存储，读到省略样本时按世界格点重新求 SDF。刚体接触搜索先用已有的活动单元掩码筛出有表面的单元，再读取角点。[采样](../src/terrain.cpp) · [块内 DAG](../src/storage.cpp) · [刚体接触](../src/collision.cpp)
+- 自适应 HashDAG 的 CPU 网格保存格点上的两个坐标和剩下一个坐标的原始 double 位。接缝上的通用顶点保留原始三个 double。能放进 16 位的顶点索引使用 16 位，其他网格保留 32 位索引。接地射线先查每组 64 个三角形的包围盒，再解码候选顶点。回归逐位比较解码后的三角形坐标。[网格存储](../src/terrain.cpp) · [网格射线](../src/collision.cpp) · [完整性测试](../tests/terrain_mesh_reuse.cpp)
+- Overview 按当前后端显示 `Voxel data` 或 `Mesh AABB`，并列出 CPU 表面网格、进程内存和 GPU 用量。Memory 页给出细分。体素数据含 SDF、占用掩码及 HashDAG 世界索引，Mesh AABB 是 Mesh BVH 碰撞项中的树结构估算，GPU 数值是 DXGI 报告的进程用量。进程工作集已涵盖常驻的 CPU 地形分配。[内存显示](../src/viewer.cpp) · [地形内存计量](../src/world.cpp)
 
 ```powershell
 .\build-windows-native\Release\VoxelWorldViewer.exe --capture-invoker-stress results-mars-dag-64-full-memory-verified --clipmap off --terrain mars --invokers 64 --voxel-density 0.0625 --lod0-range 128 --no-clouds --no-atmosphere --no-shadows --no-taa
@@ -475,8 +475,8 @@ DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 �
 
 原版有 71% 的帧内时间用于固定步模拟。地形构建已在后台运行，主线程上的 Bullet 仍会在每个 60 Hz 模拟步里扫描整套静态地形，做活动 AABB 检查和碰撞岛维护。遇到慢帧时，累积的模拟步会挤到随后一帧执行，形成更长的尾部帧时间。
 
-- 静态地形直接注册到 DBVT 碰撞宽相位，动态刚体保留在 Bullet 的模拟对象数组中。宽相位继续生成地形接触对，退役代理时移除对应的接触对和流形。流式替换仍会唤醒受影响的刚体。[物理注册](src/collision.cpp)
-- 贴地射线直接沿已发布的 HashDAG 查找候选叶节点，从近侧遍历，并用最近命中裁剪后续节点。在候选叶内继续对发布的网格三角形求交。回归测试对照了网格命中位置和所属块。[世界索引](src/terrain_dag.hpp) · [回归测试](tests/invoker_streaming.cpp)
+- 静态地形直接注册到 DBVT 碰撞宽相位，动态刚体保留在 Bullet 的模拟对象数组中。宽相位继续生成地形接触对，退役代理时移除对应的接触对和流形。流式替换仍会唤醒受影响的刚体。[物理注册](../src/collision.cpp)
+- 贴地射线直接沿已发布的 HashDAG 查找候选叶节点，从近侧遍历，并用最近命中裁剪后续节点。在候选叶内继续对发布的网格三角形求交。回归测试对照了网格命中位置和所属块。[世界索引](../src/terrain_dag.hpp) · [回归测试](../tests/invoker_streaming.cpp)
 
 | 指标 | 原版 `f199f50` | 仅优化静态地形注册 | 两项优化后 |
 | --- | ---: | ---: | ---: |
@@ -498,8 +498,8 @@ DX12 对照关闭云、大气、阴影和 TAA。两版分别采集了 3 和 7 �
 
 沿用上节的火星配置、64 个 Invoker、0.0625 m 和每边 128 个 LOD0 单元，三个计时段开始时均为双 64/64。对照表的渲染视口为 1324×527，显示器为 60 Hz。关闭 VSync 的一轮保留相同的渲染和流式设置，统计查看器提交的帧率。
 
-- Bullet 会把新代理先放进动态树，两步后再把未移动的代理迁入固定树。发布大批地形后，这一步会造成物理长帧。地形代理现在直接插入固定树，地形与已注册刚体的重叠对在插入时建立，固定树每步维护预算随 Bullet 的最小值限制为一次。窄相位先用形状距离和单元半对角线筛掉不可能进入接触余量的格子；投影坐标完全收敛时退出迭代。[碰撞实现](src/collision.cpp)
-- DX12 允许一个已提交帧与下一帧的 CPU 模拟重叠。复用命令分配器、修改在用上传资源、发布上传过的地形页，以及读取截图前，都经过 GPU fence。逐帧日志额外记录 `Present` 和等待 fence 的耗时，GPU 时间对应最近完成的帧。[帧提交与回收](src/dx12_renderer.cpp)
+- Bullet 会把新代理先放进动态树，两步后再把未移动的代理迁入固定树。发布大批地形后，这一步会造成物理长帧。地形代理现在直接插入固定树，地形与已注册刚体的重叠对在插入时建立，固定树每步维护预算随 Bullet 的最小值限制为一次。窄相位先用形状距离和单元半对角线筛掉不可能进入接触余量的格子；投影坐标完全收敛时退出迭代。[碰撞实现](../src/collision.cpp)
+- DX12 允许一个已提交帧与下一帧的 CPU 模拟重叠。复用命令分配器、修改在用上传资源、发布上传过的地形页，以及读取截图前，都经过 GPU fence。逐帧日志额外记录 `Present` 和等待 fence 的耗时，GPU 时间对应最近完成的帧。[帧提交与回收](../src/dx12_renderer.cpp)
 
 | 指标 | 上轮，VSync 开 | 本轮，VSync 开 | 本轮，VSync 关 |
 | --- | ---: | ---: | ---: |
@@ -559,7 +559,7 @@ Windows x64 Release，Core i7-13700KF、RTX 4070 Ti SUPER，原生 Direct3D 12�
 | 收尾时的进程工作集（MiB） | 14195.7 | 14205.5 | 14206.0 |
 | 收尾时的 GPU 进程内存（MiB） | 879.6 | 879.6 | 885.2 |
 
-首轮把模型顶点当成动态物体，每帧做世界变换、上传顶点和处理上一帧位置。最终实现将模型网格放进实例对应的 DX12 常驻顶点页。入驻、LOD、变换和选中状态变化时上传，摄像机与阴影级联分别裁剪，上传堆在 fence 完成后释放。模型 CPU LOD 内存含去重后的体素字段、砖块索引和网格。每轮各采到 4 个有变更的地形批次，纯地形与最终实现均重建 41,169 个地形块。模型准备 P95 取移动时已发布批次，包含选档和构建世界模型索引。[模型页更新](src/viewer.cpp) · [DX12 常驻页](src/dx12_renderer.cpp)
+首轮把模型顶点当成动态物体，每帧做世界变换、上传顶点和处理上一帧位置。最终实现将模型网格放进实例对应的 DX12 常驻顶点页。入驻、LOD、变换和选中状态变化时上传，摄像机与阴影级联分别裁剪，上传堆在 fence 完成后释放。模型 CPU LOD 内存含去重后的体素字段、砖块索引和网格。每轮各采到 4 个有变更的地形批次，纯地形与最终实现均重建 41,169 个地形块。模型准备 P95 取移动时已发布批次，包含选档和构建世界模型索引。[模型页更新](../src/viewer.cpp) · [DX12 常驻页](../src/dx12_renderer.cpp)
 
 收尾后，沿各实例上方指向地面的同一组轨迹分别执行四类 Cast，每类 768 次。纯地形组命中地面，模型组命中桥面。最终实现四类各有 768 次命中返回预期实例 ID，未出现 `Unresolved`。
 
@@ -582,7 +582,7 @@ Start-Process $viewer -WindowStyle Maximized -Wait -ArgumentList ($scene + @('--
 
 ## 火星 64 个 Invoker 的 SVDAG 与 SSVDAG 对照
 
-原 HashDAG 在块内合并内容相同的 SDF 采样节点，在世界索引中合并子引用相同的分支，采用 SVDAG 式去重。新增的 SSVDAG 在这两层比较 X、Y、Z 的 8 种镜像组合，将等价节点合并到同一个代表。遍历沿子引用累积镜像标志，用原世界坐标求值延迟采样。节点引用固定为 32 位，镜像占用其中 3 位。世界索引的叶保留具体块的字段绑定。默认编码仍为 SVDAG，可用 `--dag-encoding ssvdag` 切换。[块内编码](src/storage.cpp) · [世界索引](src/terrain_dag.cpp) · [SSVDAG 论文](https://jcgt.org/published/0006/02/01/)
+原 HashDAG 在块内合并内容相同的 SDF 采样节点，在世界索引中合并子引用相同的分支，采用 SVDAG 式去重。新增的 SSVDAG 在这两层比较 X、Y、Z 的 8 种镜像组合，将等价节点合并到同一个代表。遍历沿子引用累积镜像标志，用原世界坐标求值延迟采样。节点引用固定为 32 位，镜像占用其中 3 位。世界索引的叶保留具体块的字段绑定。默认编码仍为 SVDAG，可用 `--dag-encoding ssvdag` 切换。[块内编码](../src/storage.cpp) · [世界索引](../src/terrain_dag.cpp) · [SSVDAG 论文](https://jcgt.org/published/0006/02/01/)
 
 Windows x64 Release，Intel Core i7-13700KF、RTX 4070 Ti SUPER，火星，种子 42，关闭 Clipmap，LOD0 间距 0.0625 m、每边 128 单元。原生查看器用两个独立进程，各自等到 64 个 Invoker 的实际 LOD0 和完整范围都就绪，在暂停状态读内存。两个快照均有 206,304,453 个地形三角形。
 
@@ -632,7 +632,7 @@ foreach ($mode in 'svdag','ssvdag') {
 
 ## 火星 64 个 Invoker 的 SCom DAG 对照
 
-SCom DAG 的 CPU SDF 实验模式通过 `--dag-encoding scomdag` 启用。世界索引和块内分支用 48 个立方体朝向做规范化和去重，子引用携带朝向。终端用带符号基值和 8 个单字节残差共享相似样本块，数据偏移挂在叶引用上。建网格前将砖内绝对值不超过 1 m 的有限 SDF 量化到统一的 1/2048 m 格点，保留零值及符号。砖面样本保持原值，粗细 LOD 接缝使用既有插值。超出字节残差范围的块回退为浮点终端。延迟样本仍按原世界坐标求值。去重沿用现有的块内和世界索引两层组织，默认编码是 SVDAG。[论文](https://dl.acm.org/doi/10.1145/3811365) · [朝向表](src/dag_cube.hpp) · [终端编码](src/storage.cpp)
+SCom DAG 的 CPU SDF 实验模式通过 `--dag-encoding scomdag` 启用。世界索引和块内分支用 48 个立方体朝向做规范化和去重，子引用携带朝向。终端用带符号基值和 8 个单字节残差共享相似样本块，数据偏移挂在叶引用上。建网格前将砖内绝对值不超过 1 m 的有限 SDF 量化到统一的 1/2048 m 格点，保留零值及符号。砖面样本保持原值，粗细 LOD 接缝使用既有插值。超出字节残差范围的块回退为浮点终端。延迟样本仍按原世界坐标求值。去重沿用现有的块内和世界索引两层组织，默认编码是 SVDAG。[论文](https://dl.acm.org/doi/10.1145/3811365) · [朝向表](../src/dag_cube.hpp) · [终端编码](../src/storage.cpp)
 
 Windows x64 Release，Intel Core i7-13700KF，火星种子 42，关闭 Clipmap，0.0625 m 间距，每边 128 个 LOD0 单元。三个独立无窗口进程使用相同的 64 个 Invoker 和一个固定相机源。暂停内存取自首次双 64/64 的已发布 CPU 地形，包含体素、CPU 网格、静态碰撞和地形元数据。随后全员沿相同路线推进 6 次，每次约 6 m，测量完整同步更新。每次发布后验证双 64/64、实际细网格和字段碰撞，再用同一批近场下探和侧扫测四类查询，每类每种编码 6,144 次。构建、生成输入和输出日志均在查询计时外。P95 以最近秩计算，六次更新的 P95 是最慢的一次。
 
@@ -694,9 +694,9 @@ foreach ($mode in 'svdag','ssvdag','scomdag') {
 
 ### 通用更新路径的优化方法
 
-- **快速定位邻块和找出变更。** 规划时用紧凑八叉树按坐标位定位叶节点，从细到粗传播 2:1 约束。规划结果与已发布块按有序键合并，重建新增块和接缝依赖发生变化的旧块。[布局与变更检测](src/lod.cpp) · [更新计划](src/world.cpp)
-- **跨 LOD 复用世界格点。** 新块在上一版世界 DAG 中查找相交的旧叶，复用两边采样格点重合且落在两个块内部的样本。同一格点的解析 SDF 可直接复用，边界按新 LOD 邻接关系重算。已有块的内部网格和单元分类也能在仅修改接缝时继续使用。[采样与内部网格复用](src/terrain.cpp)
-- **减少字段构建分配和网格遍历。** 块内 DAG 的 2×2×2 样本组和分支使用线程本地的开放寻址表去重。散列指纹相同时比较完整内容，保持样本精度。Marching Cubes 顺序读取本批的采样缓冲，发布以后由 DAG 提供查询数据。[块内 DAG](src/storage.cpp) · [网格构建](src/terrain.cpp)
+- **快速定位邻块和找出变更。** 规划时用紧凑八叉树按坐标位定位叶节点，从细到粗传播 2:1 约束。规划结果与已发布块按有序键合并，重建新增块和接缝依赖发生变化的旧块。[布局与变更检测](../src/lod.cpp) · [更新计划](../src/world.cpp)
+- **跨 LOD 复用世界格点。** 新块在上一版世界 DAG 中查找相交的旧叶，复用两边采样格点重合且落在两个块内部的样本。同一格点的解析 SDF 可直接复用，边界按新 LOD 邻接关系重算。已有块的内部网格和单元分类也能在仅修改接缝时继续使用。[采样与内部网格复用](../src/terrain.cpp)
+- **减少字段构建分配和网格遍历。** 块内 DAG 的 2×2×2 样本组和分支使用线程本地的开放寻址表去重。散列指纹相同时比较完整内容，保持样本精度。Marching Cubes 顺序读取本批的采样缓冲，发布以后由 DAG 提供查询数据。[块内 DAG](../src/storage.cpp) · [网格构建](../src/terrain.cpp)
 
 布局、驻留块数、字段和地形内存计量在本次 Classic 回放中逐帧一致。RayCast 与三种 ShapeCast 对 Grid 基线的逐条结果差异仍为零。查询延迟在回放间有波动，0.0625 m 档盒体 ShapeCast P95 为 146.8 → 159.8 µs。
 

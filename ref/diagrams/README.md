@@ -1,6 +1,6 @@
 # VoxelWorld 技术图解
 
-本目录是 `../../readme-detail.md` 配套的矢量图解（SVG，浏览器/编辑器可直接打开）。
+本目录是 `../../docs/internals.md` 配套的矢量图解（SVG，浏览器/编辑器可直接打开）。
 图号与正文章节一一对应；生成脚本在仓库 `temp/gen_diagrams.py`（临时产物，不入库）。
 
 | 图 | 文件 | 对应章节 | 说明 |
@@ -33,7 +33,7 @@
 - 在 Markdown 中引用（相对路径）：
 
 ```markdown
-![图 1 总体架构](ref/diagrams/01-architecture.svg)
+![图 1 总体架构](01-architecture.svg)
 ```
 
-> 图解是正文的视觉辅助；算法细节、数值阈值与边界以 `readme-detail.md` 对应章节为准。
+> 图解是正文的视觉辅助；算法细节、数值阈值与边界以 `docs/internals.md` 对应章节为准。

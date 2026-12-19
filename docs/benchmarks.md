@@ -1,6 +1,6 @@
 # 基准、验证与离线工具
 
-无窗口 CLI 的测量口径、Invoker/LOD 压测入口、浏览器预览、胶囊 ShapeCast 压力测试。碰撞算法本身见 [collision.md](collision.md)，完整数值见 [BENCHMARK.md](../BENCHMARK.md) 与 [CAST_BENCHMARK.md](../CAST_BENCHMARK.md)。
+无窗口 CLI 的测量口径、Invoker/LOD 压测入口、浏览器预览、胶囊 ShapeCast 压力测试。碰撞算法本身见 [collision.md](collision.md)，完整数值见 [查询报告](benchmarks-full.md) 与 [ShapeCast 与内存报告](benchmarks-cast.md)。
 
 
 ## 验证脚本
@@ -56,7 +56,7 @@ python scripts/validate-lod-mesh.py results-windows-preview/mesh.obj
 
 ### 胶囊 ShapeCast 压力测试
 
-[查询性能报告](../BENCHMARK.md) 包含默认回放、全星球和多种子压力组的实测结果。
+[查询性能报告](benchmarks-full.md) 包含默认回放、全星球和多种子压力组的实测结果。
 
 ```bash
 ./build/voxel_world --scheme all --capsule-stress --frames 90 --queries 30 --bodies 0 --out results-capsule-opt

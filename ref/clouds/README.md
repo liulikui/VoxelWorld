@@ -1,6 +1,6 @@
 # 外部体积云参考截图
 
-本目录收集 Star Citizen 与 Microsoft Flight Simulator 的体积云实机截图，用作 `../../CLOUD-UPGRADE.md` 的观感对照。图片仅作内部技术参考，版权归原游戏与截图作者。
+本目录收集 Star Citizen 与 Microsoft Flight Simulator 的体积云实机截图，用作 `../../docs/cloud-upgrade.md` 的观感对照。图片仅作内部技术参考，版权归原游戏与截图作者。
 
 | 文件 | 来源 | 看什么 |
 | --- | --- | --- |

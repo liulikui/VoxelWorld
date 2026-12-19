@@ -2,7 +2,7 @@
 
 地形**不生成三角网格碰撞体**。射线、扫掠和刚体接触都直接读取渲染用的同一份体素 SDF：地形改精度、改预设、增减驻留块时，碰撞自动跟着变，不需要重建或同步一份碰撞网格。
 
-> 数值与复现方式见 [CAST_BENCHMARK.md](../CAST_BENCHMARK.md) 和 [BENCHMARK.md](../BENCHMARK.md)。回 [README](../README.md)。
+> 数值与复现方式见 [ShapeCast 与内存报告](benchmarks-cast.md) 和 [查询报告](benchmarks-full.md)。回 [README](../README.md)。
 
 ## 统一的查询接口
 

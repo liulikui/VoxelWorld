@@ -1,6 +1,6 @@
 # 参考资料索引
 
-本目录汇总 `VoxelWorld` 代码与文档中引用的外部资料。原始链接来自 `README.md`、`PLAN.md`、`MATERIALS.md`、`BENCHMARK.md`；此处按主题重新归类，便于追溯技术依据。
+本目录汇总 `VoxelWorld` 代码与文档中引用的外部资料。原始链接来自 `README.md`、`docs/materials-algorithms.md`、`docs/benchmarks-full.md`；此处按主题重新归类，便于追溯技术依据。
 
 ## 1. 大世界坐标与 GPU 精度
 
@@ -94,4 +94,4 @@
   - Bullet3 3.24（FetchContent，Debian 源码包）
 - WSL/Linux 可使用系统 `libopenvdb-dev libtbb-dev libboost-dev libboost-iostreams-dev`。
 
-> 备注：部分论文链接为作者主页或预印本；项目实现是移植其算法流程，并非逐位复刻，平台、着色模型与优化路径可能不同，详见 `MATERIALS.md` 的“边界”说明。
+> 备注：部分论文链接为作者主页或预印本；项目实现是移植其算法流程，并非逐位复刻，平台、着色模型与优化路径可能不同，详见 `docs/materials-algorithms.md` 的“边界”说明。

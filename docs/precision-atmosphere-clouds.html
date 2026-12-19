@@ -405,7 +405,7 @@ Surface <span class="f">surfaceVS</span>(float3 hi : POSITION0, float3 lo : POSI
 
   <div class="callout ok">
     <b>为什么不用 LUT？不是遗漏，主要也不是精度考虑。</b>LUT 的参数空间是归一化的（海拔 h、视线与太阳的天顶角/方位角），索引都是 0~1 小数，float 足够；真正需要 DF64 的是行星尺度上的射线-球求交和径向增量，LUT 既替代不了这一步，也帮不上 6.37×10⁶ m 的抵消误差；反过来 LUT 自己还带来纹理量化、查表插值、分辨率条带等误差。<br>
-    项目不用 LUT 的实际理由是<b>取舍</b>：① 只算单次散射，就是一条 16 点积分 + 每点 6 步光深，没有需要递归查表的多次散射；② 大气厚度、标高、散射强度、g、星球 β 都能在命令行实时改（<code>render_settings.hpp</code>），烘 LUT 每改一个参数就要重烘，还要维护烘焙与运行两套代码；③ 同一份 <code>scatter()</code> 被天空、地表空气透视和云背后的空气（<code>clouds.hlsl</code>）共用，且可被精度测试逐断言验证；④ 零纹理、零显存、零采样器。代价是每像素约 270 次 <code>exp</code> 的 ALU，以及<b>物理上只有单次散射</b>——更亮的蓝天、日出前霞光、云底多次散射都缺。真要做多次散射时才会引入 LUT（例如 Hillaire 的 multi-scatter LUT）；<code>CLOUD-UPGRADE.md</code> 里也列过把天空辐照度烘成 32×8 LUT 或 SH2 的后续选项，说明这是已知的取舍点。
+    项目不用 LUT 的实际理由是<b>取舍</b>：① 只算单次散射，就是一条 16 点积分 + 每点 6 步光深，没有需要递归查表的多次散射；② 大气厚度、标高、散射强度、g、星球 β 都能在命令行实时改（<code>render_settings.hpp</code>），烘 LUT 每改一个参数就要重烘，还要维护烘焙与运行两套代码；③ 同一份 <code>scatter()</code> 被天空、地表空气透视和云背后的空气（<code>clouds.hlsl</code>）共用，且可被精度测试逐断言验证；④ 零纹理、零显存、零采样器。代价是每像素约 270 次 <code>exp</code> 的 ALU，以及<b>物理上只有单次散射</b>——更亮的蓝天、日出前霞光、云底多次散射都缺。真要做多次散射时才会引入 LUT（例如 Hillaire 的 multi-scatter LUT）；<code>docs/cloud-upgrade.md</code> 里也列过把天空辐照度烘成 32×8 LUT 或 SH2 的后续选项，说明这是已知的取舍点。
   </div>
 
   <h3>6.1 先建立物理直觉：一束阳光进大气后去了哪</h3>
@@ -958,7 +958,7 @@ return inscatter * shadowMod + inscatter * beamTint * (beam * 1.15);</pre>
     <li>E. Bruneton, F. Neyret, <i>Precomputed Atmospheric Scattering</i>（本项目改为逐像素解析积分，未用 LUT）。</li>
     <li>A. Schneider, <i>Real-Time Volumetric Cloudscapes</i>（SIGGRAPH 2015 / Horizon Zero Dawn）；RDR2 式的高度场、powder、多散射 octave 与低空/轨道混合。</li>
     <li>S. Hillaire, <i>Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite</i>（2016）。</li>
-    <li>仓库内对照文档：<code>docs/pbr-from-zero.html</code>、<code>docs/pbr-cook-torrance-ggx.html</code>、<code>docs/pbr-pipeline-implementation.html</code>、<code>CLOUD-UPGRADE.md</code>。</li>
+    <li>仓库内对照文档：<code>docs/pbr-from-zero.html</code>、<code>docs/pbr-cook-torrance-ggx.html</code>、<code>docs/pbr-pipeline-implementation.html</code>、<code>docs/cloud-upgrade.md</code>。</li>
   </ul>
 </section>
 

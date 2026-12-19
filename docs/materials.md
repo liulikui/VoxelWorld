@@ -1,6 +1,6 @@
 # 地表材质：分层表面、铺贴去重复与材质图集
 
-五种材质求值方式、四种着色路径、分层表面、铺贴去重复与屏幕足迹 LOD。算法细节与当前边界见 [MATERIALS.md](../MATERIALS.md)；从零讲解见 [pbr-from-zero.html](pbr-from-zero.html)。
+五种材质求值方式、四种着色路径、分层表面、铺贴去重复与屏幕足迹 LOD。算法细节与当前边界见 [materials-algorithms.md](materials-algorithms.md)；从零讲解见 [pbr-from-zero.html](pbr-from-zero.html)。
 
 ## 地表细节与材质图集对比
 
@@ -14,7 +14,7 @@
 | Stochastic | 每像素选择一个投影，依赖 TAA 累积；关闭 TAA 自动恢复三轴混合 |
 | Solid 3D | 分层管线使用无 UV 的三维实体噪声；旧管线保留三维纹理采样 |
 
-着色路径有 `Direct shading`、逐帧按需的 `Grid atlas baseline`、论文方法的 `FastAtlas (2025)` 和 `TABI (2026)`。图集路径在当前可见三角形上建立共享边连通分区、投影参数化、GPU 装箱，再重新光栅化实际几何进行材质着色和回采；无需为整颗星球预分配纹理。地形网格发布后按新的拓扑重建图集。这里的图集不跨帧保留着色，也不是六面球面虚拟纹理。算法细节与当前边界见 [MATERIALS.md](../MATERIALS.md)。
+着色路径有 `Direct shading`、逐帧按需的 `Grid atlas baseline`、论文方法的 `FastAtlas (2025)` 和 `TABI (2026)`。图集路径在当前可见三角形上建立共享边连通分区、投影参数化、GPU 装箱，再重新光栅化实际几何进行材质着色和回采；无需为整颗星球预分配纹理。地形网格发布后按新的拓扑重建图集。这里的图集不跨帧保留着色，也不是六面球面虚拟纹理。算法细节与当前边界见 [materials-algorithms.md](materials-algorithms.md)。
 
 可调细节周期（米）、法线强度、颜色对比、纹理 mip 偏移、梯度方差补偿、图集着色比例，以及 1024² / 2048² / 4096² 图集。默认使用 Biplanar + Direct 和下述分层表面；Legacy 或取消 Terrain 页的 `Layered surface pipeline` 可对照旧实现。切换后重置 TAA 历史。底部 `Rendering` 页显示材质类型、去重复方式、材质层数、体积涂刷数、GPU 耗时、图块数与实际缩放率，`Memory` 页显示 GPU 资源估算及进程实际用量。图集准备、重绘和回采有额外成本；投影数或纹理读取数减少不保证帧率提升。
 
