@@ -6,9 +6,9 @@
 
 > **版权与使用限制**　本仓库目前**禁止用于任何商业应用**，任何项目使用或商业授权都必须联系 `liulikui@gmail.com`。`assets/mann_weights.bin`、`assets/wolf_mann*.glb` 及狼的控制代码源自 SIGGRAPH 2018 MANN / AI4Animation（University of Edinburgh），**仅限学术研究与教育用途**。详见 [LICENSE](LICENSE)、[third_party/MANN-NOTICE.txt](third_party/MANN-NOTICE.txt) 与文末[许可说明](#版权与许可声明)。
 
-![Ecology 星球的刃脊、冰川与山腰云带](docs/screenshots/alpine-ridge.jpg)
+![Ecology 星球谷底草坡看向腹地雪峰](docs/screenshots/alpine-gorge.jpg)
 
-*Ecology 星球：同一份 SDF 同时驱动体素网格、碰撞查询与远景 LOD；山腰云带来自体积云系统。*
+*`Ctrl+6` 峡谷侧坡机位：站在谷底草坡，顺着峡谷望向腹地雪峰与冰川。同一份 SDF 同时驱动体素网格、碰撞查询与远景 LOD；谷雾与山腰云带来自体积云系统。*
 
 ## 项目一览
 

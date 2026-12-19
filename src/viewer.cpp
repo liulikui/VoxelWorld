@@ -2699,6 +2699,7 @@ private:
 
     int captureAlpine() {
         std::filesystem::create_directories(opts_.captures);
+        renderer_->setCaptureResolution(opts_.flightExport.width, opts_.flightExport.height);
         std::ofstream inventory(opts_.captures/"alpine-world.csv");
         inventory << "latitude_deg,longitude_deg,span_km,peaks,highest_sample_m,snowline_at_peak_m\n";
         for (const auto& region:planet_.alpineRegions()) {
